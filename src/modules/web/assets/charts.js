@@ -1,5 +1,5 @@
 window.EyriCharts = (() => {
-  const CALLOUT_FONT = "600 12px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
+  const CALLOUT_FONT = "600 13px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
   const AXIS_FONT = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
   const CSS = () => {
     const s = getComputedStyle(document.documentElement);
@@ -64,26 +64,19 @@ window.EyriCharts = (() => {
   function drawCallout(ctx, x, y, text, color, colors, align = "center", right = null) {
     ctx.save();
     ctx.font = CALLOUT_FONT;
-    const padX = 7;
-    const h = 22;
-    const w = Math.round(ctx.measureText(text).width + padX * 2);
+    const width = Math.round(ctx.measureText(text).width);
     const limit = right ?? ctx.canvas.getBoundingClientRect().width - 2;
-    let rx = x - w / 2;
-    if (align === "left") rx = x;
-    if (align === "right") rx = x - w;
-    rx = Math.round(Math.max(2, Math.min(limit - w, rx)));
-    const ry = Math.round(y - h / 2);
-    ctx.fillStyle = colors.float;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.roundRect(rx + 0.5, ry + 0.5, w - 1, h - 1, 6);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = color;
+    const preferred = align === "left" ? x : align === "right" ? x - width : x - width / 2;
+    const left = Math.round(Math.max(2, Math.min(limit - width, preferred)));
+    const middle = Math.round(y) + 0.5;
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
-    ctx.fillText(text, rx + padX, ry + h / 2 + 0.5);
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = colors.bg;
+    ctx.strokeText(text, left, middle);
+    ctx.fillStyle = color;
+    ctx.fillText(text, left, middle);
     ctx.restore();
   }
 
@@ -237,7 +230,7 @@ window.EyriCharts = (() => {
     return [minY - span * 0.08, maxY + span * 0.12];
   }
 
-  function createPersonalChart(canvas, config) {
+  function personalRenderer(canvas, config) {
     const {
       points,
       mode,
@@ -251,7 +244,7 @@ window.EyriCharts = (() => {
 
     const purchaseSet = new Set(purchaseDates);
 
-    return attachInteractive(canvas, (hoverX, sel, devicePixels) => {
+    return (hoverX, sel, devicePixels) => {
       const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
       const colors = CSS();
       if (!points || points.length < 1) return;
@@ -529,10 +522,10 @@ window.EyriCharts = (() => {
           });
         }
       }
-    }, onHover);
+    };
   }
 
-  function createTickerChart(canvas, config) {
+  function tickerRenderer(canvas, config) {
     const {
       bars,
       intraday,
@@ -577,7 +570,7 @@ window.EyriCharts = (() => {
       return withDate && b.date ? `${b.date.slice(5)} ${t}` : t;
     };
 
-    return attachInteractive(canvas, (hoverX, sel, devicePixels) => {
+    return (hoverX, sel, devicePixels) => {
       const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
       const colors = CSS();
       if (!activeBars || activeBars.length < 1) return;
@@ -655,6 +648,7 @@ window.EyriCharts = (() => {
         ctx.moveTo(pad.left, crisp(y));
         ctx.lineTo(pad.left + plotW, crisp(y));
         ctx.stroke();
+        if (intraday && Number.isFinite(previousClose) && Math.abs(y - yFor(previousClose)) < 16) continue;
         ctx.fillStyle = colors.muted;
         ctx.fillText(formatPrice(tick), Math.round(pad.left + plotW + 10), Math.round(y));
       }
@@ -885,8 +879,25 @@ window.EyriCharts = (() => {
           });
         }
       }
-    }, onHover);
+    };
   }
+
+  function createUpdatableChart(canvas, buildRenderer, config) {
+    let render = buildRenderer(canvas, config);
+    let onHover = config.onHover;
+    const handle = attachInteractive(canvas, (...args) => render(...args), (info) => onHover?.(info));
+    return {
+      ...handle,
+      update(next) {
+        render = buildRenderer(canvas, next);
+        onHover = next.onHover;
+        handle.redraw();
+      },
+    };
+  }
+
+  const createPersonalChart = (canvas, config) => createUpdatableChart(canvas, personalRenderer, config);
+  const createTickerChart = (canvas, config) => createUpdatableChart(canvas, tickerRenderer, config);
 
   function sparklineSvg(values, positive) {
     if (!values || values.length < 2) {

@@ -17,6 +17,7 @@ import { yahooOptionContract } from "../market_data/options.ts";
 import {
   type BarSession,
   computeMarketSession,
+  downsampleSparkline,
   type MarketStatus,
   type RawTradingPeriods,
   sanitizeSymbol,
@@ -200,6 +201,8 @@ const IB_RANGE_PARAMS: Record<
   "max": { duration: "20 Y", barSize: BarSizeSetting.MONTHS_ONE, intraday: false, useRTH: 1 },
 };
 
+const DERIVATIVE_SEC_TYPES = new Set(["OPT", "WAR", "FOP", "IOPT"]);
+
 type CachedEntry<T> = { expiresAt: number; value: T };
 const ibSearchCache = new Map<string, CachedEntry<TickerSearchResult[]>>();
 const ibChartCache = new Map<string, CachedEntry<TickerChartData>>();
@@ -330,7 +333,7 @@ async function resolveIbContractDetails(
   let found: ContractDetails | undefined;
 
   if (parsed.conId) {
-    const list = await reqContractDetailsOnce(api, { conId: parsed.conId, exchange: "SMART" });
+    const list = await reqContractDetailsOnce(api, { conId: parsed.conId });
     found = list[0];
   } else {
     // Try direct SMART USD stock lookup first (fast path for US equities).
@@ -653,7 +656,8 @@ export async function fetchTickerChartViaIbkr(
     });
     const timezone = marketStatus.timezone;
 
-    const whatToShow = details.contract.secType === SecType.CASH
+    const derivative = DERIVATIVE_SEC_TYPES.has(String(details.contract.secType));
+    const whatToShow = details.contract.secType === SecType.CASH || derivative
       ? WhatToShow.MIDPOINT
       : WhatToShow.TRADES;
 
@@ -753,7 +757,7 @@ export async function fetchTickerChartViaIbkr(
     if (quote.delayed) exchangeParts.push("Delayed");
 
     const data: TickerChartData = {
-      symbol: String(details.contract.symbol || symbolKey),
+      symbol: String((derivative ? details.contract.localSymbol : details.contract.symbol) || symbolKey),
       name: String(details.longName || details.contract.symbol || symbolKey),
       exchange: exchangeParts.filter(Boolean).join(" · "),
       instrumentType: String(details.contract.secType || "STK"),
@@ -795,6 +799,37 @@ export async function fetchTickerChartViaIbkr(
   const ttlMs = cfg.intraday ? 20_000 : 120_000;
   ibChartCache.set(cacheKey, { expiresAt: nowMs + ttlMs, value: chart.data });
   return { ...chart.data, source: "ibkr", delayed: chart.delayed };
+}
+
+export async function fetchContractSnapshotViaIbkr(
+  db: Database,
+  userId: number,
+  symbol: string,
+  nowMs = Date.now(),
+): Promise<TickerSnapshot | null> {
+  const integration = getUserIbkrIntegration(db, userId);
+  if (!integration) return null;
+  const cacheKey = `${integration.id}:${symbol}`;
+  const cached = ibSnapCache.get(cacheKey);
+  if (cached && cached.expiresAt > nowMs) return cached.value;
+  const chart = await fetchTickerChartViaIbkr(db, userId, symbol, "1d", nowMs);
+  if (!chart) return null;
+  const snapshot: TickerSnapshot = {
+    symbol,
+    name: chart.name,
+    exchange: chart.exchange,
+    currency: chart.currency,
+    instrumentType: chart.instrumentType,
+    price: chart.regularPrice,
+    previousClose: chart.previousClose,
+    change: chart.regularChange,
+    changePct: chart.regularChangePct,
+    extended: null,
+    marketStatus: chart.marketStatus,
+    sparkline: downsampleSparkline(chart.bars.map((bar) => bar.close)),
+  };
+  ibSnapCache.set(cacheKey, { expiresAt: nowMs + 120_000, value: snapshot });
+  return snapshot;
 }
 
 export async function fetchTickerSnapshotsViaIbkr(

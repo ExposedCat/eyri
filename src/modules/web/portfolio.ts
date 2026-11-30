@@ -455,6 +455,10 @@ function formatOptionDisplay(ticker: string): {
   };
 }
 
+function positionConId(position: object) {
+  return "conId" in position && typeof position.conId === "number" ? position.conId : undefined;
+}
+
 function guessYahooSymbol(
   db: Database,
   ticker: string,
@@ -662,12 +666,13 @@ export async function loadWebOverview(
     0,
   );
 
-  const nativeByTicker = new Map<string, { currency: string; yahooSymbol?: string; exchange?: string }>();
+  const nativeByTicker = new Map<string, { currency: string; yahooSymbol?: string; exchange?: string; conId?: number }>();
   for (const pos of sharedView.positions) {
     nativeByTicker.set(pos.ticker.trim().toUpperCase(), {
       currency: pos.currency || "USD",
       yahooSymbol: pos.yahooSymbol,
       exchange: pos.exchange,
+      conId: positionConId(pos),
     });
   }
 
@@ -693,6 +698,9 @@ export async function loadWebOverview(
         label: labelOf(item.ticker),
         optionMeta,
         yahooSymbol,
+        chartSymbol: item.assetType === "option" && nativeInfo?.conId
+          ? `CONID:${nativeInfo.conId}`
+          : optionMeta?.occSymbol ?? yahooSymbol,
         assetType: item.assetType,
         amount: item.amount ?? null,
         averagePrice: item.averagePrice ?? null,
@@ -1156,9 +1164,10 @@ async function computeUserTickerContext(
   if (!user || !hasPortfolioViewIntegrations(db, userId, null)) return null;
   const currency = user.currency ?? "USD";
 
+  let conIdTicker: string | undefined;
   const matchesSymbol = (ticker: string) => {
     const norm = ticker.trim().toUpperCase();
-    if (norm === symbol) return true;
+    if (norm === symbol || norm === conIdTicker) return true;
     const mapped = readYahooMapping(db, norm)?.toUpperCase();
     if (mapped && mapped === symbol) return true;
     if (yahooOptionContract(norm)?.symbol === symbol) return true;
@@ -1174,6 +1183,8 @@ async function computeUserTickerContext(
       null,
       runtime?.view ?? fetchPortfolioView,
     );
+    const conId = Number(symbol.match(/^CONID:(\d+)$/)?.[1]);
+    conIdTicker = sharedView.positions.find((position) => positionConId(position) === conId)?.ticker.trim().toUpperCase();
     const cachedFetch = createCachedFxFetch(db, runtime?.request ?? fetch);
     const fastRuntime: ReportRuntime = {
       view: () => Promise.resolve(sharedView),

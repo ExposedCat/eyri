@@ -460,7 +460,11 @@ async function yahooJson(url: string, request: typeof fetch, label: string) {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`Yahoo Finance returned HTTP ${response.status} for ${label}.`);
+      throw new Error(
+        response.status === 404
+          ? "No market data is available for this instrument."
+          : `Yahoo Finance returned HTTP ${response.status} for ${label}.`,
+      );
     }
     return await response.json();
   });
@@ -771,7 +775,7 @@ export async function fetchTickerChart(
   return chartData;
 }
 
-function downsampleSparkline(values: number[], target = 28): number[] {
+export function downsampleSparkline(values: number[], target = 28): number[] {
   if (values.length <= target) return values;
   const out: number[] = [];
   const step = (values.length - 1) / (target - 1);
@@ -812,7 +816,12 @@ export async function fetchTickerSnapshot(
     const chart = await fetchTickerChart(symbol, "1d", request, nowMs);
     const regularBars = chart.bars.filter((b) => b.session === "regular");
     const extendedLive = chart.marketStatus.isExtendedHours && chart.extended ? chart.extended : null;
-    const sparkBars = chart.marketStatus.isOpenNow || regularBars.length < 2 ? chart.bars : regularBars;
+    let sparkBars = chart.marketStatus.isOpenNow || regularBars.length < 2 ? chart.bars : regularBars;
+    if (sparkBars.length < 2) {
+      const recent = await fetchTickerChart(symbol, "5d", request, nowMs);
+      const lastSession = recent.bars.findLast((bar) => bar.session === "regular")?.date;
+      sparkBars = recent.bars.filter((bar) => bar.date === lastSession && bar.session === "regular");
+    }
     const price = extendedLive?.price ?? chart.regularPrice;
     const change = chart.previousClose !== null && chart.previousClose !== 0 ? price - chart.previousClose : null;
     const snapshot: TickerSnapshot = {

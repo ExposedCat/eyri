@@ -34,6 +34,7 @@ import {
   type TickerRange,
 } from "./market.ts";
 import {
+  fetchContractSnapshotViaIbkr,
   fetchTickerChartViaIbkr,
   fetchTickerSnapshotsViaIbkr,
   searchTickersViaIbkr,
@@ -435,12 +436,21 @@ export function createWebHttpHandler(
         if (method === "GET" && pathname === "/api/tickers/snapshots") {
           const raw = url.searchParams.get("symbols") ?? "";
           const symbols = raw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+          const contractSymbols = symbols.filter((symbol) => symbol.startsWith("CONID:")).slice(0, 20);
+          const contractSnapshots = await Promise.allSettled(
+            contractSymbols.map((symbol) => fetchContractSnapshotViaIbkr(db, userId, symbol, now())),
+          );
+          const contractMap = new Map(contractSymbols.flatMap((symbol, index) => {
+            const result = contractSnapshots[index];
+            return result.status === "fulfilled" && result.value ? [[symbol, result.value] as const] : [];
+          }));
+          const marketSymbols = symbols.filter((symbol) => !symbol.startsWith("CONID:"));
           const yahooMap = new Map(
-            (await fetchTickerSnapshots(symbols, fetcher, now()))
+            (await fetchTickerSnapshots(marketSymbols, fetcher, now()))
               .filter((snapshot) => !snapshot.error)
               .map((snapshot) => [snapshot.symbol, snapshot]),
           );
-          const missing = symbols.filter((symbol) => !yahooMap.has(symbol));
+          const missing = marketSymbols.filter((symbol) => !yahooMap.has(symbol));
           let ibMap: Map<string, Awaited<ReturnType<typeof fetchTickerSnapshots>>[number]> | null = null;
           if (missing.length) {
             try {
@@ -450,7 +460,7 @@ export function createWebHttpHandler(
             }
           }
           const snapshots = symbols
-            .map((symbol) => yahooMap.get(symbol) ?? ibMap?.get(symbol))
+            .map((symbol) => contractMap.get(symbol) ?? yahooMap.get(symbol) ?? ibMap?.get(symbol))
             .filter((snapshot): snapshot is NonNullable<typeof snapshot> => Boolean(snapshot));
           return jsonResponse({ snapshots });
         }
@@ -464,6 +474,11 @@ export function createWebHttpHandler(
           const rangeParam = (url.searchParams.get("range") ?? "1d").toLowerCase();
           const range: TickerRange = isValidTickerRange(rangeParam) ? rangeParam : "1d";
           const loadChart = async () => {
+            if (symbol.startsWith("CONID:")) {
+              const contractChart = await fetchTickerChartViaIbkr(db, userId, symbol, range, now());
+              if (!contractChart) throw new Error("This instrument's chart needs an IBKR connection.");
+              return contractChart;
+            }
             try {
               const ibChart = await fetchTickerChartViaIbkr(db, userId, symbol, range, now());
               if (ibChart && ibChart.bars.length) return ibChart;
