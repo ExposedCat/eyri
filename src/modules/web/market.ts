@@ -128,6 +128,7 @@ export type TickerSnapshot = {
   } | null;
   marketStatus: MarketStatus | null;
   sparkline: number[];
+  regular?: { price: number; change: number | null; changePct: number | null };
   error?: string;
 };
 
@@ -843,6 +844,7 @@ export async function fetchTickerSnapshot(
         : null,
       marketStatus: chart.marketStatus,
       sparkline: downsampleSparkline(sparkBars.map((bar) => bar.close)),
+      regular: { price: chart.regularPrice, change: chart.regularChange, changePct: chart.regularChangePct },
     };
     snapshotCache.set(symbol, { expiresAt: nowMs + 20_000, value: snapshot });
     return snapshot;

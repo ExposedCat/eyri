@@ -485,12 +485,20 @@ export function createWebHttpHandler(
               if (!contractChart) throw new Error("This instrument's chart needs an IBKR connection.");
               return contractChart;
             }
+            let yahooError: unknown;
+            try {
+              const yahooChart = await fetchTickerChart(symbol, range, fetcher, now());
+              if (yahooChart.bars.length) return yahooChart;
+            } catch (err) {
+              yahooError = err;
+            }
             try {
               const ibChart = await fetchTickerChartViaIbkr(db, userId, symbol, range, now());
               if (ibChart && ibChart.bars.length) return ibChart;
             } catch (err) {
-              console.warn(`IBKR chart fallback to Yahoo for ${symbol} (${range}):`, err);
+              console.warn(`IBKR chart fallback failed for ${symbol} (${range}):`, err);
             }
+            if (yahooError) throw yahooError;
             return await fetchTickerChart(symbol, range, fetcher, now());
           };
           // context=0 lets the client fetch the chart without waiting on the portfolio-derived
