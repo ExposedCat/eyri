@@ -394,12 +394,62 @@
     if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
   }
 
-  function toggleTheme() {
-    const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem("eyri_theme", next);
+  function setTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("eyri_theme", theme);
     state.personalChartHandle?.redraw();
     state.tickerChartHandle?.redraw();
+  }
+
+  function closePopovers() {
+    for (const id of ["broker-popover", "account-popover"]) $(id).classList.add("hidden");
+  }
+
+  function openPopover(id, anchor, render) {
+    const popover = $(id);
+    const wasOpen = !popover.classList.contains("hidden") && popover.dataset.anchor === anchor.id;
+    closePopovers();
+    if (wasOpen) return;
+    popover.dataset.anchor = anchor.id;
+    render();
+    popover.classList.remove("hidden");
+    const rect = anchor.getBoundingClientRect();
+    popover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+    popover.style.left = `${Math.max(8, Math.min(window.innerWidth - popover.offsetWidth - 8, rect.left))}px`;
+  }
+
+  function renderAccountPopover() {
+    const theme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+    const name = $("account-btn").dataset.name;
+    $("account-popover").innerHTML = `
+      <div class="popover-title">${escapeHtml(name)}</div>
+      <button class="popover-item ${theme === "dark" ? "active" : ""}" type="button" data-theme-choice="dark">Dark theme</button>
+      <button class="popover-item ${theme === "light" ? "active" : ""}" type="button" data-theme-choice="light">Light theme</button>
+      ${state.forced
+        ? `<div class="popover-note">Local session</div>`
+        : `<button class="popover-item danger" type="button" data-sign-out>Sign out</button>`}`;
+    $("account-popover").querySelectorAll("[data-theme-choice]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setTheme(btn.dataset.themeChoice);
+        renderAccountPopover();
+      });
+    });
+    $("account-popover").querySelector("[data-sign-out]")?.addEventListener("click", signOut);
+  }
+
+  async function signOut() {
+    closePopovers();
+    if (state.brokerTimer) clearTimeout(state.brokerTimer);
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "EyriWeb" },
+    }).catch(() => {});
+    state.user = null;
+    state.overview = null;
+    state.personalData = null;
+    state.tickerData = null;
+    showLogin();
   }
 
   function showLogin(errorMsg = null) {
@@ -494,34 +544,45 @@
     if (state.user) state.brokerTimer = setTimeout(loadBrokerStatus, busy ? 4_000 : 30_000);
   }
 
+  const BROKER_SEVERITY = { ready: 0, unknown: 1, recovering: 2, blocked: 3, unavailable: 3 };
+
+  function brokerView(broker) {
+    const restarting = broker.restart && !broker.restart.done;
+    return {
+      ...broker,
+      restarting,
+      tone: restarting ? "recovering" : broker.state,
+      label: restarting ? "Restarting" : (BROKER_LABEL[broker.state] || broker.state),
+      detail: restarting ? broker.restart.message : broker.message,
+    };
+  }
+
   function renderBrokerStatus() {
-    const el = $("broker-status");
-    if (!state.brokers.length) {
-      el.classList.add("hidden");
-      el.innerHTML = "";
-      return;
-    }
-    el.classList.remove("hidden");
-    const many = state.brokers.length > 1;
-    el.innerHTML = state.brokers.map((broker) => {
-      const restarting = broker.restart && !broker.restart.done;
-      const stateCls = restarting ? "recovering" : broker.state;
-      const label = restarting ? "Restarting" : (BROKER_LABEL[broker.state] || broker.state);
-      const detail = restarting ? broker.restart.message : broker.message;
-      const name = many ? `IBKR · ${broker.host}` : "IBKR";
-      return `
-        <div class="broker-pill ${escapeHtml(stateCls)}" title="${escapeHtml(`${name}: ${label}. ${detail ?? ""}`)}">
-          <span class="broker-dot"></span>
-          <span class="broker-name">${escapeHtml(name)}</span>
-          <span class="broker-state">${escapeHtml(label)}</span>
-          <button class="broker-restart" type="button" data-host="${escapeHtml(broker.host)}" data-restarting="${restarting ? "1" : ""}"
-            title="Restart IB Gateway (${escapeHtml(broker.host)})" aria-label="Restart IB Gateway">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.13-9.36L23 10"/></svg>
-            <span>Restart</span>
-          </button>
-        </div>`;
-    }).join("");
-    el.querySelectorAll(".broker-restart").forEach((btn) => {
+    const pill = $("broker-status");
+    const brokers = state.brokers.map(brokerView);
+    pill.classList.toggle("hidden", !brokers.length);
+    const worst = brokers.reduce((current, broker) =>
+      (BROKER_SEVERITY[broker.tone] ?? 1) > (BROKER_SEVERITY[current?.tone] ?? -1) ? broker : current, null);
+    const tone = worst?.tone ?? "unknown";
+    pill.className = `status-pill ${tone} ${brokers.length ? "" : "hidden"}`;
+    pill.innerHTML = `<span class="broker-dot"></span><b>IBKR</b>${tone === "ready" ? "" : `<span>${escapeHtml(worst.label)}</span>`}`;
+    pill.title = brokers.map((broker) => `${broker.host}: ${broker.label}`).join("\n");
+    $("broker-status-mobile").className = `status-dot-btn ${tone}`;
+    if (!$("broker-popover").classList.contains("hidden")) renderBrokerPopover();
+  }
+
+  function renderBrokerPopover() {
+    const popover = $("broker-popover");
+    popover.innerHTML = state.brokers.map(brokerView).map((broker) => `
+      <div class="popover-title">
+        <span>IB Gateway${state.brokers.length > 1 ? ` · ${escapeHtml(broker.host)}` : ""}</span>
+        <span class="status-text ${escapeHtml(broker.tone)}"><span class="broker-dot"></span>${escapeHtml(broker.label)}</span>
+      </div>
+      ${broker.detail ? `<div class="popover-note">${escapeHtml(broker.detail)}</div>` : ""}
+      <button class="popover-item" type="button" data-host="${escapeHtml(broker.host)}" data-restarting="${broker.restarting ? "1" : ""}">
+        ${broker.restarting ? "Force restart" : "Restart gateway"}
+      </button>`).join("");
+    popover.querySelectorAll("[data-host]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const host = btn.dataset.host;
         const prompt = btn.dataset.restarting
@@ -546,9 +607,7 @@
 
     const name = [state.user.firstName, state.user.lastName].filter(Boolean).join(" ") ||
       (state.user.username ? `@${state.user.username}` : `User ${state.user.userId}`);
-    $("user-name").textContent = state.forced ? `${name} (local)` : name;
-    $("account-btn").disabled = state.forced;
-    $("account-btn").title = state.forced ? "Local session" : "Sign out";
+    $("account-btn").dataset.name = state.forced ? `${name} (local)` : name;
     loadBrokerStatus();
 
     const avatar = $("user-avatar");
@@ -592,9 +651,8 @@
 
   function switchMainView(view, shouldLoad = true) {
     state.mainView = view;
-    document.querySelectorAll("[data-main-view]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mainView === view);
-    });
+    $("portfolio-home").classList.toggle("active", view === "personal");
+    $("portfolio-home-mobile").classList.toggle("active", view === "personal");
     $("personal-view").classList.toggle("hidden", view !== "personal");
     $("ticker-view").classList.toggle("hidden", view !== "ticker");
     if (shouldLoad) {
@@ -609,7 +667,6 @@
     if (!cleaned) return;
     state.activeSymbol = cleaned;
     closeMobileSidebar();
-    closeMobileSearch();
     switchMainView("ticker", false);
     loadTickerView(cleaned);
   }
@@ -639,7 +696,22 @@
     }
   }
 
+  function renderPortfolioHome() {
+    const summary = state.overview?.summary;
+    if (!state.overview) {
+      $("home-worth").innerHTML = skeleton("64px", 13);
+      $("home-today").innerHTML = skeleton("90px", 11);
+      return;
+    }
+    $("home-worth").textContent = summary ? formatMoney(summary.netWorth, state.currency, 0) : "";
+    $("home-today").textContent = summary && isNumber(summary.dailyPnl)
+      ? `${formatSignedMoney(summary.dailyPnl)} · ${formatSignedPct(summary.dailyPct)}`
+      : "";
+    $("home-today").className = signClass(summary?.dailyPnl);
+  }
+
   function renderOverviewViews() {
+    renderPortfolioHome();
     if (state.personalSection === "positions") renderPositions();
     else if (state.personalData) renderPersonalChart();
     renderSubViewTabs();
@@ -1808,22 +1880,27 @@
     return [...state.searchLocal, ...state.searchRemote];
   }
 
+  function openSearch() {
+    closePopovers();
+    closeMobileSidebar();
+    $("search-overlay").classList.remove("hidden");
+    $("global-search").focus();
+    $("global-search").select();
+    renderSearchDropdown();
+  }
+
   function closeSearch() {
-    $("search-results").classList.add("hidden");
+    $("search-overlay").classList.add("hidden");
+    $("global-search").value = "";
+    $("global-search").blur();
     state.searchLocal = [];
     state.searchRemote = [];
     state.searchIdx = -1;
-  }
-
-  function closeMobileSearch() {
-    $("topbar").classList.remove("searching");
+    state.searchSeq++;
   }
 
   function pickSearchItem(item) {
-    $("global-search").value = "";
     closeSearch();
-    closeMobileSearch();
-    $("global-search").blur();
     openTicker(item.symbol);
   }
 
@@ -1831,7 +1908,7 @@
     const box = $("search-results");
     const query = $("global-search").value.trim();
     if (!query) {
-      box.classList.add("hidden");
+      box.innerHTML = `<div class="search-empty">Type a ticker, a label or an option like <b>NVDA C300</b>.</div>`;
       return;
     }
     const itemHtml = (item, idx) => `
@@ -1854,7 +1931,6 @@
     }
     if (!html) html = `<div class="search-empty">${pending ? "Searching…" : `No results for “${escapeHtml(query)}”. Press Enter to open it anyway.`}</div>`;
     box.innerHTML = html;
-    box.classList.remove("hidden");
     box.querySelectorAll(".search-item").forEach((el) => {
       el.addEventListener("mousedown", (event) => {
         event.preventDefault();
@@ -1872,7 +1948,10 @@
       const query = input.value.trim();
       clearTimeout(searchDebounce);
       if (!query) {
-        closeSearch();
+        state.searchLocal = [];
+        state.searchRemote = [];
+        state.searchIdx = -1;
+        renderSearchDropdown();
         return;
       }
       state.searchLocal = searchLocal(query);
@@ -1919,33 +1998,21 @@
         if (picked) pickSearchItem(picked);
       } else if (event.key === "Escape") {
         closeSearch();
-        closeMobileSearch();
-        input.blur();
       }
     });
 
-    input.addEventListener("blur", () => setTimeout(closeSearch, 150));
-    input.addEventListener("focus", () => {
-      if (input.value.trim()) input.dispatchEvent(new Event("input"));
+    $("search-overlay").addEventListener("pointerdown", (event) => {
+      if (event.target === event.currentTarget) closeSearch();
     });
-
-    $("search-open").addEventListener("click", () => {
-      $("topbar").classList.add("searching");
-      input.focus();
-    });
-    $("search-close").addEventListener("click", () => {
-      input.value = "";
-      closeSearch();
-      closeMobileSearch();
-    });
+    $("search-open").addEventListener("click", openSearch);
+    $("search-open-mobile").addEventListener("click", openSearch);
 
     window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closePopovers();
       if ((event.key === "/" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")) &&
         !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
         event.preventDefault();
-        $("topbar").classList.add("searching");
-        input.focus();
-        input.select();
+        openSearch();
       }
     });
   }
@@ -1976,9 +2043,20 @@
 
   function bindEvents() {
     bindSearch();
-    $("theme-toggle").addEventListener("click", toggleTheme);
     $("refresh-btn").addEventListener("click", () => refreshAll(true));
-    $("brand-home").addEventListener("click", () => switchMainView("personal"));
+    for (const id of ["brand-home", "portfolio-home", "portfolio-home-mobile"]) {
+      $(id).addEventListener("click", () => {
+        closeMobileSidebar();
+        switchMainView("personal");
+      });
+    }
+    $("broker-status").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
+    $("broker-status-mobile").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
+    $("account-btn").addEventListener("click", (event) => openPopover("account-popover", event.currentTarget, renderAccountPopover));
+    document.addEventListener("pointerdown", (event) => {
+      if (event.target.closest(".popover, #broker-status, #broker-status-mobile, #account-btn")) return;
+      closePopovers();
+    });
 
     $("sidebar-toggle").addEventListener("click", () => {
       const open = $("tickers-sidebar").classList.toggle("open");
@@ -1986,24 +2064,6 @@
     });
     $("sidebar-scrim").addEventListener("click", closeMobileSidebar);
 
-    $("account-btn").addEventListener("click", async () => {
-      if (state.forced) return;
-      if (state.brokerTimer) clearTimeout(state.brokerTimer);
-      await fetch("/api/auth/logout", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "X-Requested-With": "EyriWeb" },
-      }).catch(() => {});
-      state.user = null;
-      state.overview = null;
-      state.personalData = null;
-      state.tickerData = null;
-      showLogin();
-    });
-
-    document.querySelectorAll("[data-main-view]").forEach((btn) => {
-      btn.addEventListener("click", () => switchMainView(btn.dataset.mainView));
-    });
 
     bindSegment("sidebar-tabs", (btn) => {
       state.panelTab = btn.dataset.panelTab;
