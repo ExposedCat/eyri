@@ -175,3 +175,12 @@ Deno.test("Momentum replays purchases against IUMO.L and rejects other listings 
     get: () => Promise.reject(new Error("HTTP 429")),
   }, "momentum"), /Momentum.*IUMO.L.*unavailable/);
 });
+
+Deno.test("any USD ticker can be the benchmark, while presets still require their ETF listing", () => {
+  const stock = { ...history, symbol: "NVDA", instrumentType: "EQUITY" };
+  const result = buildChartBenchmark(stock, purchases, "2026-01-02", "2026-05-01", { name: "NVDA", symbol: "NVDA" });
+  equal(result.label, "If NVDA");
+  near(result.points.at(-1)!.gain, 1000 * 0.21 + 1000 * 0.1);
+  throws(() => buildChartBenchmark({ ...history, instrumentType: "EQUITY" }, purchases, "2026-01-02", "2026-05-01"), /ETF/);
+  throws(() => buildChartBenchmark({ ...stock, currency: "EUR" }, purchases, "2026-01-02", "2026-05-01", { name: "NVDA", symbol: "NVDA" }), /USD prices/);
+});

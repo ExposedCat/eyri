@@ -76,6 +76,12 @@ export function ensureWebSchema(db: Database) {
     CREATE INDEX IF NOT EXISTS web_watchlist_user_added_idx
       ON web_watchlist(user_id, added_at);
 
+    CREATE TABLE IF NOT EXISTS web_watchlist_seeded (
+      user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+      symbol TEXT NOT NULL,
+      PRIMARY KEY (user_id, symbol)
+    );
+
     CREATE TABLE IF NOT EXISTS web_personal_chart_cache (
       cache_key TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,

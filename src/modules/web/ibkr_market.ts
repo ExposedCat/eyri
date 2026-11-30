@@ -13,6 +13,7 @@ import { getIbkrHostPort, parseIbkrCredentials } from "../integrations/ibkr/cred
 import { isIbkrStatusMessage } from "../integrations/ibkr/connection.ts";
 import { ibkrSessions } from "../integrations/ibkr/session.ts";
 import { logFetch } from "../../utils/fetch_logging.ts";
+import { yahooOptionContract } from "../market_data/options.ts";
 import {
   type BarSession,
   computeMarketSession,
@@ -394,14 +395,14 @@ function reqHistoricalBarsOnce(
   return new Promise((resolve, reject) => {
     let done = false;
     const bars: RawIbBar[] = [];
-    const finish = (err?: Error) => {
+    const finish = (err?: Error, rejectedByIbkr = false) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       api.off(EventName.historicalData, onBar);
       api.off(EventName.error, onError);
       if (err) {
-        try { api.cancelHistoricalData(reqId); } catch { /* ignore */ }
+        if (!rejectedByIbkr) api.cancelHistoricalData(reqId);
         reject(err);
       } else {
         resolve(bars);
@@ -434,7 +435,7 @@ function reqHistoricalBarsOnce(
     };
     const onError = (error: Error, code: number, id: number) => {
       if (id === reqId && !isIbkrStatusMessage(code)) {
-        finish(new Error(error?.message || `IBKR historical data error (${code})`));
+        finish(new Error(error?.message || `IBKR historical data error (${code})`), true);
       }
     };
     const timer = setTimeout(() => finish(new Error("IBKR historical data timed out.")), timeoutMs);
@@ -473,6 +474,7 @@ function reqQuoteSnapshotOnce(
     let done = false;
     const ticks = new Map<number, number>();
     let delayed = true;
+    let rejectedByIbkr = false;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = () => {
@@ -483,7 +485,7 @@ function reqQuoteSnapshotOnce(
       api.off(EventName.tickPrice, onPrice);
       api.off(EventName.marketDataType, onType);
       api.off(EventName.error, onError);
-      try { api.cancelMktData(reqId); } catch { /* ignore */ }
+      if (!rejectedByIbkr) api.cancelMktData(reqId);
       resolve({
         last: ticks.get(4) ?? ticks.get(68) ?? null,
         close: ticks.get(9) ?? ticks.get(75) ?? null,
@@ -514,6 +516,7 @@ function reqQuoteSnapshotOnce(
     };
     const onError = (_err: Error, code: number, id: number) => {
       if (id === reqId && !isIbkrStatusMessage(code) && code !== 10167) {
+        rejectedByIbkr = true;
         finish();
       }
     };
@@ -621,6 +624,7 @@ export async function fetchTickerChartViaIbkr(
   if (!integration) return null;
   const symbolKey = sanitizeSymbol(rawSymbol);
   if (!symbolKey) throw new Error("Invalid ticker symbol.");
+  if (yahooOptionContract(symbolKey)) return null;
 
   const cacheKey = `${integration.id}:${symbolKey}:${range}`;
   const cached = ibChartCache.get(cacheKey);
@@ -892,7 +896,7 @@ export async function fetchTickerSnapshotsViaIbkr(
           api.off(EventName.tickPrice, onPrice);
           api.off(EventName.error, onError);
           for (const reqId of reqToSym.keys()) {
-            try { api.cancelMktData(reqId); } catch { /* ignore */ }
+            if (!errored.has(reqId)) api.cancelMktData(reqId);
           }
         }
 

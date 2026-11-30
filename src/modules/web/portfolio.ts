@@ -1,4 +1,8 @@
-import { fetchConversionRates } from "../../utils/exchange_rates.ts";
+import {
+  fetchConversionRates,
+  fetchHistoricalUsdConversionRates,
+  historicalUsdFactor,
+} from "../../utils/exchange_rates.ts";
 import { getUserBucket, getUserBuckets } from "../database/bucket.ts";
 import { getUserIntegrations } from "../database/integration.ts";
 import type { Database } from "../database/setup.ts";
@@ -7,14 +11,24 @@ import { describeIntegration } from "../integrations/description.ts";
 import { fetchIntegratedIbkrStockQuotes } from "../integrations/ibkr/quotes.ts";
 import { conversionFactor } from "../integrations/usd.ts";
 import { defaultYahooSymbols } from "../market_data/symbols.ts";
+import { dayAfter } from "../market_data/history.ts";
 import { readYahooMapping } from "../market_data/mappings.ts";
 import { yahooOptionContract } from "../market_data/options.ts";
 import {
   type AllTimeDataset,
+  hasChartBenchmarkInputs,
+  historyCache,
   loadAllTimeDataset,
   switchChartBenchmarks,
 } from "../tickers/alltime_chart.ts";
-import { type ChartBenchmarkIndex } from "../tickers/chart_benchmark.ts";
+import { benchmarkForKind, benchmarkWithFundingBasis } from "../tickers/benchmark_capital.ts";
+import {
+  CHART_BENCHMARKS,
+  type ChartBenchmarkIndex,
+  loadChartBenchmark,
+} from "../tickers/chart_benchmark.ts";
+import { withChartGifts } from "../tickers/chart_gifts.ts";
+import { readTickerLabelPreferences } from "../tickers/decorations.ts";
 import {
   isOptionPosition,
   isStockPosition,
@@ -33,8 +47,12 @@ export type WatchlistItem = {
   addedAt: number;
 };
 
+const EMOJI_PATTERN = /\p{Extended_Pictographic}|\p{Emoji_Modifier}|\p{Regional_Indicator}|\u200D|\uFE0F/gu;
+
 export type WebPersonalChartKind = "alltime" | "perf" | "worth";
-export type WebBenchmarkOption = "none" | ChartBenchmarkIndex;
+export type WebBenchmarkOption = "none" | ChartBenchmarkIndex | string;
+
+export const isPresetBenchmark = (value: string): value is ChartBenchmarkIndex => Object.hasOwn(CHART_BENCHMARKS, value);
 
 export type PersonalChartPoint = {
   date: string;
@@ -112,6 +130,7 @@ type CacheBucket = {
   views: Map<string, ViewCacheEntry>;
   datasets: Map<string, { createdAt: number; expiresAt: number; promise: Promise<AllTimeDataset> }>;
   fxResponses: Map<string, { expiresAt: number; status: number; body: string }>;
+  customBenchmarks: Map<string, { expiresAt: number; promise: Promise<NonNullable<AllTimeDataset["benchmark"]>> }>;
 };
 
 const VIEW_CACHE_TTL_MS = 60_000;
@@ -121,6 +140,8 @@ const TICKER_CONTEXT_TTL_MS = 60_000;
 const DATASET_CACHE_TTL_MS = 120_000;
 const PERSISTENT_CHART_FRESH_MS = 5 * 60_000;
 const FX_CACHE_TTL_MS = 120_000;
+const CUSTOM_BENCHMARK_TTL_MS = 10 * 60_000;
+const WATCHLIST_LIMIT = 40;
 const dbCaches = new WeakMap<Database, CacheBucket>();
 const backgroundChartRefreshes = new WeakMap<Database, Map<string, Promise<void>>>();
 
@@ -215,6 +236,7 @@ function getDbCache(db: Database): CacheBucket {
       views: new Map(),
       datasets: new Map(),
       fxResponses: new Map(),
+      customBenchmarks: new Map(),
     };
     dbCaches.set(db, bucket);
   }
@@ -355,12 +377,44 @@ export function addWatchlistSymbol(
   if (existing) {
     return { symbol: existing.symbol, addedAt: Date.parse(existing.added_at) || nowMs };
   }
-  if (count >= 40) {
-    throw new Error("Watchlist limit reached (max 40 tickers).");
+  if (count >= WATCHLIST_LIMIT) {
+    throw new Error(`Watchlist limit reached (max ${WATCHLIST_LIMIT} tickers).`);
   }
   db.prepare("INSERT INTO web_watchlist (user_id, symbol, added_at) VALUES (?, ?, ?)")
     .run(userId, symbol, new Date(nowMs).toISOString());
   return { symbol, addedAt: nowMs };
+}
+
+function seedWatchlist(db: Database, userId: number, rawSymbols: string[]) {
+  const seeded = new Set(
+    (db.prepare("SELECT symbol FROM web_watchlist_seeded WHERE user_id = ?").all(userId) as { symbol: string }[])
+      .map((row) => row.symbol),
+  );
+  const symbols = [...new Set(rawSymbols.map(sanitizeSymbol))]
+    .filter((symbol): symbol is string => symbol !== null && !seeded.has(symbol));
+  if (!symbols.length) return;
+  const watched = new Set(listWatchlist(db, userId).map((item) => item.symbol));
+  const markSeeded = db.prepare("INSERT OR IGNORE INTO web_watchlist_seeded (user_id, symbol) VALUES (?, ?)");
+  for (const symbol of symbols) {
+    if (!watched.has(symbol)) {
+      if (watched.size >= WATCHLIST_LIMIT) return;
+      addWatchlistSymbol(db, userId, symbol);
+      watched.add(symbol);
+    }
+    markSeeded.run(userId, symbol);
+  }
+}
+
+async function readTickerLabels(db: Database, userId: number) {
+  const labels = await readTickerLabelPreferences(userId, db);
+  return (...candidates: string[]) => {
+    for (const candidate of candidates) {
+      const label = labels[candidate.trim().toUpperCase()];
+      const text = typeof label === "string" ? label.replace(EMOJI_PATTERN, "").replace(/\s+/g, " ").trim() : "";
+      if (text) return text;
+    }
+    return null;
+  };
 }
 
 export function removeWatchlistSymbol(db: Database, userId: number, rawSymbol: string): boolean {
@@ -390,7 +444,7 @@ function formatOptionDisplay(ticker: string): {
   const strike = occMatch ? Number(occMatch[2]) / 1000 : 0;
   const strikeText = Number.isInteger(strike) ? String(strike) : String(Number(strike.toFixed(2)));
   return {
-    displayTicker: `${opt.underlying} $${strikeText}${right}`,
+    displayTicker: `${opt.underlying} ${right}${strikeText}`,
     optionMeta: {
       underlying: opt.underlying,
       expiry: opt.expiry,
@@ -449,7 +503,12 @@ export async function loadWebOverview(
     kind: integration.kind,
     description: describeIntegration(integration),
   }));
-  const watchlist = listWatchlist(db, userId);
+  const labelOf = await readTickerLabels(db, userId);
+  const labeledWatchlist = () =>
+    listWatchlist(db, userId).map((item) => ({
+      ...item,
+      label: labelOf(item.symbol, `${item.symbol}.US`, item.symbol.split(".")[0]),
+    }));
 
   if (bucketName !== null && !getUserBucket(db, userId, bucketName)) {
     throw new Error(`Bucket not found: ${bucketName}`);
@@ -463,7 +522,7 @@ export async function loadWebOverview(
       hasIntegrations: false,
       buckets,
       integrations,
-      watchlist,
+      watchlist: labeledWatchlist(),
       summary: null,
       holdings: [],
       allocation: [],
@@ -631,6 +690,7 @@ export async function loadWebOverview(
       return {
         ticker: item.ticker,
         displayTicker,
+        label: labelOf(item.ticker),
         optionMeta,
         yahooSymbol,
         assetType: item.assetType,
@@ -650,6 +710,14 @@ export async function loadWebOverview(
     })
     .sort((a, b) => Math.abs(b.value ?? 0) - Math.abs(a.value ?? 0));
 
+  seedWatchlist(
+    db,
+    userId,
+    holdings
+      .filter((holding) => holding.assetType === "stock" || holding.optionMeta)
+      .map((holding) => holding.optionMeta?.underlying ?? holding.yahooSymbol),
+  );
+
   return {
     currency,
     bucketName,
@@ -657,7 +725,7 @@ export async function loadWebOverview(
     hasIntegrations: true,
     buckets,
     integrations,
-    watchlist,
+    watchlist: labeledWatchlist(),
     summary: {
       netWorth: worth?.total?.value ?? null,
       cash: typeof worth?.cash === "number" ? worth.cash : null,
@@ -884,11 +952,26 @@ export async function loadWebPersonalChart(
     }
   }
 
-  if (
-    benchmarkOption !== "none" &&
+  if (benchmarkOption !== "none" && !isPresetBenchmark(benchmarkOption) && hasChartBenchmarkInputs(dataset)) {
+    try {
+      dataset = {
+        ...dataset,
+        benchmark: await loadTickerBenchmark(db, dataset, benchmarkOption, datasetKey, request),
+      };
+    } catch (error) {
+      dataset = {
+        ...dataset,
+        benchmark: undefined,
+        notes: [
+          ...(dataset.notes ?? []),
+          `Benchmark unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        ],
+      };
+    }
+  } else if (
+    isPresetBenchmark(benchmarkOption) &&
     benchmarkOption !== dataset.benchmarkIndex &&
-    dataset.benchmarkPurchases &&
-    (dataset.benchmark || dataset.benchmarkInputsReady)
+    hasChartBenchmarkInputs(dataset)
   ) {
     try {
       const [switched] = await switchChartBenchmarks(db, [dataset], benchmarkOption);
@@ -961,6 +1044,63 @@ export async function loadWebPersonalChart(
   };
 }
 
+function usdHistoryCache(db: Database, request: typeof fetch) {
+  const base = historyCache(db);
+  return {
+    async get(symbol: string, start: string, end?: string) {
+      const history = await base.get(symbol, start, end);
+      if (history.currency === "USD") return history;
+      const currency = history.currency === "GBX" ? "GBP" : history.currency;
+      const scale = history.currency === "GBX" ? 0.01 : 1;
+      const rates = await fetchHistoricalUsdConversionRates(
+        [currency],
+        dayAfter(start, -10),
+        end ?? new Date().toISOString().slice(0, 10),
+        request,
+      );
+      return {
+        ...history,
+        currency: "USD",
+        bars: history.bars.map((bar) => ({
+          ...bar,
+          close: bar.close * scale * historicalUsdFactor(rates, currency, bar.date),
+        })),
+      };
+    },
+  };
+}
+
+function loadTickerBenchmark(
+  db: Database,
+  dataset: AllTimeDataset,
+  symbol: string,
+  datasetKey: string,
+  request: typeof fetch,
+) {
+  const cache = getDbCache(db).customBenchmarks;
+  const last = dataset.points.at(-1);
+  const key = `${datasetKey}:${dataset.points.length}:${last?.date}:${last?.gain}:${symbol}`;
+  const now = Date.now();
+  const hit = cache.get(key);
+  if (hit && hit.expiresAt > now) return hit.promise;
+  const promise = loadChartBenchmark(
+    dataset.benchmarkPurchases!,
+    dataset.points[0].date,
+    dataset.points.at(-1)!.date,
+    usdHistoryCache(db, request),
+    { name: symbol, symbol },
+    dataset.benchmarkValuations,
+  ).then((benchmark) =>
+    benchmarkForKind(
+      benchmarkWithFundingBasis(withChartGifts(benchmark, dataset.benchmarkGifts ?? []), dataset.benchmarkFundingBasis),
+      dataset.kind ?? "alltime",
+    )
+  );
+  promise.catch(() => cache.delete(key));
+  cache.set(key, { expiresAt: now + CUSTOM_BENCHMARK_TTL_MS, promise });
+  return promise;
+}
+
 const tickerContextCache = new WeakMap<
   Database,
   Map<string, { at: number; promise: Promise<UserTickerContext | null>; value?: UserTickerContext | null }>
@@ -1021,6 +1161,7 @@ async function computeUserTickerContext(
     if (norm === symbol) return true;
     const mapped = readYahooMapping(db, norm)?.toUpperCase();
     if (mapped && mapped === symbol) return true;
+    if (yahooOptionContract(norm)?.symbol === symbol) return true;
     const base = symbol.split(".")[0];
     if (norm === base && symbol.includes(".")) return true;
     return false;
@@ -1041,40 +1182,41 @@ async function computeUserTickerContext(
       chart: runtime?.chart ?? loadAllTimeDataset,
     };
 
-    const [stocksRes, dpnlRes] = await Promise.allSettled([
+    const [stocksRes, optionsRes, dpnlRes] = await Promise.allSettled([
       runReport(db, "stocks", { userId }, fastRuntime),
+      runReport(db, "options", { userId }, fastRuntime),
       runReport(db, "dpnl", { userId }, fastRuntime),
     ]);
 
     let position: UserTickerContext["position"] = null;
-    if (stocksRes.status === "fulfilled") {
-      const positions = (stocksRes.value as { positions?: Record<string, unknown>[] }).positions ?? [];
-      const found = positions.find((p) => typeof p.ticker === "string" && matchesSymbol(p.ticker));
-      if (found) {
-        let dailyPnl: number | null = null;
-        let dailyPct: number | null = null;
-        if (dpnlRes.status === "fulfilled") {
-          const dPositions = (dpnlRes.value as { positions?: Record<string, unknown>[] }).positions ?? [];
-          const dFound = dPositions.find((p) => typeof p.ticker === "string" && matchesSymbol(p.ticker));
-          if (dFound) {
-            dailyPnl = typeof dFound.pnl === "number" ? dFound.pnl : null;
-            dailyPct = typeof dFound.returnPct === "number" ? dFound.returnPct : null;
-          }
+    const positions = [stocksRes, optionsRes].flatMap((result) =>
+      result.status === "fulfilled" ? (result.value as { positions?: Record<string, unknown>[] }).positions ?? [] : []
+    );
+    const found = positions.find((p) => typeof p.ticker === "string" && matchesSymbol(p.ticker));
+    if (found) {
+      let dailyPnl: number | null = null;
+      let dailyPct: number | null = null;
+      if (dpnlRes.status === "fulfilled") {
+        const dPositions = (dpnlRes.value as { positions?: Record<string, unknown>[] }).positions ?? [];
+        const dFound = dPositions.find((p) => typeof p.ticker === "string" && matchesSymbol(p.ticker));
+        if (dFound) {
+          dailyPnl = typeof dFound.pnl === "number" ? dFound.pnl : null;
+          dailyPct = typeof dFound.returnPct === "number" ? dFound.returnPct : null;
         }
-        position = {
-          ticker: String(found.ticker),
-          amount: Number(found.amount ?? 0),
-          averagePrice: typeof found.averagePrice === "number" ? found.averagePrice : null,
-          currentPrice: typeof found.currentPrice === "number" ? found.currentPrice : null,
-          cost: typeof found.cost === "number" ? found.cost : null,
-          value: typeof found.value === "number" ? found.value : null,
-          pnl: typeof found.pnl === "number" ? found.pnl : null,
-          returnPct: typeof found.returnPct === "number" ? found.returnPct : null,
-          dailyPnl,
-          dailyPct,
-          period: typeof found.period === "string" ? found.period : null,
-        };
       }
+      position = {
+        ticker: String(found.ticker),
+        amount: Number(found.amount ?? 0),
+        averagePrice: typeof found.averagePrice === "number" ? found.averagePrice : null,
+        currentPrice: typeof found.currentPrice === "number" ? found.currentPrice : null,
+        cost: typeof found.cost === "number" ? found.cost : null,
+        value: typeof found.value === "number" ? found.value : null,
+        pnl: typeof found.pnl === "number" ? found.pnl : null,
+        returnPct: typeof found.returnPct === "number" ? found.returnPct : null,
+        dailyPnl,
+        dailyPct,
+        period: typeof found.period === "string" ? found.period : null,
+      };
     }
 
     const trades: UserTickerTrade[] = [];

@@ -514,8 +514,9 @@ function setTickerDisplayValue(
 
 export async function readTickerLabelPreferences(
   userId: string | number,
+  database?: Database,
 ): Promise<TickerLabelPreferences> {
-  const db = await getDatabase();
+  const db = database ?? await getDatabase();
   ensureTickerDisplaySchema(db);
   const rows = db
     .prepare(`

@@ -24,6 +24,10 @@ export function isIbkrStatusMessage(code?: number) {
     (code !== undefined && code >= 2100 && code <= 2199);
 }
 
+export function isForeignIbkrError(id: unknown, ownId?: number) {
+  return typeof id === "number" && id >= 0 && id !== ownId;
+}
+
 export function connectIbkrOnce(
   config: IbkrConnectionConfig,
   createApi = (host: string, port: number) => new IBApi({ host, port }),

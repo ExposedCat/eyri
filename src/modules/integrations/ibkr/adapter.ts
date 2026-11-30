@@ -29,6 +29,7 @@ import {
   connectIbkrOnce,
   ibkrRequestError,
   type IbkrConnectionConfig,
+  isForeignIbkrError,
   isIbkrStatusMessage,
 } from "./connection.ts";
 
@@ -96,8 +97,8 @@ async function getManagedAccount(api: IBApi, config: IbkrConnectionConfig) {
       new Promise<string[]>((resolve, reject) => {
         const onAccounts = (accounts: string) =>
           resolve(accounts.split(",").filter(Boolean));
-        const onError = (error: unknown, code?: number) => {
-          if (isIbkrStatusMessage(code)) return;
+        const onError = (error: unknown, code?: number, id?: number) => {
+          if (isIbkrStatusMessage(code) || isForeignIbkrError(id)) return;
           reject(normalizeError(error, code));
         };
         const onDisconnected = () =>
@@ -408,6 +409,7 @@ async function fetchTodayExecutions(
         const onError = (...args: unknown[]) => {
           const code = args[1];
           if (typeof code === "number" && isIbkrStatusMessage(code)) return;
+          if (isForeignIbkrError(args[2], EXECUTION_SYNC_REQUEST_ID)) return;
           cleanup();
           reject(normalizeIbkrCallbackError(args));
         };
@@ -807,8 +809,8 @@ async function getAccountPortfolio(
           cleanup();
           resolve();
         };
-        const onError = (error: unknown, code?: number) => {
-          if (isIbkrStatusMessage(code)) return;
+        const onError = (error: unknown, code?: number, id?: number) => {
+          if (isIbkrStatusMessage(code) || isForeignIbkrError(id)) return;
           cleanup();
           reject(normalizeError(error, code));
         };
@@ -991,8 +993,8 @@ export async function readIbkrAccountSnapshot(
   const onEnd = (id: number) => {
     if (id === requestId) resolveRequest();
   };
-  const onError = (error: unknown, code?: number) => {
-    if (isIbkrStatusMessage(code)) return;
+  const onError = (error: unknown, code?: number, id?: number) => {
+    if (isIbkrStatusMessage(code) || isForeignIbkrError(id, requestId)) return;
     rejectRequest(normalizeError(error, code));
   };
   try {
@@ -1062,8 +1064,8 @@ export async function readIbkrCashBalances(
   const onEnd = (account: string) => {
     if (account === accountId) resolveRequest();
   };
-  const onError = (error: unknown, code?: number) => {
-    if (isIbkrStatusMessage(code)) return;
+  const onError = (error: unknown, code?: number, id?: number) => {
+    if (isIbkrStatusMessage(code) || isForeignIbkrError(id)) return;
     rejectRequest(normalizeError(error, code));
   };
   try {

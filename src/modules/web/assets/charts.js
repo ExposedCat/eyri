@@ -1,5 +1,6 @@
-// Interactive high-DPI editorial financial Canvas chart engine.
 window.EyriCharts = (() => {
+  const CALLOUT_FONT = "600 12px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
+  const AXIS_FONT = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
   const CSS = () => {
     const s = getComputedStyle(document.documentElement);
     const get = (name, fallback) => s.getPropertyValue(name).trim() || fallback;
@@ -9,6 +10,7 @@ window.EyriCharts = (() => {
       muted: get("--text-3", "#6c6b65"),
       line: get("--line", "rgba(255,255,255,0.09)"),
       bg: get("--bg", "#09090b"),
+      float: get("--bg-float", "#131418"),
       green: get("--green", "#12d27a"),
       red: get("--red", "#ff4c5e"),
       accent: get("--accent", "#4d9bff"),
@@ -18,24 +20,25 @@ window.EyriCharts = (() => {
     };
   };
 
-  function setupCanvas(canvas) {
+  function setupCanvas(canvas, devicePixels) {
     const rect = canvas.getBoundingClientRect();
-    // Size the bitmap to the exact device-pixel size of the element. Rounding CSS width first
-    // (or capping DPR) makes the browser resample the bitmap, which looks blurry on
-    // fractional scaling (125%/150%) and 3x screens.
-    const dpr = Math.min(window.devicePixelRatio || 1, 4);
+    const dpr = window.devicePixelRatio || 1;
     const width = Math.max(100, rect.width);
     const height = Math.max(100, rect.height);
-    const pxW = Math.max(1, Math.round(width * dpr));
-    const pxH = Math.max(1, Math.round(height * dpr));
+    const pxW = devicePixels?.width || Math.max(1, Math.round(width * dpr));
+    const pxH = devicePixels?.height || Math.max(1, Math.round(height * dpr));
     if (canvas.width !== pxW || canvas.height !== pxH) {
       canvas.width = pxW;
       canvas.height = pxH;
     }
     const ctx = canvas.getContext("2d");
-    ctx.setTransform(pxW / width, 0, 0, pxH / height, 0, 0);
+    const scale = pxW / width;
+    ctx.setTransform(scale, 0, 0, pxH / height, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    return { ctx, width, height };
+    const hairlinePx = Math.max(1, Math.round(scale));
+    const hairline = hairlinePx / scale;
+    const crisp = (value) => (Math.round(value * scale - hairlinePx / 2) + hairlinePx / 2) / scale;
+    return { ctx, width, height, hairline, crisp };
   }
 
   function niceTicks(min, max, count = 5) {
@@ -58,24 +61,29 @@ window.EyriCharts = (() => {
     return ticks;
   }
 
-  function drawCallout(ctx, x, y, text, color, bg, align = "center") {
+  function drawCallout(ctx, x, y, text, color, colors, align = "center", right = null) {
     ctx.save();
-    ctx.font = "600 12.5px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
+    ctx.font = CALLOUT_FONT;
     const padX = 7;
     const h = 22;
-    const w = ctx.measureText(text).width + padX * 2;
+    const w = Math.round(ctx.measureText(text).width + padX * 2);
+    const limit = right ?? ctx.canvas.getBoundingClientRect().width - 2;
     let rx = x - w / 2;
     if (align === "left") rx = x;
     if (align === "right") rx = x - w;
-    const ry = y - h / 2;
-    ctx.fillStyle = bg;
+    rx = Math.round(Math.max(2, Math.min(limit - w, rx)));
+    const ry = Math.round(y - h / 2);
+    ctx.fillStyle = colors.float;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(rx, ry, w, h, 5);
+    ctx.roundRect(rx + 0.5, ry + 0.5, w - 1, h - 1, 6);
     ctx.fill();
+    ctx.stroke();
     ctx.fillStyle = color;
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
-    ctx.fillText(text, rx + padX, y + 0.5);
+    ctx.fillText(text, rx + padX, ry + h / 2 + 0.5);
     ctx.restore();
   }
 
@@ -113,11 +121,7 @@ window.EyriCharts = (() => {
       ctx.fill();
       ctx.stroke();
     }
-    ctx.font = "600 12.5px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
-    const w = ctx.measureText(label).width + 14;
-    const canvasW = ctx.canvas.getBoundingClientRect().width;
-    const cx = Math.max(w / 2 + 4, Math.min(canvasW - w / 2 - 4, (left + right) / 2));
-    drawCallout(ctx, cx, top + 11, label, "#fff", color);
+    drawCallout(ctx, (left + right) / 2, top + 11, label, color, colors);
     ctx.restore();
   }
 
@@ -129,13 +133,14 @@ window.EyriCharts = (() => {
   function attachInteractive(canvas, renderFn, onHover) {
     let hoverX = null;
     let dragStartX = null;
+    let devicePixels = null;
     const selection = () =>
       dragStartX !== null && hoverX !== null && Math.abs(hoverX - dragStartX) >= 4
         ? { from: dragStartX, to: hoverX }
         : null;
     const draw = () => {
       const sel = selection();
-      renderFn(sel ? null : hoverX, sel);
+      renderFn(sel ? null : hoverX, sel, devicePixels);
       if (sel && onHover) onHover(null);
     };
 
@@ -174,16 +179,25 @@ window.EyriCharts = (() => {
       if (!inside && onHover) onHover(null);
     };
 
-    const ro = new ResizeObserver(() => draw());
-    ro.observe(canvas);
-    canvas.style.cursor = "crosshair";
+    const ro = new ResizeObserver((entries) => {
+      const box = entries[0]?.devicePixelContentBoxSize?.[0];
+      devicePixels = box ? { width: box.inlineSize, height: box.blockSize } : null;
+      draw();
+    });
+    try {
+      ro.observe(canvas, { box: "device-pixel-content-box" });
+    } catch {
+      ro.observe(canvas);
+    }
     canvas.addEventListener("mousemove", onMove);
     canvas.addEventListener("mouseleave", onLeave);
     canvas.addEventListener("mousedown", onDown);
     window.addEventListener("mousemove", onWindowMove);
     window.addEventListener("mouseup", onUp);
+    canvas.addEventListener("touchstart", onMove, { passive: true });
     canvas.addEventListener("touchmove", onMove, { passive: true });
     canvas.addEventListener("touchend", onLeave);
+    canvas.addEventListener("touchcancel", onLeave);
 
     draw();
 
@@ -196,10 +210,31 @@ window.EyriCharts = (() => {
         canvas.removeEventListener("mousedown", onDown);
         window.removeEventListener("mousemove", onWindowMove);
         window.removeEventListener("mouseup", onUp);
+        canvas.removeEventListener("touchstart", onMove);
         canvas.removeEventListener("touchmove", onMove);
         canvas.removeEventListener("touchend", onLeave);
+        canvas.removeEventListener("touchcancel", onLeave);
       },
     };
+  }
+
+  function yExtent(points, mode, kind) {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const point of points) {
+      for (const value of mode === "pct" ? [point.returnPct, point.benchmarkReturnPct] : [point.value, point.benchmarkValue]) {
+        if (value === null || !Number.isFinite(value)) continue;
+        minY = Math.min(minY, value);
+        maxY = Math.max(maxY, value);
+      }
+    }
+    if (!Number.isFinite(minY)) return [minY, maxY];
+    if (kind !== "worth") {
+      minY = Math.min(minY, 0);
+      maxY = Math.max(maxY, 0);
+    }
+    const span = maxY - minY || Math.abs(maxY) * 0.1 || 1;
+    return [minY - span * 0.08, maxY + span * 0.12];
   }
 
   function createPersonalChart(canvas, config) {
@@ -216,39 +251,21 @@ window.EyriCharts = (() => {
 
     const purchaseSet = new Set(purchaseDates);
 
-    return attachInteractive(canvas, (hoverX, sel) => {
-      const { ctx, width, height } = setupCanvas(canvas);
+    return attachInteractive(canvas, (hoverX, sel, devicePixels) => {
+      const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
       const colors = CSS();
       if (!points || points.length < 1) return;
 
-      const pad = { top: 28, right: 78, bottom: 32, left: 6 };
+      ctx.font = AXIS_FONT;
+      const axisWidth = Math.max(...niceTicks(...yExtent(points, mode, kind), 4).map((tick) => ctx.measureText(formatY(tick)).width));
+      const pad = { top: 30, right: Math.ceil(axisWidth) + 14, bottom: 30, left: 4 };
       const plotW = Math.max(40, width - pad.left - pad.right);
       const plotH = Math.max(40, height - pad.top - pad.bottom);
 
       const vals = points.map((p) => (mode === "pct" ? p.returnPct : p.value));
       const benchVals = points.map((p) => (mode === "pct" ? p.benchmarkReturnPct : p.benchmarkValue));
-
-      let minY = Infinity;
-      let maxY = -Infinity;
-      for (let i = 0; i < points.length; i++) {
-        if (vals[i] !== null && Number.isFinite(vals[i])) {
-          if (vals[i] < minY) minY = vals[i];
-          if (vals[i] > maxY) maxY = vals[i];
-        }
-        if (benchVals[i] !== null && Number.isFinite(benchVals[i])) {
-          if (benchVals[i] < minY) minY = benchVals[i];
-          if (benchVals[i] > maxY) maxY = benchVals[i];
-        }
-      }
+      const [minY, maxY] = yExtent(points, mode, kind);
       if (!Number.isFinite(minY) || !Number.isFinite(maxY)) return;
-
-      if (kind !== "worth") {
-        minY = Math.min(minY, 0);
-        maxY = Math.max(maxY, 0);
-      }
-      const span = maxY - minY || Math.abs(maxY) * 0.1 || 1;
-      minY -= span * 0.08;
-      maxY += span * 0.11;
 
       const xFor = (i) =>
         points.length === 1
@@ -256,22 +273,21 @@ window.EyriCharts = (() => {
           : pad.left + (i / (points.length - 1)) * plotW;
       const yFor = (v) => pad.top + ((maxY - v) / (maxY - minY)) * plotH;
 
-      // Hairline horizontal grid & right Y axis
       const ticks = niceTicks(minY, maxY, 4);
-      ctx.font = "500 12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = AXIS_FONT;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       for (const tick of ticks) {
         const y = yFor(tick);
         if (y < pad.top - 4 || y > pad.top + plotH + 4) continue;
         ctx.strokeStyle = colors.line;
-        ctx.lineWidth = 1;
+        ctx.lineWidth = hairline;
         ctx.beginPath();
-        ctx.moveTo(pad.left, Math.round(y) + 0.5);
-        ctx.lineTo(pad.left + plotW, Math.round(y) + 0.5);
+        ctx.moveTo(pad.left, crisp(y));
+        ctx.lineTo(pad.left + plotW, crisp(y));
         ctx.stroke();
         ctx.fillStyle = colors.muted;
-        ctx.fillText(formatY(tick), pad.left + plotW + 10, y);
+        ctx.fillText(formatY(tick), Math.round(pad.left + plotW + 10), Math.round(y));
       }
 
       if (kind !== "worth" && minY <= 0 && maxY >= 0) {
@@ -279,23 +295,22 @@ window.EyriCharts = (() => {
         ctx.save();
         ctx.setLineDash([4, 5]);
         ctx.strokeStyle = colors.isLight ? "rgba(17,17,16,0.24)" : "rgba(255,255,255,0.22)";
-        ctx.lineWidth = 1;
+        ctx.lineWidth = hairline;
         ctx.beginPath();
-        ctx.moveTo(pad.left, y0);
-        ctx.lineTo(pad.left + plotW, y0);
+        ctx.moveTo(pad.left, crisp(y0));
+        ctx.lineTo(pad.left + plotW, crisp(y0));
         ctx.stroke();
         ctx.restore();
       }
 
-      // X-axis labels
-      const xLabels = Math.min(6, points.length);
+      const xLabels = Math.min(Math.max(2, Math.floor(plotW / 110)), 6, points.length);
       ctx.fillStyle = colors.muted;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       for (let k = 0; k < xLabels; k++) {
         const idx = xLabels === 1 ? 0 : Math.round((k / (xLabels - 1)) * (points.length - 1));
-        const x = Math.min(Math.max(xFor(idx), pad.left + 32), pad.left + plotW - 32);
-        ctx.fillText(points[idx].date, x, pad.top + plotH + 10);
+        const x = Math.min(Math.max(xFor(idx), pad.left + 40), pad.left + plotW - 40);
+        ctx.fillText(points[idx].date, Math.round(x), Math.round(pad.top + plotH + 10));
       }
 
       const firstValid = vals.find((v) => v !== null && Number.isFinite(v));
@@ -422,8 +437,7 @@ window.EyriCharts = (() => {
           ctx.beginPath();
           ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
           ctx.fill();
-          const align = hx < pad.left + 75 ? "left" : hx > pad.left + plotW - 75 ? "right" : "center";
-          drawCallout(ctx, hx, Math.max(pad.top + 8, hy - 16), `Peak ${formatY(vals[hiIdx])}`, "#fff", colors.green, align);
+          drawCallout(ctx, hx, Math.max(pad.top - 14, hy - 17), `Peak ${formatY(vals[hiIdx])}`, colors.green, colors, "center", pad.left + plotW);
         }
         if (loIdx >= 0 && loIdx !== hiIdx) {
           const lx = xFor(loIdx);
@@ -432,8 +446,7 @@ window.EyriCharts = (() => {
           ctx.beginPath();
           ctx.arc(lx, ly, 4.2, 0, Math.PI * 2);
           ctx.fill();
-          const align = lx < pad.left + 75 ? "left" : lx > pad.left + plotW - 75 ? "right" : "center";
-          drawCallout(ctx, lx, Math.min(pad.top + plotH - 12, ly + 17), `Low ${formatY(vals[loIdx])}`, "#fff", colors.red, align);
+          drawCallout(ctx, lx, Math.min(pad.top + plotH - 12, ly + 18), `Low ${formatY(vals[loIdx])}`, colors.red, colors, "center", pad.left + plotW);
         }
       }
 
@@ -564,12 +577,14 @@ window.EyriCharts = (() => {
       return withDate && b.date ? `${b.date.slice(5)} ${t}` : t;
     };
 
-    return attachInteractive(canvas, (hoverX, sel) => {
-      const { ctx, width, height } = setupCanvas(canvas);
+    return attachInteractive(canvas, (hoverX, sel, devicePixels) => {
+      const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
       const colors = CSS();
       if (!activeBars || activeBars.length < 1) return;
 
-      const pad = { top: 28, right: 78, bottom: 32, left: 6 };
+      ctx.font = AXIS_FONT;
+      const axisWidth = Math.max(...activeBars.map((bar) => ctx.measureText(formatPrice(bar.high)).width));
+      const pad = { top: 30, right: Math.ceil(axisWidth) + 16, bottom: 30, left: 4 };
       const plotW = Math.max(40, width - pad.left - pad.right);
       const volH = Math.min(50, Math.floor((height - pad.top - pad.bottom) * 0.16));
       const priceH = Math.max(60, height - pad.top - pad.bottom - volH - 8);
@@ -627,22 +642,21 @@ window.EyriCharts = (() => {
         flushBand(activeBars.length - 1);
       }
 
-      // Grid & price labels
       const ticks = niceTicks(minP, maxP, 4);
-      ctx.font = "500 12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = AXIS_FONT;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       for (const tick of ticks) {
         const y = yFor(tick);
         if (y < pad.top - 4 || y > pad.top + priceH + 4) continue;
         ctx.strokeStyle = colors.line;
-        ctx.lineWidth = 1;
+        ctx.lineWidth = hairline;
         ctx.beginPath();
-        ctx.moveTo(pad.left, Math.round(y) + 0.5);
-        ctx.lineTo(pad.left + plotW, Math.round(y) + 0.5);
+        ctx.moveTo(pad.left, crisp(y));
+        ctx.lineTo(pad.left + plotW, crisp(y));
         ctx.stroke();
         ctx.fillStyle = colors.muted;
-        ctx.fillText(formatPrice(tick), pad.left + plotW + 10, y);
+        ctx.fillText(formatPrice(tick), Math.round(pad.left + plotW + 10), Math.round(y));
       }
 
       // Previous close reference line
@@ -652,21 +666,13 @@ window.EyriCharts = (() => {
           ctx.save();
           ctx.setLineDash([4, 5]);
           ctx.strokeStyle = colors.isLight ? "rgba(17,17,16,0.34)" : "rgba(255,255,255,0.28)";
-          ctx.lineWidth = 1;
+          ctx.lineWidth = hairline;
           ctx.beginPath();
-          ctx.moveTo(pad.left, py);
-          ctx.lineTo(pad.left + plotW, py);
+          ctx.moveTo(pad.left, crisp(py));
+          ctx.lineTo(pad.left + plotW, crisp(py));
           ctx.stroke();
           ctx.restore();
-          drawCallout(
-            ctx,
-            pad.left + plotW + 6,
-            py,
-            formatPrice(previousClose),
-            colors.bg,
-            colors.secondary,
-            "left",
-          );
+          drawCallout(ctx, pad.left + plotW + 4, py, formatPrice(previousClose), colors.secondary, colors, "left");
         }
       }
 
@@ -683,16 +689,15 @@ window.EyriCharts = (() => {
         }
       }
 
-      // X-axis labels
-      const xCount = Math.min(6, activeBars.length);
+      const xCount = Math.min(Math.max(2, Math.floor(plotW / 100)), 6, activeBars.length);
       ctx.fillStyle = colors.muted;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       for (let k = 0; k < xCount; k++) {
         const idx = xCount === 1 ? 0 : Math.round((k / (xCount - 1)) * (activeBars.length - 1));
         const b = activeBars[idx];
-        const x = Math.min(Math.max(xFor(idx), pad.left + 32), pad.left + plotW - 32);
-        ctx.fillText(barLabel(b), x, plotBottom + 10);
+        const x = Math.min(Math.max(xFor(idx), pad.left + 40), pad.left + plotW - 40);
+        ctx.fillText(barLabel(b), Math.round(x), Math.round(plotBottom + 10));
       }
 
       const baseline = intraday && previousClose !== null ? previousClose : activeBars[0].open;
@@ -762,8 +767,7 @@ window.EyriCharts = (() => {
         ctx.beginPath();
         ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
         ctx.fill();
-        const hAlign = hx < pad.left + 70 ? "left" : hx > pad.left + plotW - 70 ? "right" : "center";
-        drawCallout(ctx, hx, Math.max(pad.top + 8, hy - 16), `High ${formatPrice(style === "candles" ? hiBar.high : hiBar.close)}`, "#fff", colors.green, hAlign);
+        drawCallout(ctx, hx, Math.max(pad.top - 14, hy - 17), `High ${formatPrice(style === "candles" ? hiBar.high : hiBar.close)}`, colors.green, colors, "center", pad.left + plotW);
 
         if (loIdx !== hiIdx) {
           const lx = xFor(loIdx);
@@ -772,8 +776,7 @@ window.EyriCharts = (() => {
           ctx.beginPath();
           ctx.arc(lx, ly, 4.2, 0, Math.PI * 2);
           ctx.fill();
-          const lAlign = lx < pad.left + 70 ? "left" : lx > pad.left + plotW - 70 ? "right" : "center";
-          drawCallout(ctx, lx, Math.min(pad.top + priceH - 12, ly + 17), `Low ${formatPrice(style === "candles" ? loBar.low : loBar.close)}`, "#fff", colors.red, lAlign);
+          drawCallout(ctx, lx, Math.min(pad.top + priceH - 12, ly + 18), `Low ${formatPrice(style === "candles" ? loBar.low : loBar.close)}`, colors.red, colors, "center", pad.left + plotW);
         }
 
         if (!intraday) {
@@ -783,11 +786,11 @@ window.EyriCharts = (() => {
             const d = activeBars[i].date;
             if (divByDate.has(d) && !seenDiv.has(d)) {
               seenDiv.add(d);
-              drawCallout(ctx, xFor(i), pad.top + priceH - 10, "Div", "#fff", colors.accent);
+              drawCallout(ctx, xFor(i), pad.top + priceH - 10, "Div", colors.accent, colors);
             }
             if (splitByDate.has(d) && !seenSplit.has(d)) {
               seenSplit.add(d);
-              drawCallout(ctx, xFor(i), pad.top + 10, splitByDate.get(d).label, "#fff", colors.indigo);
+              drawCallout(ctx, xFor(i), pad.top + 10, splitByDate.get(d).label, colors.indigo, colors);
             }
           }
         }
@@ -901,5 +904,79 @@ window.EyriCharts = (() => {
     return `<svg class="rail-spark" viewBox="0 0 54 24" preserveAspectRatio="none"><polyline fill="none" stroke="${stroke}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/></svg>`;
   }
 
-  return { createPersonalChart, createTickerChart, sparklineSvg };
+  function squarify(items, width, height) {
+    const total = items.reduce((sum, item) => sum + item.weight, 0);
+    if (!total || width <= 0 || height <= 0) return [];
+    const scale = (width * height) / total;
+    const queue = items.map((item) => ({ item, area: item.weight * scale }));
+    const worst = (row, side) => {
+      const sum = row.reduce((acc, entry) => acc + entry.area, 0);
+      const largest = Math.max(...row.map((entry) => entry.area));
+      const smallest = Math.min(...row.map((entry) => entry.area));
+      return Math.max((side * side * largest) / (sum * sum), (sum * sum) / (side * side * smallest));
+    };
+    const rects = [];
+    let left = 0;
+    let top = 0;
+    let freeWidth = width;
+    let freeHeight = height;
+    let index = 0;
+    while (index < queue.length) {
+      const side = Math.min(freeWidth, freeHeight);
+      const row = [queue[index++]];
+      while (index < queue.length && worst([...row, queue[index]], side) <= worst(row, side)) row.push(queue[index++]);
+      const thickness = row.reduce((acc, entry) => acc + entry.area, 0) / side;
+      let offset = 0;
+      for (const entry of row) {
+        const length = entry.area / thickness;
+        rects.push(freeWidth >= freeHeight
+          ? { item: entry.item, left, top: top + offset, width: thickness, height: length }
+          : { item: entry.item, left: left + offset, top, width: length, height: thickness });
+        offset += length;
+      }
+      if (freeWidth >= freeHeight) {
+        left += thickness;
+        freeWidth -= thickness;
+      } else {
+        top += thickness;
+        freeHeight -= thickness;
+      }
+    }
+    return rects;
+  }
+
+  function renderHeatmap(container, { items, scale, formatPct, onSelect }) {
+    const escapeText = (text) => String(text).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+    const draw = () => {
+      const { width, height } = container.getBoundingClientRect();
+      const sorted = [...items].filter((item) => item.weight > 0).sort((first, second) => second.weight - first.weight);
+      container.innerHTML = squarify(sorted, width, height).map(({ item, left, top, width: tileWidth, height: tileHeight }) => {
+        const strength = item.pct === null ? 0 : Math.min(1, Math.abs(item.pct) / scale);
+        const tone = item.pct === null || Math.abs(item.pct) < 0.005 ? "flat" : item.pct > 0 ? "up" : "down";
+        const size = tileWidth >= 120 && tileHeight >= 70 ? "lg" : tileWidth >= 64 && tileHeight >= 38 ? "md" : "sm";
+        return `
+          <button class="tile ${tone} ${size}" type="button" data-key="${escapeText(item.key)}" title="${escapeText(item.tooltip)}"
+            style="left:${left.toFixed(1)}px;top:${top.toFixed(1)}px;width:${tileWidth.toFixed(1)}px;height:${tileHeight.toFixed(1)}px;--mix:${Math.round(Math.sqrt(strength) * 100)}%">
+            <span class="tile-title">${escapeText(item.title)}</span>
+            <span class="tile-pct">${escapeText(formatPct(item.pct))}</span>
+            <span class="tile-sub">${escapeText(item.subtitle)}</span>
+          </button>`;
+      }).join("");
+      container.querySelectorAll(".tile").forEach((tile) => {
+        tile.addEventListener("click", () => onSelect(tile.dataset.key));
+      });
+    };
+    let lastSize = "";
+    const observer = new ResizeObserver(() => {
+      const { width, height } = container.getBoundingClientRect();
+      const size = `${Math.round(width)}x${Math.round(height)}`;
+      if (size === lastSize) return;
+      lastSize = size;
+      draw();
+    });
+    observer.observe(container);
+    return { destroy: () => observer.disconnect() };
+  }
+
+  return { createPersonalChart, createTickerChart, sparklineSvg, renderHeatmap };
 })();

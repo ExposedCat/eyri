@@ -4,6 +4,27 @@
     "#4d9bff", "#12d27a", "#f5a623", "#8d97ff", "#f472b6",
     "#22d3ee", "#fb923c", "#a3e635", "#2dd4bf", "#a78bfa",
   ];
+  const CHEVRON = `<svg class="dd-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+  const OCC_PATTERN = /^([A-Z]{1,6})\d{6}[CP]\d{8}$/;
+  const SECTION_SUBVIEWS = {
+    alltime: [{ key: "sold", label: "Sold" }, { key: "history", label: "Purchases" }],
+    positions: [{ key: "holdings", label: "Holdings" }],
+    worth: [{ key: "allocation", label: "Allocation" }, { key: "rsu", label: "RSUs" }],
+  };
+  const BENCHMARK_PRESETS = [
+    { value: "sp500", label: "vs S&P 500" },
+    { value: "momentum", label: "vs Momentum" },
+    { value: "spyl", label: "vs SPYL" },
+    { value: "none", label: "No benchmark" },
+  ];
+  const SESSION_TITLES = {
+    REGULAR: "Market open",
+    OPEN_24_7: "Open 24/7",
+    PRE: "Pre-market",
+    POST: "After-hours",
+    CLOSED: "Market closed",
+    UNKNOWN: "Session unknown",
+  };
 
   const state = {
     user: null,
@@ -12,25 +33,28 @@
     currency: "USD",
     mainView: "personal",
     panelTab: "holdings",
-    brokers: [],
-    brokerTimer: null,
+    panelTabChosen: false,
     panelSort: "daily",
     panelFilter: "",
+    brokers: [],
+    brokerTimer: null,
     overview: null,
-    watchlist: [],
+    watchlistItems: [],
     snapshots: new Map(),
 
-    personalKind: "alltime",
+    personalSection: "alltime",
     personalUnit: "value",
     personalRange: "all",
-    personalBenchmark: "sp500",
+    personalBenchmark: localStorage.getItem("eyri_benchmark") || "sp500",
     personalFilter: "all",
     personalBucket: "",
     personalShowKp: true,
     personalShowBuys: true,
     personalData: null,
     personalChartHandle: null,
-    portfolioSubView: "holdings",
+    heatmapMetric: "daily",
+    heatmapHandle: null,
+    subViews: { alltime: "sold", positions: "holdings", worth: "allocation" },
 
     activeSymbol: null,
     tickerRange: "1d",
@@ -45,9 +69,13 @@
     countdownTimer: null,
     refreshTimer: null,
 
-    searchItems: [],
+    searchLocal: [],
+    searchRemote: [],
     searchIdx: -1,
+    searchSeq: 0,
   };
+
+  const dropdowns = {};
 
   function escapeHtml(str) {
     return String(str ?? "")
@@ -58,30 +86,36 @@
       .replaceAll("'", "&#39;");
   }
 
-  function formatMoney(value, currency = state.currency, digits = 2) {
-    if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
+  const roundCents = (value) => Math.round(value * 100) / 100;
+
+  function moneyFormatter(currency, options) {
     try {
       return new Intl.NumberFormat("en-US", {
         style: "currency",
         currency: currency === "GBX" ? "GBP" : currency,
-        minimumFractionDigits: digits,
-        maximumFractionDigits: digits,
-      }).format(value);
+        ...options,
+      });
     } catch {
-      return `${value.toFixed(digits)} ${currency}`;
+      return { format: (value) => `${value.toFixed(options.maximumFractionDigits ?? 2)} ${currency}` };
     }
   }
 
+  function formatMoney(value, currency = state.currency, digits = 2) {
+    if (!isNumber(value)) return "—";
+    return moneyFormatter(currency, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
+  }
+
   function formatCompactMoney(value, currency = state.currency) {
-    if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-    const abs = Math.abs(value);
-    if (abs >= 1_000_000) return `${value < 0 ? "-" : ""}${(abs / 1_000_000).toFixed(2)}M`;
-    if (abs >= 10_000) return `${value < 0 ? "-" : ""}${(abs / 1_000).toFixed(1)}k`;
-    return formatMoney(value, currency, abs >= 1000 ? 0 : 2);
+    if (!isNumber(value)) return "—";
+    if (Math.abs(value) >= 10_000) {
+      return moneyFormatter(currency, { notation: "compact", minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(value);
+    }
+    return formatMoney(value, currency, Math.abs(value) >= 1000 ? 0 : 2);
   }
 
   function formatPrice(value) {
-    if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+    if (!isNumber(value)) return "—";
     const abs = Math.abs(value);
     if (abs >= 1000) return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     if (abs >= 1) return value.toFixed(2);
@@ -89,54 +123,62 @@
   }
 
   function formatSignedMoney(value, currency = state.currency) {
-    if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-    const sign = value > 0 ? "+" : value < 0 ? "-" : "";
-    return `${sign}${formatMoney(Math.abs(value), currency)}`;
+    if (!isNumber(value)) return "—";
+    const rounded = roundCents(value);
+    const sign = rounded > 0 ? "+" : rounded < 0 ? "-" : "";
+    return `${sign}${formatMoney(Math.abs(rounded), currency)}`;
   }
 
   function formatSignedPct(value) {
-    if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-    const sign = value > 0 ? "+" : "";
-    return `${sign}${value.toFixed(2)}%`;
+    if (!isNumber(value)) return "—";
+    const rounded = roundCents(value);
+    if (rounded === 0) return "0.00%";
+    return `${rounded > 0 ? "+" : ""}${rounded.toFixed(2)}%`;
   }
 
-  function formatVolume(v) {
-    if (v === null || v === undefined || !Number.isFinite(v)) return "—";
-    if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
-    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-    if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
-    return String(Math.round(v));
+  function formatVolume(volume) {
+    if (!isNumber(volume)) return "—";
+    if (volume >= 1_000_000_000) return `${(volume / 1_000_000_000).toFixed(2)}B`;
+    if (volume >= 1_000_000) return `${(volume / 1_000_000).toFixed(2)}M`;
+    if (volume >= 1_000) return `${(volume / 1_000).toFixed(1)}K`;
+    return String(Math.round(volume));
   }
 
   function formatCountdown(ms) {
     if (ms <= 0) return "now";
     const totalSec = Math.floor(ms / 1000);
-    const d = Math.floor(totalSec / 86400);
-    const h = Math.floor((totalSec % 86400) / 3600);
-    const m = Math.floor((totalSec % 3600) / 60);
-    const s = totalSec % 60;
-    if (d > 0) return `${d}d ${h}h ${m}m`;
-    if (h > 0) return `${h}h ${m}m ${String(s).padStart(2, "0")}s`;
-    return `${m}m ${String(s).padStart(2, "0")}s`;
+    const days = Math.floor(totalSec / 86400);
+    const hours = Math.floor((totalSec % 86400) / 3600);
+    const minutes = Math.floor((totalSec % 3600) / 60);
+    const seconds = totalSec % 60;
+    if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+    if (hours > 0) return `${hours}h ${minutes}m ${String(seconds).padStart(2, "0")}s`;
+    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
   }
 
   function formatClock(unixMs, tz) {
     try {
-      return new Intl.DateTimeFormat("en-US", {
-        timeZone: tz,
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      }).format(new Date(unixMs));
+      return new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false })
+        .format(new Date(unixMs));
     } catch {
       return new Date(unixMs).toISOString().slice(11, 16);
     }
   }
 
-  function signClass(v) {
-    if (v === null || v === undefined || !Number.isFinite(v) || v === 0) return "";
-    return v > 0 ? "pos" : "neg";
+  function formatShortExpiry(isoDate) {
+    if (!isoDate) return "";
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const [year, month] = isoDate.split("-");
+    const monthName = months[Number(month) - 1];
+    return monthName && year ? `${monthName} '${year.slice(2)}` : isoDate;
   }
+
+  function signClass(value) {
+    if (!isNumber(value) || roundCents(value) === 0) return "";
+    return value > 0 ? "pos" : "neg";
+  }
+
+  const joinParts = (...parts) => parts.filter((part) => part !== null && part !== undefined && part !== "").join(" · ");
 
   async function api(path, options = {}) {
     const res = await fetch(path, {
@@ -153,17 +195,140 @@
       showLogin("Session expired. Please sign in with Telegram.");
       throw new Error("Unauthorized");
     }
-    if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
-    }
+    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
     return data;
+  }
+
+  function createDropdown(root, { options, value, format, search, onChange }) {
+    root.classList.add("dd");
+    root.innerHTML = `
+      <button type="button" class="dd-btn" aria-haspopup="listbox" aria-expanded="false"><span class="dd-label"></span>${CHEVRON}</button>
+      <div class="dd-menu hidden" role="listbox">
+        ${search ? `<div class="dd-search"><div class="search-field compact"><input type="text" placeholder="${escapeHtml(search.placeholder)}" autocomplete="off" spellcheck="false"></div></div>` : ""}
+        <div class="dd-options"></div>
+      </div>`;
+    const button = root.querySelector(".dd-btn");
+    const menu = root.querySelector(".dd-menu");
+    const list = root.querySelector(".dd-options");
+    const input = root.querySelector(".dd-search input");
+    const dropdown = { options, value, results: [], searchTimer: null };
+
+    const buttonText = () => format?.(dropdown.value) ?? dropdown.options.find((option) => option.value === dropdown.value)?.label ?? dropdown.value;
+    const renderButton = () => {
+      root.querySelector(".dd-label").textContent = buttonText();
+    };
+    const optionHtml = (option) => `
+      <button type="button" class="dd-option ${option.value === dropdown.value ? "selected" : ""}" role="option" data-value="${escapeHtml(option.value)}">
+        <span>${escapeHtml(option.label)}</span>${option.hint ? `<span class="dd-hint">${escapeHtml(option.hint)}</span>` : ""}
+      </button>`;
+    const renderOptions = () => {
+      const typed = input?.value.trim();
+      list.innerHTML = dropdown.options.map(optionHtml).join("") +
+        (typed
+          ? `<div class="dd-group">${escapeHtml(search.groupTitle)}</div>` +
+            (dropdown.results.length ? dropdown.results.map(optionHtml).join("") : `<div class="dd-empty">Searching…</div>`)
+          : "");
+      list.querySelectorAll(".dd-option").forEach((optionEl) => {
+        optionEl.addEventListener("click", () => select(optionEl.dataset.value));
+      });
+      place();
+    };
+    const place = () => {
+      const rect = button.getBoundingClientRect();
+      menu.style.minWidth = `${rect.width}px`;
+      menu.style.top = `${rect.bottom + 6}px`;
+      menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, rect.left))}px`;
+    };
+    const closeOnOutsideScroll = (event) => {
+      if (!menu.contains(event.target)) close();
+    };
+    const close = () => {
+      menu.classList.add("hidden");
+      root.classList.remove("open");
+      button.setAttribute("aria-expanded", "false");
+      window.removeEventListener("scroll", closeOnOutsideScroll, true);
+      window.removeEventListener("resize", close);
+    };
+    const open = () => {
+      for (const other of Object.values(dropdowns)) other.close();
+      if (input) input.value = "";
+      dropdown.results = [];
+      renderOptions();
+      menu.classList.remove("hidden");
+      root.classList.add("open");
+      button.setAttribute("aria-expanded", "true");
+      place();
+      window.addEventListener("scroll", closeOnOutsideScroll, true);
+      window.addEventListener("resize", close);
+      (input ?? list.querySelector(".selected") ?? list.querySelector(".dd-option"))?.focus();
+    };
+    const select = (selected) => {
+      dropdown.value = selected;
+      renderButton();
+      close();
+      button.focus();
+      onChange(selected);
+    };
+
+    button.addEventListener("click", () => (menu.classList.contains("hidden") ? open() : close()));
+    root.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        close();
+        button.focus();
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const items = [...list.querySelectorAll(".dd-option")];
+      if (!items.length || menu.classList.contains("hidden")) return;
+      event.preventDefault();
+      const current = items.indexOf(document.activeElement);
+      const next = event.key === "ArrowDown" ? Math.min(items.length - 1, current + 1) : Math.max(0, current - 1);
+      items[next].focus();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!root.contains(event.target)) close();
+    });
+    if (input) {
+      input.addEventListener("input", () => {
+        clearTimeout(dropdown.searchTimer);
+        dropdown.results = [];
+        renderOptions();
+        const typed = input.value.trim();
+        if (!typed) return;
+        dropdown.searchTimer = setTimeout(async () => {
+          const results = await search.query(typed);
+          if (input.value.trim() !== typed) return;
+          dropdown.results = results;
+          renderOptions();
+        }, 200);
+      });
+      input.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        const typed = input.value.trim().toUpperCase();
+        const picked = dropdown.results[0]?.value ?? typed;
+        if (picked) select(picked);
+      });
+    }
+
+    renderButton();
+    const handle = {
+      close,
+      setValue(next) {
+        dropdown.value = next;
+        renderButton();
+      },
+      setOptions(next) {
+        dropdown.options = next;
+        renderButton();
+      },
+    };
+    return handle;
   }
 
   function initTheme() {
     const saved = localStorage.getItem("eyri_theme");
-    if (saved === "light" || saved === "dark") {
-      document.documentElement.setAttribute("data-theme", saved);
-    }
+    if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
   }
 
   function toggleTheme() {
@@ -182,12 +347,8 @@
     if (state.refreshTimer) clearInterval(state.refreshTimer);
 
     const errEl = $("login-error");
-    if (errorMsg) {
-      errEl.textContent = errorMsg;
-      errEl.classList.remove("hidden");
-    } else {
-      errEl.classList.add("hidden");
-    }
+    errEl.textContent = errorMsg ?? "";
+    errEl.classList.toggle("hidden", !errorMsg);
 
     const slot = $("telegram-widget-container");
     slot.innerHTML = "";
@@ -199,7 +360,6 @@
       script.setAttribute("data-telegram-login", state.botUsername);
       script.setAttribute("data-size", "large");
       script.setAttribute("data-radius", "8");
-      // Redirect flow: data-onauth needs eval(), which our CSP forbids.
       script.setAttribute("data-auth-url", "/auth/telegram/callback");
       script.setAttribute("data-request-access", "write");
       slot.appendChild(script);
@@ -214,7 +374,7 @@
     const loginError = params.get("login_error");
     if (loginError !== null) history.replaceState(null, "", location.pathname + location.hash);
     try {
-      const data = await fetch("/api/auth/session", { credentials: "same-origin" }).then((r) => r.json());
+      const data = await fetch("/api/auth/session", { credentials: "same-origin" }).then((res) => res.json());
       state.botUsername = data.botUsername || null;
       state.forced = Boolean(data.forced);
       if (data.authenticated && data.user) {
@@ -228,14 +388,32 @@
     }
   }
 
-  function defaultTickerSymbol() {
-    const holdings = state.overview?.holdings || [];
-    const stock = holdings.find((h) => h.assetType === "stock") || holdings[0];
-    if (stock) return (stock.optionMeta?.underlying || stock.yahooSymbol || stock.ticker || "").toUpperCase() || null;
-    return state.watchlist[0] || null;
+  function holdingOpenSymbol(holding) {
+    return (holding.optionMeta?.occSymbol || holding.yahooSymbol || holding.ticker).toUpperCase();
   }
 
-  // ---- Broker (IB Gateway) status ----
+  function holdingTitle(holding) {
+    return holding.label || holding.displayTicker || holding.ticker;
+  }
+
+  function defaultTickerSymbol() {
+    const holdings = state.overview?.holdings || [];
+    const stock = holdings.find((holding) => holding.assetType === "stock");
+    if (stock) return holdingOpenSymbol(stock);
+    return state.watchlistItems[0]?.symbol || null;
+  }
+
+  function watchedSymbols() {
+    return state.watchlistItems.map((item) => item.symbol.toUpperCase());
+  }
+
+  function labelForSymbol(symbol) {
+    const key = symbol.toUpperCase();
+    const holding = (state.overview?.holdings || []).find((item) => holdingOpenSymbol(item) === key);
+    if (holding) return { title: holding.displayTicker, label: holding.label };
+    return { title: null, label: state.watchlistItems.find((item) => item.symbol.toUpperCase() === key)?.label ?? null };
+  }
+
   const BROKER_LABEL = {
     ready: "Connected",
     recovering: "Connecting",
@@ -245,20 +423,12 @@
   };
 
   async function loadBrokerStatus() {
-    try {
-      const data = await api("/api/brokers/status");
-      state.brokers = data.brokers || [];
-    } catch {
-      // keep last known state
-    }
+    const data = await api("/api/brokers/status").catch(() => null);
+    if (data) state.brokers = data.brokers || [];
     renderBrokerStatus();
-    const busy = state.brokers.some((b) => b.state !== "ready" || (b.restart && !b.restart.done));
+    const busy = state.brokers.some((broker) => broker.state !== "ready" || (broker.restart && !broker.restart.done));
     if (state.brokerTimer) clearTimeout(state.brokerTimer);
     if (state.user) state.brokerTimer = setTimeout(loadBrokerStatus, busy ? 4_000 : 30_000);
-  }
-
-  function startBrokerStatus() {
-    loadBrokerStatus();
   }
 
   function renderBrokerStatus() {
@@ -270,19 +440,19 @@
     }
     el.classList.remove("hidden");
     const many = state.brokers.length > 1;
-    el.innerHTML = state.brokers.map((b) => {
-      const restarting = b.restart && !b.restart.done;
-      const stateCls = restarting ? "recovering" : b.state;
-      const label = restarting ? "Restarting" : (BROKER_LABEL[b.state] || b.state);
-      const detail = restarting ? b.restart.message : b.message;
-      const name = many ? `IBKR · ${b.host}` : "IBKR";
+    el.innerHTML = state.brokers.map((broker) => {
+      const restarting = broker.restart && !broker.restart.done;
+      const stateCls = restarting ? "recovering" : broker.state;
+      const label = restarting ? "Restarting" : (BROKER_LABEL[broker.state] || broker.state);
+      const detail = restarting ? broker.restart.message : broker.message;
+      const name = many ? `IBKR · ${broker.host}` : "IBKR";
       return `
-        <div class="broker-pill ${escapeHtml(stateCls)}" title="${escapeHtml(detail)}">
+        <div class="broker-pill ${escapeHtml(stateCls)}" title="${escapeHtml(`${name}: ${label}. ${detail ?? ""}`)}">
           <span class="broker-dot"></span>
           <span class="broker-name">${escapeHtml(name)}</span>
           <span class="broker-state">${escapeHtml(label)}</span>
-          <button class="broker-restart" type="button" data-host="${escapeHtml(b.host)}" ${restarting ? "disabled" : ""}
-            title="Restart IB Gateway (${escapeHtml(b.host)})" aria-label="Restart IB Gateway">
+          <button class="broker-restart" type="button" data-host="${escapeHtml(broker.host)}" ${restarting ? "disabled" : ""}
+            title="Restart IB Gateway (${escapeHtml(broker.host)})" aria-label="Restart IB Gateway">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.13-9.36L23 10"/></svg>
             <span>Restart</span>
           </button>
@@ -294,11 +464,7 @@
         if (!confirm(`Restart IB Gateway ${host}? IBKR will log in again.`)) return;
         btn.disabled = true;
         try {
-          await api("/api/brokers/restart", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ host }),
-          });
+          await api("/api/brokers/restart", { method: "POST", body: JSON.stringify({ host }) });
         } catch (err) {
           alert(err instanceof Error ? err.message : String(err));
         }
@@ -317,32 +483,28 @@
     $("user-name").textContent = state.forced ? `${name} (local)` : name;
     $("account-btn").disabled = state.forced;
     $("account-btn").title = state.forced ? "Local session" : "Sign out";
-    startBrokerStatus();
+    loadBrokerStatus();
 
     const avatar = $("user-avatar");
-    if (state.user.photoUrl) {
-      avatar.innerHTML = `<img src="${escapeHtml(state.user.photoUrl)}" alt="">`;
-    } else {
-      avatar.textContent = name.slice(0, 1).toUpperCase();
-    }
+    if (state.user.photoUrl) avatar.innerHTML = `<img src="${escapeHtml(state.user.photoUrl)}" alt="">`;
+    else avatar.textContent = name.slice(0, 1).toUpperCase();
 
-    const params = new URLSearchParams(window.location.search);
-    const initialTicker = params.get("ticker");
+    const initialTicker = new URLSearchParams(window.location.search).get("ticker");
     if (initialTicker) {
       state.activeSymbol = initialTicker.toUpperCase();
       switchMainView("ticker", false);
     } else {
       switchMainView("personal", false);
     }
+    setPersonalSection(state.personalSection, false);
 
     refreshAll();
     if (state.refreshTimer) clearInterval(state.refreshTimer);
     state.refreshTimer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        refreshSnapshots();
-        if (state.mainView === "ticker" && state.activeSymbol && (state.tickerRange === "1d" || state.tickerRange === "5d")) {
-          loadTickerView(state.activeSymbol, { silent: true });
-        }
+      if (document.visibilityState !== "visible") return;
+      refreshSnapshots();
+      if (state.mainView === "ticker" && state.activeSymbol && (state.tickerRange === "1d" || state.tickerRange === "5d")) {
+        loadTickerView(state.activeSymbol, { silent: true });
       }
     }, 30_000);
   }
@@ -350,11 +512,12 @@
   async function refreshAll(force = false) {
     $("refresh-btn").classList.add("spinning");
     try {
-      // Never block sidebar snapshots behind a cold personal chart build!
       const overviewAndSnaps = loadOverview(force).then(() => refreshSnapshots());
-      const mainTask = state.mainView === "personal"
-        ? loadPersonalChart(force)
-        : loadTickerView(state.activeSymbol);
+      const mainTask = state.mainView === "ticker"
+        ? loadTickerView(state.activeSymbol)
+        : state.personalSection === "positions"
+        ? Promise.resolve()
+        : loadPersonalChart(force);
       await Promise.all([overviewAndSnaps, mainTask]);
     } finally {
       $("refresh-btn").classList.remove("spinning");
@@ -368,11 +531,11 @@
     });
     $("personal-view").classList.toggle("hidden", view !== "personal");
     $("ticker-view").classList.toggle("hidden", view !== "ticker");
-
     if (shouldLoad) {
-      if (view === "personal" && !state.personalData) loadPersonalChart();
+      if (view === "personal" && state.personalSection !== "positions" && !state.personalData) loadPersonalChart();
       if (view === "ticker") loadTickerView(state.activeSymbol);
     }
+    renderTickersSidebar();
   }
 
   function openTicker(symbol) {
@@ -380,54 +543,45 @@
     if (!cleaned) return;
     state.activeSymbol = cleaned;
     closeMobileSidebar();
+    closeMobileSearch();
     switchMainView("ticker", false);
     loadTickerView(cleaned);
-    renderTickersSidebar();
   }
 
   async function loadOverview(force = false) {
-    const q = new URLSearchParams();
-    if (state.personalBucket) q.set("bucket", state.personalBucket);
-    if (state.personalFilter !== "all") q.set("filter", state.personalFilter);
-    if (force) q.set("refresh", "1");
+    const query = new URLSearchParams();
+    if (state.personalBucket) query.set("bucket", state.personalBucket);
+    if (state.personalFilter !== "all") query.set("filter", state.personalFilter);
+    if (force) query.set("refresh", "1");
     try {
-      const data = await api(`/api/portfolio/overview?${q}`);
+      const data = await api(`/api/portfolio/overview?${query}`);
       state.overview = data;
       state.currency = data.currency || "USD";
-      state.watchlist = (data.watchlist || []).map((w) => w.symbol);
+      state.watchlistItems = data.watchlist || [];
       $("unit-currency-btn").textContent = state.currency;
 
       if (!state.panelTabChosen) {
-        const tab = data.holdings?.length || !state.watchlist.length ? "holdings" : "watchlist";
-        if (tab !== state.panelTab) {
-          state.panelTab = tab;
-          document.querySelectorAll("#sidebar-tabs .rail-tab").forEach((b) => {
-            b.classList.toggle("active", b.dataset.panelTab === tab);
-          });
-        }
+        const tab = data.holdings?.length || !state.watchlistItems.length ? "holdings" : "watchlist";
+        state.panelTab = tab;
+        document.querySelectorAll("#sidebar-tabs .seg-btn").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.panelTab === tab);
+        });
       }
       if (!state.activeSymbol) {
         state.activeSymbol = defaultTickerSymbol();
         if (state.mainView === "ticker" && state.activeSymbol) loadTickerView(state.activeSymbol);
       }
 
-      const bucketSel = $("personal-bucket");
-      if (data.buckets?.length) {
-        bucketSel.classList.remove("hidden");
-        const prev = state.personalBucket;
-        bucketSel.innerHTML = `<option value="">Default portfolio</option>` +
-          data.buckets.map((b) => `<option value="${escapeHtml(b.name)}">${escapeHtml(b.name)}</option>`).join("");
-        bucketSel.value = prev;
-      } else {
-        bucketSel.classList.add("hidden");
-      }
-
-      const hasRsu = Boolean(data.rsu?.vestings?.length);
-      $("subview-rsu-btn").classList.toggle("hidden", !hasRsu);
+      const bucketRoot = $("personal-bucket");
+      bucketRoot.classList.toggle("hidden", !data.buckets?.length);
+      dropdowns.bucket.setOptions([
+        { value: "", label: "Default portfolio" },
+        ...(data.buckets || []).map((bucket) => ({ value: bucket.name, label: bucket.name })),
+      ]);
 
       const alertEl = $("personal-alert");
       if (!data.hasIntegrations) {
-        alertEl.textContent = "No broker accounts connected for this user yet — switch to Markets or search any ticker above.";
+        alertEl.textContent = "No broker accounts connected yet. Connect one with /integrations in Telegram, or explore Markets.";
         alertEl.classList.remove("hidden");
       } else if (data.errors?.length) {
         alertEl.textContent = data.errors.join(" · ");
@@ -436,63 +590,122 @@
         alertEl.classList.add("hidden");
       }
 
-      renderPersonalMetrics();
+      if (state.personalSection === "positions") renderPositions();
+      else if (state.personalData) renderPersonalChart();
+      renderSubViewTabs();
       renderPortfolioSubView();
       renderTickersSidebar();
+      if (state.tickerData) renderTickerView();
     } catch (err) {
       $("personal-alert").textContent = err instanceof Error ? err.message : String(err);
       $("personal-alert").classList.remove("hidden");
     }
   }
 
-  function renderPersonalMetrics() {
-    const s = state.overview?.summary;
-    const set = (valId, subId, valText, subText, cls = "") => {
-      const v = $(valId);
-      v.textContent = valText;
-      v.className = `m-val ${cls}`;
-      $(subId).textContent = subText;
-    };
-    if (!s) {
-      set("kpi-worth", "kpi-cash", "—", "Cash —");
-      set("kpi-dpnl", "kpi-dpnl-pct", "—", "—");
-      set("kpi-open", "kpi-open-pct", "—", "—");
-      set("kpi-alltime", "kpi-alltime-pct", "—", "—");
+  function setPersonalSection(section, shouldLoad = true) {
+    state.personalSection = section;
+    document.querySelectorAll("#personal-section-tabs .u-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.section === section);
+    });
+    const isChart = section !== "positions";
+    $("personal-chart-stage").classList.toggle("hidden", !isChart);
+    $("personal-heatmap-stage").classList.toggle("hidden", isChart);
+    $("personal-unit-group").classList.toggle("hidden", section !== "alltime");
+    $("heatmap-metric-group").classList.toggle("hidden", isChart);
+    $("personal-benchmark").classList.toggle("hidden", !isChart);
+    $("personal-bench-readout").classList.add("hidden");
+    renderSubViewTabs();
+    renderPortfolioSubView();
+    if (isChart) {
+      state.heatmapHandle?.destroy();
+      state.heatmapHandle = null;
+      state.personalData = null;
+      if (shouldLoad) loadPersonalChart();
+    } else {
+      state.personalChartHandle?.destroy();
+      state.personalChartHandle = null;
+      renderPositions();
+    }
+  }
+
+  function setHero(value, delta, deltaClass, extra = "", date = "") {
+    $("personal-hero-value").textContent = value;
+    const deltaEl = $("personal-hero-delta");
+    deltaEl.textContent = delta;
+    deltaEl.className = `hero-delta ${deltaClass}`;
+    $("personal-hero-extra").textContent = extra;
+    $("personal-hover-date").textContent = date;
+  }
+
+  function renderPositions() {
+    const summary = state.overview?.summary;
+    setHero(
+      summary ? formatSignedMoney(summary.openPnl) : "—",
+      summary ? formatSignedPct(summary.openPct) : "—",
+      signClass(summary?.openPnl),
+      summary && isNumber(summary.dailyPnl) ? `Today ${formatSignedMoney(summary.dailyPnl)} (${formatSignedPct(summary.dailyPct)})` : "",
+    );
+    const holdings = (state.overview?.holdings || []).filter((holding) => isNumber(holding.value) && holding.value !== 0);
+    $("personal-heatmap-empty").classList.toggle("hidden", Boolean(holdings.length) || !state.overview);
+    state.heatmapHandle?.destroy();
+    const daily = state.heatmapMetric === "daily";
+    state.heatmapHandle = window.EyriCharts.renderHeatmap($("personal-heatmap"), {
+      items: holdings.map((holding, index) => ({
+        key: String(index),
+        weight: Math.abs(holding.value),
+        pct: daily ? holding.dailyPct : holding.returnPct,
+        title: holdingTitle(holding),
+        subtitle: joinParts(formatCompactMoney(holding.value), formatSignedMoney(daily ? holding.dailyPnl : holding.pnl)),
+        tooltip: `${holdingTitle(holding)} · ${formatMoney(holding.value)} · today ${formatSignedPct(holding.dailyPct)} · total ${formatSignedPct(holding.returnPct)}`,
+      })),
+      scale: daily ? 3 : 40,
+      formatPct: formatSignedPct,
+      onSelect: (key) => openTicker(holdingOpenSymbol(holdings[Number(key)])),
+    });
+  }
+
+  function availableSubViews() {
+    const hasRsu = Boolean(state.overview?.rsu?.vestings?.length);
+    return SECTION_SUBVIEWS[state.personalSection].filter((view) => view.key !== "rsu" || hasRsu);
+  }
+
+  function renderSubViewTabs() {
+    const views = availableSubViews();
+    const head = $("portfolio-subview-tabs");
+    if (!views.some((view) => view.key === state.subViews[state.personalSection])) {
+      state.subViews[state.personalSection] = views[0].key;
+    }
+    const current = state.subViews[state.personalSection];
+    if (views.length === 1) {
+      head.innerHTML = `<h2 class="ledger-title">${escapeHtml(views[0].label)}</h2>`;
       return;
     }
-    set("kpi-worth", "kpi-cash", formatMoney(s.netWorth), s.cash !== null ? `Cash ${formatMoney(s.cash)}` : "No cash");
-    set(
-      "kpi-dpnl",
-      "kpi-dpnl-pct",
-      formatSignedMoney(s.dailyPnl),
-      `${formatSignedPct(s.dailyPct)}${s.dailyCached ? " · cached" : ""}`,
-      signClass(s.dailyPnl),
-    );
-    set(
-      "kpi-open",
-      "kpi-open-pct",
-      formatSignedMoney(s.openPnl),
-      `${formatSignedPct(s.openPct)}${s.openPeriod ? ` · ${s.openPeriod}` : ""}`,
-      signClass(s.openPnl),
-    );
-    set(
-      "kpi-alltime",
-      "kpi-alltime-pct",
-      formatSignedMoney(s.allTimePnl),
-      `${formatSignedPct(s.allTimePct)}${s.contributedCapital !== null ? ` on ${formatCompactMoney(s.contributedCapital)}` : ""}`,
-      signClass(s.allTimePnl),
-    );
+    head.innerHTML = `<div class="underline-tabs">${views.map((view) =>
+      `<button class="u-tab ${view.key === current ? "active" : ""}" data-subview="${view.key}">${escapeHtml(view.label)}</button>`
+    ).join("")}</div>`;
+    head.querySelectorAll("[data-subview]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.subViews[state.personalSection] = btn.dataset.subview;
+        renderSubViewTabs();
+        renderPortfolioSubView();
+      });
+    });
   }
 
   function renderPortfolioSubView() {
     const body = $("portfolio-subview-body");
     const data = state.overview;
-    if (!data || !data.hasIntegrations) {
+    if (!data) {
+      body.innerHTML = `<div class="empty-state">Loading…</div>`;
+      return;
+    }
+    if (!data.hasIntegrations) {
       body.innerHTML = `<div class="empty-state">No positions to display for this user.</div>`;
       return;
     }
+    const view = state.subViews[state.personalSection];
 
-    if (state.portfolioSubView === "holdings") {
+    if (view === "holdings") {
       const rows = data.holdings || [];
       if (!rows.length) {
         body.innerHTML = `<div class="empty-state">No open positions in this view.</div>`;
@@ -504,83 +717,80 @@
             <thead>
               <tr>
                 <th>Ticker</th>
-                <th class="num">Shares</th>
-                <th class="num">Avg cost</th>
+                <th class="num hide-sm">Shares</th>
+                <th class="num hide-sm">Avg cost</th>
                 <th class="num">Price</th>
                 <th class="num">Value</th>
-                <th class="num">Weight</th>
+                <th class="num hide-sm">Weight</th>
                 <th class="num">Today</th>
                 <th class="num">Total P&amp;L</th>
-                <th class="num">Held</th>
+                <th class="num hide-sm">Held</th>
               </tr>
             </thead>
             <tbody>
-              ${rows.map((h) => {
-                const sym = h.optionMeta?.underlying || h.yahooSymbol || h.ticker;
-                const label = h.displayTicker || h.ticker;
-                const exp = h.optionMeta?.expiry ? ` <span style="color:var(--text-3)">${escapeHtml(h.optionMeta.expiry)}</span>` : "";
-                return `
-                  <tr class="clickable" data-open-ticker="${escapeHtml(sym)}">
-                    <td><strong>${escapeHtml(label)}</strong>${exp}</td>
-                    <td class="num">${h.amount !== null ? h.amount.toLocaleString("en-US", { maximumFractionDigits: 4 }) : "—"}</td>
-                    <td class="num">${formatMoney(h.averagePrice)}</td>
-                    <td class="num">${formatMoney(h.currentPrice)}</td>
-                    <td class="num"><strong>${formatMoney(h.value)}</strong></td>
-                    <td class="num">
-                      ${h.weightPct !== null ? `<span class="weight-bar"><span style="width:${Math.min(100, h.weightPct).toFixed(1)}%"></span></span>${h.weightPct.toFixed(1)}%` : "—"}
-                    </td>
-                    <td class="num ${signClass(h.dailyPnl)}">${formatSignedMoney(h.dailyPnl)} (${formatSignedPct(h.dailyPct)})</td>
-                    <td class="num ${signClass(h.pnl)}"><strong>${formatSignedMoney(h.pnl)}</strong> (${formatSignedPct(h.returnPct)})</td>
-                    <td class="num" style="color:var(--text-3)">${escapeHtml(h.period || "—")}</td>
-                  </tr>`;
-              }).join("")}
+              ${rows.map((holding) => `
+                <tr class="clickable" data-open-ticker="${escapeHtml(holdingOpenSymbol(holding))}">
+                  <td>
+                    <strong>${escapeHtml(holdingTitle(holding))}</strong>
+                    <span class="cell-sub">${escapeHtml(joinParts(holding.label ? holding.displayTicker : null, formatShortExpiry(holding.optionMeta?.expiry)))}</span>
+                  </td>
+                  <td class="num hide-sm">${isNumber(holding.amount) ? holding.amount.toLocaleString("en-US", { maximumFractionDigits: 4 }) : "—"}</td>
+                  <td class="num hide-sm">${formatMoney(holding.averagePrice)}</td>
+                  <td class="num">${formatMoney(holding.currentPrice)}</td>
+                  <td class="num"><strong>${formatMoney(holding.value)}</strong></td>
+                  <td class="num hide-sm">
+                    ${isNumber(holding.weightPct) ? `<span class="weight-bar"><span style="width:${Math.min(100, holding.weightPct).toFixed(1)}%"></span></span>${holding.weightPct.toFixed(1)}%` : "—"}
+                  </td>
+                  <td class="num ${signClass(holding.dailyPnl)}">${formatSignedMoney(holding.dailyPnl)}<span class="cell-sub">${formatSignedPct(holding.dailyPct)}</span></td>
+                  <td class="num ${signClass(holding.pnl)}"><strong>${formatSignedMoney(holding.pnl)}</strong><span class="cell-sub">${formatSignedPct(holding.returnPct)}</span></td>
+                  <td class="num hide-sm" style="color:var(--text-3)">${escapeHtml(holding.period || "—")}</td>
+                </tr>`).join("")}
             </tbody>
           </table>
         </div>`;
-    } else if (state.portfolioSubView === "allocation") {
+    } else if (view === "allocation") {
       const alloc = data.allocation || [];
       if (!alloc.length) {
         body.innerHTML = `<div class="empty-state">No allocation breakdown available.</div>`;
         return;
       }
-      const total = alloc.reduce((sum, a) => sum + a.value, 0);
+      const total = alloc.reduce((sum, entry) => sum + entry.value, 0);
       const radius = 84;
-      const circ = 2 * Math.PI * radius;
+      const circumference = 2 * Math.PI * radius;
       let offset = 0;
-      const slices = alloc.map((a, idx) => {
-        const len = (a.weightPct / 100) * circ;
+      const slices = alloc.map((entry, idx) => {
+        const length = (entry.weightPct / 100) * circumference;
         const color = ALLOC_PALETTE[idx % ALLOC_PALETTE.length];
-        const seg = `<circle cx="110" cy="110" r="${radius}" fill="none" stroke="${color}" stroke-width="24" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 110 110)" />`;
-        offset += len;
-        return seg;
+        const segment = `<circle cx="110" cy="110" r="${radius}" fill="none" stroke="${color}" stroke-width="24" stroke-dasharray="${length.toFixed(2)} ${(circumference - length).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 110 110)" />`;
+        offset += length;
+        return segment;
       }).join("");
-
+      const cash = data.summary?.cash;
       body.innerHTML = `
         <div class="alloc-grid">
           <div class="alloc-donut-wrap">
             <svg width="220" height="220" viewBox="0 0 220 220">${slices}</svg>
             <div class="alloc-center">
               <strong>${formatCompactMoney(total)}</strong>
-              <span>${alloc.length} positions</span>
+              <span>${alloc.length} positions${isNumber(cash) ? ` + ${formatCompactMoney(cash)} cash` : ""}</span>
             </div>
           </div>
           <div class="alloc-list">
-            ${alloc.map((a, idx) => {
+            ${alloc.map((entry, idx) => {
               const color = ALLOC_PALETTE[idx % ALLOC_PALETTE.length];
-              const match = (data.holdings || []).find((h) => h.ticker === a.ticker);
-              const sym = match?.yahooSymbol || a.ticker;
+              const match = (data.holdings || []).find((holding) => holding.ticker === entry.ticker);
               return `
-                <div class="alloc-row" data-open-ticker="${escapeHtml(sym)}">
+                <div class="alloc-row" data-open-ticker="${escapeHtml(match ? holdingOpenSymbol(match) : entry.ticker)}">
                   <span class="alloc-swatch" style="background:${color}"></span>
-                  <strong>${escapeHtml(a.ticker)}</strong>
-                  <div class="range-bar-track"><div class="range-bar-fill" style="width:${Math.min(100, a.weightPct).toFixed(1)}%;background:${color}"></div></div>
-                  <span class="num">${a.weightPct.toFixed(1)}%</span>
-                  <span class="num ${signClass(a.pnl)}">${formatMoney(a.value, state.currency, 0)} · ${formatSignedPct(a.returnPct)}</span>
+                  <strong>${escapeHtml(match ? holdingTitle(match) : entry.ticker)}</strong>
+                  <div class="range-bar-track"><div class="range-bar-fill" style="width:${Math.min(100, entry.weightPct).toFixed(1)}%;background:${color}"></div></div>
+                  <span class="num">${entry.weightPct.toFixed(1)}%</span>
+                  <span class="num ${signClass(entry.pnl)}">${formatCompactMoney(entry.value)} · ${formatSignedPct(entry.returnPct)}</span>
                 </div>`;
             }).join("")}
           </div>
         </div>`;
-    } else if (state.portfolioSubView === "sold") {
+    } else if (view === "sold") {
       const sold = data.sold || [];
       if (!sold.length) {
         body.innerHTML = `<div class="empty-state">No realized positions recorded.</div>`;
@@ -589,66 +799,60 @@
       body.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
-            <thead>
-              <tr><th>Ticker</th><th class="num">Realized P&amp;L</th><th class="num">Return</th><th class="num">Held</th></tr>
-            </thead>
+            <thead><tr><th>Ticker</th><th class="num">Realized P&amp;L</th><th class="num">Return</th><th class="num hide-sm">Held</th></tr></thead>
             <tbody>
-              ${sold.map((p) => `
-                <tr class="clickable" data-open-ticker="${escapeHtml(p.ticker)}">
-                  <td><strong>${escapeHtml(p.ticker)}</strong></td>
-                  <td class="num ${signClass(p.pnl)}"><strong>${formatSignedMoney(p.pnl)}</strong></td>
-                  <td class="num ${signClass(p.returnPct)}">${formatSignedPct(p.returnPct)}</td>
-                  <td class="num" style="color:var(--text-3)">${escapeHtml(p.period || "—")}</td>
+              ${sold.map((position) => `
+                <tr class="clickable" data-open-ticker="${escapeHtml(position.ticker)}">
+                  <td><strong>${escapeHtml(position.ticker)}</strong></td>
+                  <td class="num ${signClass(position.pnl)}"><strong>${formatSignedMoney(position.pnl)}</strong></td>
+                  <td class="num ${signClass(position.returnPct)}">${formatSignedPct(position.returnPct)}</td>
+                  <td class="num hide-sm" style="color:var(--text-3)">${escapeHtml(position.period || "—")}</td>
                 </tr>`).join("")}
             </tbody>
           </table>
         </div>`;
-    } else if (state.portfolioSubView === "history") {
-      const years = [...(data.history || [])].sort((a, b) => b.year - a.year);
+    } else if (view === "history") {
+      const years = [...(data.history || [])].sort((first, second) => second.year - first.year);
       if (!years.length) {
         body.innerHTML = `<div class="empty-state">No purchase history available.</div>`;
         return;
       }
-      body.innerHTML = years.map((y) => `
+      body.innerHTML = years.map((year) => `
         <div class="history-year">
           <div class="history-year-head">
-            <span>${y.year}</span>
-            <span class="num">${formatMoney(y.spent)}</span>
+            <span>${year.year}</span>
+            <span class="num">${formatMoney(year.spent)}</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>Date</th><th>Ticker</th><th class="num">Shares</th><th class="num">Price</th><th class="num">Spent</th></tr></thead>
+              <thead><tr><th>Date</th><th>Ticker</th><th class="num hide-sm">Shares</th><th class="num hide-sm">Price</th><th class="num">Spent</th></tr></thead>
               <tbody>
-                ${[...y.purchases].reverse().map((p) => `
-                  <tr class="clickable" data-open-ticker="${escapeHtml(p.ticker)}">
-                    <td style="color:var(--text-2)">${escapeHtml(p.date)}</td>
-                    <td><strong>${escapeHtml(p.ticker)}</strong></td>
-                    <td class="num">${p.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
-                    <td class="num">${formatMoney(p.price)}</td>
-                    <td class="num">${formatMoney(p.spent)}</td>
+                ${[...year.purchases].reverse().map((purchase) => `
+                  <tr class="clickable" data-open-ticker="${escapeHtml(purchase.ticker)}">
+                    <td style="color:var(--text-2)">${escapeHtml(purchase.date)}</td>
+                    <td><strong>${escapeHtml(purchase.ticker)}</strong></td>
+                    <td class="num hide-sm">${purchase.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
+                    <td class="num hide-sm">${formatMoney(purchase.price)}</td>
+                    <td class="num">${formatMoney(purchase.spent)}</td>
                   </tr>`).join("")}
               </tbody>
             </table>
           </div>
         </div>`).join("");
-    } else if (state.portfolioSubView === "rsu") {
+    } else if (view === "rsu") {
       const vestings = data.rsu?.vestings || [];
-      if (!vestings.length) {
-        body.innerHTML = `<div class="empty-state">No upcoming RSU vestings.</div>`;
-        return;
-      }
       body.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
             <thead><tr><th>Date</th><th>Ticker</th><th class="num">Units</th><th class="num">Value</th><th class="num">Change</th></tr></thead>
             <tbody>
-              ${vestings.map((v) => `
-                <tr class="clickable" data-open-ticker="${escapeHtml(v.ticker)}">
-                  <td style="color:var(--text-2)">${escapeHtml(v.date || "—")}</td>
-                  <td><strong>${escapeHtml(v.ticker)}</strong></td>
-                  <td class="num">${v.amount ?? "—"}</td>
-                  <td class="num">${formatMoney(v.value)}</td>
-                  <td class="num ${signClass(v.change)}">${formatSignedMoney(v.change)}</td>
+              ${vestings.map((vesting) => `
+                <tr class="clickable" data-open-ticker="${escapeHtml(vesting.ticker)}">
+                  <td style="color:var(--text-2)">${escapeHtml(vesting.date || "—")}</td>
+                  <td><strong>${escapeHtml(vesting.ticker)}</strong></td>
+                  <td class="num">${vesting.amount ?? "—"}</td>
+                  <td class="num">${formatMoney(vesting.value)}</td>
+                  <td class="num ${signClass(vesting.change)}">${formatSignedMoney(vesting.change)}</td>
                 </tr>`).join("")}
             </tbody>
           </table>
@@ -663,23 +867,22 @@
   let chartRevalidateTimer = null;
   async function loadPersonalChart(force = false, silent = false) {
     clearTimeout(chartRevalidateTimer);
+    const kind = state.personalSection;
+    if (kind === "positions") return;
     if (!silent) {
       $("personal-chart-loader").classList.remove("hidden");
       $("personal-chart-empty").classList.add("hidden");
     }
-    const q = new URLSearchParams({
-      kind: state.personalKind,
-      benchmark: state.personalBenchmark,
-    });
-    if (state.personalFilter !== "all") q.set("filter", state.personalFilter);
-    if (state.personalBucket) q.set("bucket", state.personalBucket);
-    if (force) q.set("refresh", "1");
+    const query = new URLSearchParams({ kind, benchmark: state.personalBenchmark });
+    if (state.personalFilter !== "all") query.set("filter", state.personalFilter);
+    if (state.personalBucket) query.set("bucket", state.personalBucket);
+    if (force) query.set("refresh", "1");
 
     try {
-      const data = await api(`/api/portfolio/chart?${q}`);
+      const data = await api(`/api/portfolio/chart?${query}`);
+      if (state.personalSection !== kind) return;
       state.personalData = data;
       renderPersonalChart();
-      // If server returned cached chart while refreshing in background, poll once cleanly.
       if (data.refreshing && state.mainView === "personal") {
         chartRevalidateTimer = setTimeout(() => loadPersonalChart(false, true), 5_000);
       }
@@ -703,140 +906,81 @@
     else if (range === "ytd") cutoff.setUTCMonth(0, 1);
     else if (range === "1y") cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
     const cutoffStr = cutoff.toISOString().slice(0, 10);
-    const sliced = points.filter((p) => p.date >= cutoffStr);
+    const sliced = points.filter((point) => point.date >= cutoffStr);
     return sliced.length >= 2 ? sliced : points;
   }
 
   function renderPersonalChart() {
     const data = state.personalData;
-    if (state.personalChartHandle) {
-      state.personalChartHandle.destroy();
-      state.personalChartHandle = null;
-    }
+    state.personalChartHandle?.destroy();
+    state.personalChartHandle = null;
+    const worth = state.personalSection === "worth";
 
     const pctBtn = document.querySelector('#personal-unit-group [data-unit="pct"]');
-    if (pctBtn) {
-      const hasPct = Boolean(data?.points?.some((p) => p.returnPct !== null));
-      pctBtn.disabled = state.personalKind === "worth" || !hasPct;
-      if (pctBtn.disabled && state.personalUnit === "pct") {
-        state.personalUnit = "value";
-        document.querySelectorAll("#personal-unit-group .sw-btn").forEach((b) =>
-          b.classList.toggle("active", b.dataset.unit === "value")
-        );
+    pctBtn.disabled = worth || !data?.points?.some((point) => point.returnPct !== null);
+    if (pctBtn.disabled && state.personalUnit === "pct") {
+      state.personalUnit = "value";
+      for (const btn of document.querySelectorAll("#personal-unit-group .seg-btn")) {
+        btn.classList.toggle("active", btn.dataset.unit === "value");
       }
     }
 
     if (!data || !data.points?.length) {
       $("personal-chart-empty").classList.remove("hidden");
-      $("personal-hero-value").textContent = "—";
-      $("personal-hero-delta").textContent = "—";
-      $("personal-keypoints-strip").innerHTML = "";
+      setHero("—", "—", "");
       return;
     }
     $("personal-chart-empty").classList.add("hidden");
 
     const points = filterPersonalPointsByRange(data.points, state.personalRange);
-    const mode = state.personalUnit;
+    const mode = worth ? "value" : state.personalUnit;
     const last = points[points.length - 1];
     const first = points[0];
+    const summary = state.overview?.summary;
+    const money = (value) => worth ? formatMoney(value, data.currency) : formatSignedMoney(value, data.currency);
 
-    const updateReadout = (pt, hover = false) => {
-      const rangeSuffix = data.refreshing ? " · updating…" : "";
-      $("personal-hover-date").textContent = hover ? pt.date : `${first.date} – ${last.date}${rangeSuffix}`;
-      const mainVal = mode === "pct" ? pt.returnPct : pt.value;
-      $("personal-hero-value").textContent = mode === "pct"
-        ? formatSignedPct(mainVal)
-        : (state.personalKind === "worth" ? formatMoney(mainVal, data.currency) : formatSignedMoney(mainVal, data.currency));
-
-      const deltaEl = $("personal-hero-delta");
-      if (state.personalKind === "worth") {
-        const diff = pt.value !== null && first.value !== null ? pt.value - first.value : null;
+    const updateReadout = (point, hover = false) => {
+      const date = hover ? point.date : `${first.date} – ${last.date}${data.refreshing ? " · updating…" : ""}`;
+      if (worth) {
+        const diff = isNumber(point.value) && isNumber(first.value) ? point.value - first.value : null;
         const diffPct = diff !== null && first.value ? (diff / first.value) * 100 : null;
-        deltaEl.textContent = `${formatSignedMoney(diff, data.currency)} (${formatSignedPct(diffPct)})`;
-        deltaEl.className = `hero-delta ${signClass(diff)}`;
-      } else if (mode === "pct") {
-        deltaEl.textContent = formatSignedMoney(pt.value, data.currency);
-        deltaEl.className = `hero-delta ${signClass(pt.value)}`;
+        setHero(
+          formatMoney(point.value, data.currency),
+          `${formatSignedMoney(diff, data.currency)} (${formatSignedPct(diffPct)})`,
+          signClass(diff),
+          !hover && isNumber(summary?.cash) ? `Cash ${formatMoney(summary.cash, data.currency)}` : "",
+          date,
+        );
       } else {
-        deltaEl.textContent = pt.returnPct !== null ? formatSignedPct(pt.returnPct) : `${points.length} days`;
-        deltaEl.className = `hero-delta ${signClass(pt.returnPct ?? pt.value)}`;
+        const contributed = !hover && isNumber(summary?.contributedCapital)
+          ? `on ${formatCompactMoney(summary.contributedCapital, data.currency)} invested`
+          : "";
+        if (mode === "pct") setHero(formatSignedPct(point.returnPct), formatSignedMoney(point.value, data.currency), signClass(point.value), contributed, date);
+        else setHero(formatSignedMoney(point.value, data.currency), formatSignedPct(point.returnPct), signClass(point.returnPct ?? point.value), contributed, date);
       }
 
-      const bEl = $("personal-bench-readout");
-      const bVal = mode === "pct" ? pt.benchmarkReturnPct : pt.benchmarkValue;
-      if (data.hasBenchmark && bVal !== null) {
-        bEl.classList.remove("hidden");
-        const formatted = mode === "pct"
-          ? formatSignedPct(bVal)
-          : (state.personalKind === "worth" ? formatMoney(bVal, data.currency) : formatSignedMoney(bVal, data.currency));
-        bEl.textContent = `${data.benchmarkLabel || "Benchmark"} ${formatted}`;
-      } else {
-        bEl.classList.add("hidden");
+      const benchEl = $("personal-bench-readout");
+      const benchValue = mode === "pct" ? point.benchmarkReturnPct : point.benchmarkValue;
+      benchEl.classList.toggle("hidden", !(data.hasBenchmark && isNumber(benchValue)));
+      if (data.hasBenchmark && isNumber(benchValue)) {
+        benchEl.textContent = `${data.benchmarkLabel || "Benchmark"} ${mode === "pct" ? formatSignedPct(benchValue) : money(benchValue)}`;
       }
     };
     updateReadout(last, false);
 
-    const kp = data.keyPoints;
-    if (kp?.peakValue) {
-      $("kpi-peak").textContent = state.personalKind === "worth"
-        ? formatMoney(kp.peakValue.value, data.currency)
-        : formatSignedMoney(kp.peakValue.value, data.currency);
-      $("kpi-peak").className = "m-val";
-      $("kpi-dd").textContent = kp.maxDrawdown
-        ? `Max drawdown ${kp.maxDrawdown.pct.toFixed(1)}%`
-        : `Peak ${kp.peakValue.date}`;
-    }
-
-    const items = [];
-    if (kp?.peakValue) {
-      items.push({
-        label: "Peak",
-        val: state.personalKind === "worth" ? formatMoney(kp.peakValue.value, data.currency) : formatSignedMoney(kp.peakValue.value, data.currency),
-        date: kp.peakValue.date,
-        cls: "pos",
-      });
-    }
-    if (kp?.troughValue) {
-      items.push({
-        label: "Low",
-        val: state.personalKind === "worth" ? formatMoney(kp.troughValue.value, data.currency) : formatSignedMoney(kp.troughValue.value, data.currency),
-        date: kp.troughValue.date,
-        cls: state.personalKind === "worth" ? "" : signClass(kp.troughValue.value),
-      });
-    }
-    if (kp?.maxDrawdown) {
-      items.push({ label: "Max drawdown", val: `${kp.maxDrawdown.pct.toFixed(2)}%`, date: kp.maxDrawdown.troughDate, cls: "neg" });
-    }
-    if (kp?.bestDay) {
-      items.push({ label: "Best day", val: formatSignedMoney(kp.bestDay.delta, data.currency), date: kp.bestDay.date, cls: "pos" });
-    }
-    if (kp?.worstDay) {
-      items.push({ label: "Worst day", val: formatSignedMoney(kp.worstDay.delta, data.currency), date: kp.worstDay.date, cls: "neg" });
-    }
-    $("personal-keypoints-strip").innerHTML = items.map((p) => `
-      <span class="kp-item">
-        <span>${escapeHtml(p.label)}</span>
-        <strong class="${p.cls}">${escapeHtml(p.val)}</strong>
-        <small>${escapeHtml(p.date)}</small>
-      </span>`).join("");
-
     const notesEl = $("personal-chart-notes");
-    if (data.notes?.length) {
-      notesEl.textContent = data.notes.join(" · ");
-      notesEl.classList.remove("hidden");
-    } else {
-      notesEl.classList.add("hidden");
-    }
+    notesEl.textContent = (data.notes || []).join(" · ");
+    notesEl.classList.toggle("hidden", !data.notes?.length);
 
     const tooltip = $("personal-chart-tooltip");
     state.personalChartHandle = window.EyriCharts.createPersonalChart($("personal-chart-canvas"), {
       points,
       mode,
-      kind: state.personalKind,
+      kind: worth ? "worth" : "alltime",
       purchaseDates: data.purchaseDates || [],
       showKeyPoints: state.personalShowKp,
       showBuys: state.personalShowBuys,
-      formatY: (v) => mode === "pct" ? `${v >= 0 ? "+" : ""}${v.toFixed(1)}%` : formatCompactMoney(v, data.currency),
+      formatY: (value) => mode === "pct" ? `${value >= 0 ? "+" : ""}${value.toFixed(1)}%` : formatCompactMoney(value, data.currency),
       onHover: (info) => {
         if (!info) {
           tooltip.classList.add("hidden");
@@ -844,122 +988,169 @@
           return;
         }
         updateReadout(info.point, true);
-        const p = info.point;
+        const point = info.point;
         const rows = [
-          `<div class="tt-date"><span>${escapeHtml(p.date)}</span>${info.isBuyDate ? '<span style="color:var(--amber)">Buy day</span>' : ""}</div>`,
-          `<div class="tt-row"><span>${state.personalKind === "worth" ? "Net worth" : "P&amp;L"}</span><strong class="${state.personalKind === "worth" ? "" : signClass(p.value)}">${state.personalKind === "worth" ? formatMoney(p.value, data.currency) : formatSignedMoney(p.value, data.currency)}</strong></div>`,
+          `<div class="tt-date"><span>${escapeHtml(point.date)}</span>${info.isBuyDate ? '<span style="color:var(--amber)">Buy day</span>' : ""}</div>`,
+          `<div class="tt-row"><span>${worth ? "Net worth" : "P&amp;L"}</span><strong class="${worth ? "" : signClass(point.value)}">${money(point.value)}</strong></div>`,
         ];
-        if (p.returnPct !== null) {
-          rows.push(`<div class="tt-row"><span>Return</span><strong class="${signClass(p.returnPct)}">${formatSignedPct(p.returnPct)}</strong></div>`);
+        if (!worth && point.returnPct !== null) {
+          rows.push(`<div class="tt-row"><span>Return</span><strong class="${signClass(point.returnPct)}">${formatSignedPct(point.returnPct)}</strong></div>`);
         }
-        if (data.hasBenchmark && (p.benchmarkValue !== null || p.benchmarkReturnPct !== null)) {
-          const bText = mode === "pct"
-            ? formatSignedPct(p.benchmarkReturnPct)
-            : (state.personalKind === "worth" ? formatMoney(p.benchmarkValue, data.currency) : formatSignedMoney(p.benchmarkValue, data.currency));
-          rows.push(`<div class="tt-row"><span>${escapeHtml(data.benchmarkLabel || "Benchmark")}</span><strong style="color:var(--accent)">${bText}</strong></div>`);
+        if (data.hasBenchmark && (point.benchmarkValue !== null || point.benchmarkReturnPct !== null)) {
+          const benchText = mode === "pct" ? formatSignedPct(point.benchmarkReturnPct) : money(point.benchmarkValue);
+          rows.push(`<div class="tt-row"><span>${escapeHtml(data.benchmarkLabel || "Benchmark")}</span><strong style="color:var(--accent)">${benchText}</strong></div>`);
         }
         tooltip.innerHTML = rows.join("");
         tooltip.classList.remove("hidden");
-        const left = info.x > info.width * 0.62 ? info.x - tooltip.offsetWidth - 16 : info.x + 16;
-        const top = Math.max(10, Math.min(info.height - tooltip.offsetHeight - 10, info.y - 24));
-        tooltip.style.left = `${Math.max(8, left)}px`;
-        tooltip.style.top = `${top}px`;
+        positionTooltip(tooltip, info);
       },
     });
   }
 
-  function getPanelSymbols() {
-    const holdingSymbols = (state.overview?.holdings || [])
-      .map((h) => h.optionMeta?.underlying || h.yahooSymbol || h.ticker);
-    return [...new Set([...holdingSymbols, ...state.watchlist])];
+  function positionTooltip(tooltip, info) {
+    const left = info.x > info.width * 0.55 ? info.x - tooltip.offsetWidth - 16 : info.x + 16;
+    const top = Math.max(10, Math.min(info.height - tooltip.offsetHeight - 10, info.y - 24));
+    tooltip.style.left = `${Math.max(4, Math.min(info.width - tooltip.offsetWidth - 4, left))}px`;
+    tooltip.style.top = `${top}px`;
   }
 
-  function formatShortExpiry(isoDate) {
-    if (!isoDate) return "";
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const [y, m] = isoDate.split("-");
-    const mName = months[Number(m) - 1];
-    return mName && y ? `${mName} '${y.slice(2)}` : isoDate;
+  function snapshotSymbols() {
+    const holdingSymbols = (state.overview?.holdings || []).flatMap((holding) =>
+      holding.assetType === "stock" ? [holding.yahooSymbol] : holding.optionMeta ? [holding.optionMeta.underlying] : []
+    );
+    return [...new Set([...holdingSymbols, ...watchedSymbols()].filter(Boolean).map((symbol) => symbol.toUpperCase()))];
   }
 
   async function refreshSnapshots() {
-    const symbols = getPanelSymbols();
+    const symbols = snapshotSymbols();
     if (!symbols.length) {
       renderTickersSidebar();
       return;
     }
     try {
       const data = await api(`/api/tickers/snapshots?symbols=${encodeURIComponent(symbols.join(","))}`);
-      for (const snap of data.snapshots || []) {
-        state.snapshots.set(snap.symbol.toUpperCase(), snap);
-      }
+      for (const snap of data.snapshots || []) state.snapshots.set(snap.symbol.toUpperCase(), snap);
       renderTickersSidebar();
     } catch {
-      // Keep prior snapshots
+      renderTickersSidebar();
     }
+  }
+
+  const normalizeSearch = (text) => String(text ?? "").toUpperCase().replaceAll("$", "");
+
+  function searchWords(...texts) {
+    const words = new Set();
+    for (const text of texts.flat()) {
+      const normalized = normalizeSearch(text).trim();
+      if (!normalized) continue;
+      words.add(normalized);
+      for (const word of normalized.split(/[\s·.,()\-_:/']+/)) if (word) words.add(word);
+    }
+    return [...words];
+  }
+
+  function optionWords(optionMeta) {
+    if (!optionMeta) return [];
+    const strike = String(optionMeta.strike);
+    return [
+      optionMeta.underlying,
+      `${optionMeta.right}${strike}`,
+      `${strike}${optionMeta.right}`,
+      strike,
+      optionMeta.right === "C" ? "CALL" : "PUT",
+      formatShortExpiry(optionMeta.expiry),
+      optionMeta.expiry,
+    ];
+  }
+
+  function matchScore(words, title, query) {
+    const tokens = normalizeSearch(query).split(/\s+/).filter(Boolean);
+    if (!tokens.length) return 0;
+    const joined = words.join(" ");
+    if (!tokens.every((token) => words.some((word) => word.startsWith(token)) || joined.includes(token))) return null;
+    const normalizedTitle = normalizeSearch(title);
+    const normalizedQuery = tokens.join(" ");
+    if (normalizedTitle === normalizedQuery || words.includes(normalizedQuery)) return 0;
+    if (normalizedTitle.startsWith(tokens[0])) return 1;
+    return 2;
+  }
+
+  function railItems() {
+    const holdings = state.overview?.holdings || [];
+    const watched = new Set(watchedSymbols());
+    const ownedStocks = new Map(holdings.filter((holding) => holding.assetType === "stock").map((holding) => [holdingOpenSymbol(holding), holding]));
+
+    const holdingItem = (holding) => {
+      const openSymbol = holdingOpenSymbol(holding);
+      const isStock = holding.assetType === "stock";
+      const snap = isStock ? state.snapshots.get(openSymbol) : state.snapshots.get(holding.optionMeta?.underlying?.toUpperCase() ?? "");
+      return {
+        key: `holding:${holding.ticker}`,
+        openSymbol,
+        title: holdingTitle(holding),
+        sub: joinParts(
+          holding.label ? holding.displayTicker : null,
+          formatShortExpiry(holding.optionMeta?.expiry),
+          formatCompactMoney(holding.value),
+          isNumber(holding.dailyPnl) ? formatSignedMoney(holding.dailyPnl) : null,
+        ),
+        price: isStock ? (snap?.price ?? holding.currentPrice) : holding.currentPrice,
+        changePct: isStock ? (snap?.changePct ?? holding.dailyPct) : holding.dailyPct,
+        marketState: snap?.marketStatus?.state || "UNKNOWN",
+        sparkline: isStock ? (snap?.sparkline || []) : [],
+        value: holding.value ?? 0,
+        words: searchWords(holding.ticker, holding.displayTicker, holding.yahooSymbol, holding.label, optionWords(holding.optionMeta)),
+      };
+    };
+
+    if (state.panelTab === "holdings") return holdings.map(holdingItem);
+
+    return state.watchlistItems.map((watch) => {
+      const symbol = watch.symbol.toUpperCase();
+      const owned = ownedStocks.get(symbol);
+      const snap = state.snapshots.get(symbol);
+      const name = snap?.name && snap.name !== symbol ? snap.name : null;
+      return {
+        key: `watch:${symbol}`,
+        openSymbol: symbol,
+        title: watch.label || symbol,
+        sub: owned
+          ? joinParts(watch.label ? symbol : null, formatCompactMoney(owned.value), isNumber(owned.dailyPnl) ? formatSignedMoney(owned.dailyPnl) : null)
+          : joinParts(watch.label ? symbol : null, name),
+        price: snap?.price ?? null,
+        changePct: snap?.changePct ?? null,
+        marketState: snap?.marketStatus?.state || "UNKNOWN",
+        sparkline: snap?.sparkline || [],
+        value: owned?.value ?? 0,
+        words: searchWords(symbol, watch.label, name),
+        watched: watched.has(symbol),
+      };
+    });
   }
 
   function renderTickersSidebar() {
     const listEl = $("tickers-list");
-    const holdings = state.overview?.holdings || [];
-    const holdingMap = new Map();
-    for (const h of holdings) {
-      const sym = (h.yahooSymbol || h.ticker).toUpperCase();
-      holdingMap.set(sym, h);
-    }
-    const watchSet = new Set(state.watchlist.map((s) => s.toUpperCase()));
-    const allSyms = new Set([...holdingMap.keys(), ...watchSet]);
-
-    let items = [...allSyms].map((sym) => {
-      const holding = holdingMap.get(sym) || null;
-      const snapKey = (holding?.optionMeta?.underlying || sym).toUpperCase();
-      const snap = state.snapshots.get(sym) || state.snapshots.get(snapKey) || null;
-      const isWatch = watchSet.has(sym);
-      const isOption = holding?.assetType === "option";
-      const changePct = isOption ? (holding?.dailyPct ?? null) : (snap?.changePct ?? holding?.dailyPct ?? null);
-      const price = isOption ? (holding?.currentPrice ?? null) : (snap?.price ?? holding?.currentPrice ?? null);
-      const marketState = snap?.marketStatus?.state || "UNKNOWN";
-      const clickSym = holding?.optionMeta?.underlying || sym;
-      return {
-        symbol: sym,
-        clickSym,
-        displayTicker: holding?.displayTicker || snap?.symbol || sym,
-        name: snap?.name || sym,
-        holding,
-        isOption,
-        isWatch,
-        price,
-        changePct,
-        marketState,
-        sparkline: snap?.sparkline || [],
-        value: holding?.value ?? 0,
-      };
-    });
-
-    if (state.panelTab === "holdings") items = items.filter((i) => Boolean(i.holding));
-    else if (state.panelTab === "watchlist") items = items.filter((i) => i.isWatch);
-
-    const q = state.panelFilter.trim().toUpperCase();
-    if (q) {
-      items = items.filter((i) =>
-        i.symbol.includes(q) || i.displayTicker.toUpperCase().includes(q) || i.name.toUpperCase().includes(q)
-      );
+    let items = railItems();
+    const query = state.panelFilter.trim();
+    if (query) {
+      items = items
+        .map((item) => ({ item, score: matchScore(item.words, item.title, query) }))
+        .filter((entry) => entry.score !== null)
+        .map((entry) => entry.item);
     }
 
-    if (state.panelSort === "daily") {
-      items.sort((a, b) => (b.changePct ?? -Infinity) - (a.changePct ?? -Infinity));
-    } else if (state.panelSort === "value") {
-      items.sort((a, b) => Math.abs(b.value) - Math.abs(a.value) || a.symbol.localeCompare(b.symbol));
-    } else {
-      items.sort((a, b) => a.symbol.localeCompare(b.symbol));
-    }
+    if (state.panelSort === "daily") items.sort((first, second) => (second.changePct ?? -Infinity) - (first.changePct ?? -Infinity));
+    else if (state.panelSort === "value") items.sort((first, second) => Math.abs(second.value) - Math.abs(first.value) || first.title.localeCompare(second.title));
+    else items.sort((first, second) => first.title.localeCompare(second.title));
 
     if (!items.length) {
-      const emptyMsg = q
+      const emptyMsg = query
         ? "No matching tickers."
         : state.panelTab === "watchlist"
-        ? "Watchlist is empty. Add a symbol above."
-        : state.overview?.errors?.length
+        ? "Watchlist is empty. Star a ticker to follow it."
+        : !state.overview
+        ? "Loading…"
+        : state.overview.errors?.length
         ? "Holdings unavailable while your broker reconnects."
         : "No holdings.";
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
@@ -967,29 +1158,22 @@
     }
 
     listEl.innerHTML = items.map((item) => {
-      const isActive = state.mainView === "ticker" && state.activeSymbol.toUpperCase() === item.clickSym.toUpperCase();
-      const chgCls = signClass(item.changePct);
-      const positive = item.changePct === null ? null : item.changePct >= 0;
-      const spark = window.EyriCharts.sparklineSvg(item.sparkline, positive);
-      const subText = item.isOption
-        ? `${formatShortExpiry(item.holding?.optionMeta?.expiry)} · ${formatCompactMoney(item.holding?.value)}`
-        : item.holding
-        ? `${formatCompactMoney(item.holding.value)} · ${item.holding.dailyPnl !== null ? formatSignedMoney(item.holding.dailyPnl) : item.name}`
-        : item.name;
-
+      const isActive = state.mainView === "ticker" && state.activeSymbol?.toUpperCase() === item.openSymbol;
+      const rounded = isNumber(item.changePct) ? roundCents(item.changePct) : null;
+      const spark = window.EyriCharts.sparklineSvg(item.sparkline, rounded === null || rounded === 0 ? null : rounded > 0);
       return `
-        <button class="ticker-row ${isActive ? "active" : ""}" data-sym="${escapeHtml(item.clickSym)}">
+        <button class="ticker-row ${isActive ? "active" : ""}" data-sym="${escapeHtml(item.openSymbol)}">
           <div class="rail-left">
             <div class="rail-sym-line">
-              <span class="session-dot ${item.marketState}" title="${escapeHtml(item.marketState)}"></span>
-              <span class="rail-sym">${escapeHtml(item.displayTicker)}</span>
+              <span class="session-dot ${item.marketState}" title="${escapeHtml(SESSION_TITLES[item.marketState] || item.marketState)}"></span>
+              <span class="rail-sym">${escapeHtml(item.title)}</span>
             </div>
-            <div class="rail-sub">${escapeHtml(subText)}</div>
+            ${item.sub ? `<div class="rail-sub">${escapeHtml(item.sub)}</div>` : ""}
           </div>
           ${spark}
           <div class="rail-right">
             <span class="rail-price">${formatPrice(item.price)}</span>
-            <span class="rail-chg ${chgCls}">${formatSignedPct(item.changePct)}</span>
+            <span class="rail-chg ${signClass(item.changePct)}">${formatSignedPct(item.changePct)}</span>
           </div>
         </button>`;
     }).join("");
@@ -1002,7 +1186,7 @@
   async function loadTickerView(symbol, opts = {}) {
     if (!symbol) {
       if (state.overview && !opts.silent) {
-        $("ticker-alert").textContent = "Search any ticker above, or add one to your watchlist.";
+        $("ticker-alert").textContent = "Search any ticker above, or star one to add it to your watchlist.";
         $("ticker-alert").classList.remove("hidden");
       }
       return;
@@ -1014,7 +1198,6 @@
     const symbolKey = symbol.toUpperCase();
     const symbolChanged = state.tickerContextSymbol !== symbolKey;
     if (symbolChanged) {
-      // Position context comes from the (slow) broker portfolio; load it alongside, never block the chart on it.
       state.tickerContext = null;
       state.tickerContextSymbol = symbolKey;
     }
@@ -1029,19 +1212,16 @@
     }
     const range = state.tickerRange;
     try {
-      const data = await api(
-        `/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`,
-      );
-      // Ignore stale responses after the user switched symbol or range.
+      const data = await api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`);
       if (state.tickerContextSymbol !== symbolKey || state.tickerRange !== range) return;
       state.tickerData = data.chart;
-      state.activeSymbol = data.chart.symbol;
       renderTickerView();
     } catch (err) {
       $("ticker-alert").textContent = err instanceof Error ? err.message : String(err);
       $("ticker-alert").classList.remove("hidden");
     } finally {
       $("ticker-chart-loader").classList.add("hidden");
+      renderTickersSidebar();
     }
   }
 
@@ -1063,11 +1243,10 @@
         ? "After-hours ends in"
         : "Opens in";
       $("market-state-detail").textContent = `${verb} ${formatCountdown(ms.nextTransitionAt - now)}`;
-      $("market-state-next").textContent = ms.nextTransitionLabel || "";
     } else {
       $("market-state-detail").textContent = ms.detail;
-      $("market-state-next").textContent = ms.nextTransitionLabel || "";
     }
+    $("market-state-next").textContent = ms.nextTransitionLabel || "";
   }
 
   function renderSessionRibbon(ms) {
@@ -1090,31 +1269,27 @@
       return;
     }
 
-    const minStart = Math.min(...windows.map((w) => w.start));
-    const maxEnd = Math.max(...windows.map((w) => w.end));
+    const minStart = Math.min(...windows.map((window) => window.start));
+    const maxEnd = Math.max(...windows.map((window) => window.end));
     const total = Math.max(1, maxEnd - minStart);
     const now = Date.now();
     const showNow = now >= minStart && now <= maxEnd;
     const nowPct = ((now - minStart) / total) * 100;
     const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-    const segs = windows.map((w) => {
-      const widthPct = ((w.end - w.start) / total) * 100;
-      return `<div class="ribbon-seg ${w.cls} ${ms.state === w.key ? "active" : ""}" style="width:${widthPct.toFixed(2)}%"></div>`;
-    }).join("");
+    const segs = windows.map((window) =>
+      `<div class="ribbon-seg ${window.cls} ${ms.state === window.key ? "active" : ""}" style="width:${(((window.end - window.start) / total) * 100).toFixed(2)}%"></div>`
+    ).join("");
 
-    const cols = windows.map((w) => {
-      const isNow = ms.state === w.key;
-      const exch = `${formatClock(w.start, ms.timezone)} – ${formatClock(w.end, ms.timezone)} ${ms.timezoneShort}`;
+    const cols = windows.map((window) => {
+      const isNow = ms.state === window.key;
+      const exch = `${formatClock(window.start, ms.timezone)} – ${formatClock(window.end, ms.timezone)} ${ms.timezoneShort}`;
       const local = localTz !== ms.timezone
-        ? `Local ${formatClock(w.start, localTz)} – ${formatClock(w.end, localTz)}`
+        ? `Local ${formatClock(window.start, localTz)} – ${formatClock(window.end, localTz)}`
         : "Your timezone";
       return `
         <div class="ribbon-col ${isNow ? "is-now" : ""}">
-          <span class="ribbon-col-title">
-            <span class="session-dot ${w.key}"></span>
-            ${w.name}${isNow ? " · live" : ""}
-          </span>
+          <span class="ribbon-col-title"><span class="session-dot ${window.key}"></span>${window.name}${isNow ? " · live" : ""}</span>
           <span class="ribbon-col-time">${escapeHtml(exch)}</span>
           <span class="ribbon-col-local">${escapeHtml(local)}</span>
         </div>`;
@@ -1129,18 +1304,25 @@
   }
 
   function renderTickerView() {
-    const c = state.tickerData;
-    if (!c) return;
+    const chart = state.tickerData;
+    if (!chart) return;
     const ctx = state.tickerContext;
+    const symbolKey = chart.symbol.toUpperCase();
+    const { title, label } = labelForSymbol(state.activeSymbol || chart.symbol);
 
-    $("ticker-symbol").textContent = c.symbol;
-    $("ticker-name").textContent = c.name;
-    $("ticker-exchange").textContent = [c.exchange, c.instrumentType].filter(Boolean).join(" · ");
+    $("ticker-symbol").textContent = title || chart.symbol;
+    const labelEl = $("ticker-label");
+    labelEl.textContent = label ?? "";
+    labelEl.classList.toggle("hidden", !label);
 
-    const isWatched = state.watchlist.includes(c.symbol.toUpperCase());
-    $("ticker-watch-btn").classList.toggle("active", isWatched);
+    const underlying = symbolKey.match(OCC_PATTERN)?.[1];
+    $("ticker-meta").innerHTML = escapeHtml(joinParts(chart.name !== chart.symbol ? chart.name : null, chart.exchange)) +
+      (underlying ? `${chart.exchange ? " · " : ""}Underlying <button type="button" data-open-underlying="${escapeHtml(underlying)}">${escapeHtml(underlying)}</button>` : "");
+    $("ticker-meta").querySelector("[data-open-underlying]")?.addEventListener("click", (event) => openTicker(event.currentTarget.dataset.openUnderlying));
 
-    const ms = c.marketStatus;
+    $("ticker-watch-btn").classList.toggle("active", watchedSymbols().includes(symbolKey));
+
+    const ms = chart.marketStatus;
     $("market-state-pill").className = `pulse-head ${ms.state}`;
     $("market-state-label").textContent = ms.label;
     updateMarketCountdown();
@@ -1149,159 +1331,126 @@
 
     const renderPriceHeader = (priceVal, chgVal, chgPctVal, hoverText = "") => {
       $("ticker-price").textContent = formatPrice(priceVal);
-      $("ticker-currency").textContent = c.currency;
+      $("ticker-currency").textContent = chart.currency;
       const badge = $("ticker-change-badge");
-      badge.textContent = `${chgVal !== null ? (chgVal >= 0 ? "+" : "") + formatPrice(chgVal) : "—"} (${formatSignedPct(chgPctVal)})`;
-      badge.className = `hero-delta ${signClass(chgVal)}`;
+      badge.textContent = `${isNumber(chgVal) ? (chgVal >= 0 ? "+" : "") + formatPrice(chgVal) : "—"} (${formatSignedPct(chgPctVal)})`;
+      badge.className = `hero-delta ${signClass(chgPctVal)}`;
       $("ticker-hover-info").textContent = hoverText;
     };
-    renderPriceHeader(c.regularPrice, c.regularChange, c.regularChangePct, "");
+    renderPriceHeader(chart.regularPrice, chart.regularChange, chart.regularChangePct);
 
     const extEl = $("ticker-extended-pill");
-    if (c.extended) {
-      extEl.classList.remove("hidden");
-      extEl.className = `hero-extended ${c.extended.session}`;
-      const label = c.extended.session === "pre" ? "Pre-market" : "After-hours";
+    if (chart.extended) {
+      extEl.className = `hero-extended ${chart.extended.session}`;
       extEl.innerHTML = `
         <span class="ext-dot"></span>
-        <span>${label}</span>
-        <strong>${formatPrice(c.extended.price)}</strong>
-        <span class="${signClass(c.extended.change)}">${formatSignedPct(c.extended.changePct)}</span>`;
+        <span>${chart.extended.session === "pre" ? "Pre-market" : "After-hours"}</span>
+        <strong>${formatPrice(chart.extended.price)}</strong>
+        <span class="${signClass(chart.extended.changePct)}">${formatSignedPct(chart.extended.changePct)}</span>`;
     } else {
       extEl.classList.add("hidden");
     }
 
-    $("ticker-toggle-ext").classList.toggle("hidden", !c.intraday);
+    $("ticker-toggle-ext").classList.toggle("hidden", !chart.intraday);
     $("ticker-toggle-trades").classList.toggle("hidden", !ctx?.trades?.length);
 
-    if (state.tickerChartHandle) {
-      state.tickerChartHandle.destroy();
-      state.tickerChartHandle = null;
-    }
-    if (!c.bars?.length) {
-      $("ticker-chart-empty").classList.remove("hidden");
-    } else {
-      $("ticker-chart-empty").classList.add("hidden");
+    state.tickerChartHandle?.destroy();
+    state.tickerChartHandle = null;
+    $("ticker-chart-empty").classList.toggle("hidden", Boolean(chart.bars?.length));
+    if (chart.bars?.length) {
       const tooltip = $("ticker-chart-tooltip");
-      const baseRef = c.intraday && c.previousClose !== null ? c.previousClose : c.bars[0].open;
+      const baseRef = chart.intraday && chart.previousClose !== null ? chart.previousClose : chart.bars[0].open;
       state.tickerChartHandle = window.EyriCharts.createTickerChart($("ticker-chart-canvas"), {
-        bars: c.bars,
-        intraday: c.intraday,
+        bars: chart.bars,
+        intraday: chart.intraday,
         style: state.tickerStyle,
-        previousClose: c.previousClose,
+        previousClose: chart.previousClose,
         showKeyPoints: state.tickerShowKp,
         showExtended: state.tickerShowExt,
         showTrades: state.tickerShowTrades,
-        dividends: c.dividends || [],
-        splits: c.splits || [],
+        dividends: chart.dividends || [],
+        splits: chart.splits || [],
         trades: ctx?.trades || [],
-        timezone: c.timezone,
+        timezone: chart.timezone,
         formatPrice,
         onHover: (info) => {
           if (!info) {
             tooltip.classList.add("hidden");
-            renderPriceHeader(c.regularPrice, c.regularChange, c.regularChangePct, "");
+            renderPriceHeader(chart.regularPrice, chart.regularChange, chart.regularChangePct);
             return;
           }
-          const b = info.bar;
-          const delta = baseRef ? b.close - baseRef : null;
+          const bar = info.bar;
+          const delta = baseRef ? bar.close - baseRef : null;
           const deltaPct = baseRef ? (delta / baseRef) * 100 : null;
-          const timeLabel = c.intraday
-            ? `${b.date} ${formatClock(b.time, c.timezone)} ${ms.timezoneShort}`
-            : b.date;
-          renderPriceHeader(b.close, delta, deltaPct, timeLabel);
+          const timeLabel = chart.intraday ? `${bar.date} ${formatClock(bar.time, chart.timezone)} ${ms.timezoneShort}` : bar.date;
+          renderPriceHeader(bar.close, delta, deltaPct, timeLabel);
 
-          const sessionTag = c.intraday && b.session !== "regular"
-            ? `<span style="color:${b.session === "pre" ? "var(--amber)" : "var(--indigo)"}">${b.session === "pre" ? "Pre-market" : "After-hours"}</span>`
+          const sessionTag = chart.intraday && bar.session !== "regular"
+            ? `<span style="color:${bar.session === "pre" ? "var(--amber)" : "var(--indigo)"}">${bar.session === "pre" ? "Pre-market" : "After-hours"}</span>`
             : "";
           const lines = [
             `<div class="tt-date"><span>${escapeHtml(timeLabel)}</span>${sessionTag}</div>`,
-            `<div class="tt-row"><span>Open</span><strong>${formatPrice(b.open)}</strong></div>`,
-            `<div class="tt-row"><span>High</span><strong class="pos">${formatPrice(b.high)}</strong></div>`,
-            `<div class="tt-row"><span>Low</span><strong class="neg">${formatPrice(b.low)}</strong></div>`,
-            `<div class="tt-row"><span>Close</span><strong>${formatPrice(b.close)}</strong></div>`,
+            `<div class="tt-row"><span>Open</span><strong>${formatPrice(bar.open)}</strong></div>`,
+            `<div class="tt-row"><span>High</span><strong class="pos">${formatPrice(bar.high)}</strong></div>`,
+            `<div class="tt-row"><span>Low</span><strong class="neg">${formatPrice(bar.low)}</strong></div>`,
+            `<div class="tt-row"><span>Close</span><strong>${formatPrice(bar.close)}</strong></div>`,
           ];
-          if (b.volume !== null) lines.push(`<div class="tt-row"><span>Volume</span><strong>${formatVolume(b.volume)}</strong></div>`);
+          if (bar.volume !== null) lines.push(`<div class="tt-row"><span>Volume</span><strong>${formatVolume(bar.volume)}</strong></div>`);
           if (info.dividend) lines.push(`<div class="tt-row"><span style="color:var(--accent)">Dividend</span><strong>${formatPrice(info.dividend.amount)}</strong></div>`);
           if (info.split) lines.push(`<div class="tt-row"><span style="color:var(--indigo)">Split</span><strong>${escapeHtml(info.split.label)}</strong></div>`);
-          if (info.trades?.length) {
-            for (const t of info.trades) {
-              lines.push(`<div class="tt-row"><span style="color:var(--amber)">Your ${t.side}</span><strong>${t.quantity} @ ${formatPrice(t.price)}</strong></div>`);
-            }
+          for (const trade of info.trades || []) {
+            lines.push(`<div class="tt-row"><span style="color:var(--amber)">Your ${trade.side}</span><strong>${trade.quantity} @ ${formatPrice(trade.price)}</strong></div>`);
           }
           tooltip.innerHTML = lines.join("");
           tooltip.classList.remove("hidden");
-          const left = info.x > info.width * 0.62 ? info.x - tooltip.offsetWidth - 16 : info.x + 16;
-          const top = Math.max(10, Math.min(info.height - tooltip.offsetHeight - 10, info.y - 24));
-          tooltip.style.left = `${Math.max(8, left)}px`;
-          tooltip.style.top = `${top}px`;
+          positionTooltip(tooltip, info);
         },
       });
     }
 
-    const legend = [];
-    if (c.intraday && state.tickerShowExt) {
-      legend.push(`<span class="legend-item"><span class="legend-dot" style="background:var(--amber)"></span>Pre-market</span>`);
-      legend.push(`<span class="legend-item"><span class="legend-dot" style="background:var(--green)"></span>Regular</span>`);
-      legend.push(`<span class="legend-item"><span class="legend-dot" style="background:var(--indigo)"></span>After-hours</span>`);
-    }
-    if (c.dividends?.length) legend.push(`<span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>Dividends (${c.dividends.length})</span>`);
-    if (c.splits?.length) legend.push(`<span class="legend-item"><span class="legend-dot" style="background:var(--indigo)"></span>Splits (${c.splits.length})</span>`);
-    if (ctx?.trades?.length) legend.push(`<span class="legend-item"><span class="legend-dot" style="background:var(--amber)"></span>Your trades (${ctx.trades.length})</span>`);
-    $("ticker-session-legend").innerHTML = legend.join("");
-
-    renderSessionRibbon(ms);
-
-    const st = c.stats;
-    $("ticker-period-badge").textContent = `${c.range.toUpperCase()} · ${formatSignedPct(st.periodChangePct)}`;
-    const rangeBarHtml = (lo, hi, cur) => {
-      if (lo === null || hi === null || cur === null || hi <= lo) return `<span class="spec-v">${formatPrice(lo)} – ${formatPrice(hi)}</span>`;
-      const pct = Math.max(0, Math.min(100, ((cur - lo) / (hi - lo)) * 100));
-      return `
+    const stats = chart.stats;
+    const yearEl = $("ticker-range-52w");
+    const hasYearRange = isNumber(stats.fiftyTwoWeekLow) && isNumber(stats.fiftyTwoWeekHigh) && stats.fiftyTwoWeekHigh > stats.fiftyTwoWeekLow;
+    yearEl.classList.toggle("hidden", !hasYearRange);
+    if (hasYearRange) {
+      const pct = Math.max(0, Math.min(100, ((chart.regularPrice - stats.fiftyTwoWeekLow) / (stats.fiftyTwoWeekHigh - stats.fiftyTwoWeekLow)) * 100));
+      yearEl.innerHTML = `
+        <div class="year-range-head"><span>52-week range</span></div>
         <div class="range-bar-track">
           <div class="range-bar-fill" style="width:${pct.toFixed(1)}%"></div>
           <div class="range-bar-thumb" style="left:${pct.toFixed(1)}%"></div>
         </div>
-        <div class="range-bar-ends"><span>${formatPrice(lo)}</span><span>${formatPrice(hi)}</span></div>`;
-    };
-    $("ticker-stats-grid").innerHTML = `
-      <div class="spec-row"><span class="spec-k">Open</span><span class="spec-v">${formatPrice(st.open)}</span></div>
-      <div class="spec-row"><span class="spec-k">Previous close</span><span class="spec-v">${formatPrice(c.previousClose)}</span></div>
-      <div class="spec-row"><span class="spec-k">Period high</span><span class="spec-v pos">${st.periodHigh ? `${formatPrice(st.periodHigh.price)} · ${st.periodHigh.date}` : "—"}</span></div>
-      <div class="spec-row"><span class="spec-k">Period low</span><span class="spec-v neg">${st.periodLow ? `${formatPrice(st.periodLow.price)} · ${st.periodLow.date}` : "—"}</span></div>
-      <div class="spec-row"><span class="spec-k">Volume</span><span class="spec-v">${formatVolume(st.volume)}</span></div>
-      <div class="spec-row stacked"><span class="spec-k">Day range</span>${rangeBarHtml(st.dayLow, st.dayHigh, c.regularPrice)}</div>
-      <div class="spec-row stacked"><span class="spec-k">52-week range</span>${rangeBarHtml(st.fiftyTwoWeekLow, st.fiftyTwoWeekHigh, c.regularPrice)}</div>`;
+        <div class="range-bar-ends"><span>${formatPrice(stats.fiftyTwoWeekLow)}</span><span>${formatPrice(stats.fiftyTwoWeekHigh)}</span></div>`;
+    }
+
+    renderSessionRibbon(ms);
 
     const posCard = $("ticker-position-card");
+    posCard.classList.toggle("hidden", !ctx?.position);
     if (ctx?.position) {
-      const p = ctx.position;
-      posCard.classList.remove("hidden");
-      $("position-period").textContent = p.period ? `Held ${p.period}` : "";
-      $("ticker-position-body").innerHTML = `
-        <div class="spec-row"><span class="spec-k">Shares</span><span class="spec-v">${p.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })}</span></div>
-        <div class="spec-row"><span class="spec-k">Average cost</span><span class="spec-v">${formatMoney(p.averagePrice, ctx.currency)}</span></div>
-        <div class="spec-row"><span class="spec-k">Market value</span><span class="spec-v">${formatMoney(p.value, ctx.currency)}</span></div>
-        <div class="spec-row"><span class="spec-k">Cost basis</span><span class="spec-v">${formatMoney(p.cost, ctx.currency)}</span></div>
-        <div class="spec-row"><span class="spec-k">Unrealized P&amp;L</span><span class="spec-v ${signClass(p.pnl)}">${formatSignedMoney(p.pnl, ctx.currency)} (${formatSignedPct(p.returnPct)})</span></div>
-        <div class="spec-row"><span class="spec-k">Today's P&amp;L</span><span class="spec-v ${signClass(p.dailyPnl)}">${formatSignedMoney(p.dailyPnl, ctx.currency)} (${formatSignedPct(p.dailyPct)})</span></div>`;
-    } else {
-      posCard.classList.add("hidden");
+      const position = ctx.position;
+      $("position-period").textContent = position.period ? `Held ${position.period}` : "";
+      const cell = (name, value, cls = "") => `<div class="position-cell"><span>${name}</span><strong class="${cls}">${value}</strong></div>`;
+      $("ticker-position-body").innerHTML = [
+        cell("Shares", position.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })),
+        cell("Average cost", formatMoney(position.averagePrice, ctx.currency)),
+        cell("Market value", formatMoney(position.value, ctx.currency)),
+        cell("Cost basis", formatMoney(position.cost, ctx.currency)),
+        cell("Unrealized P&amp;L", `${formatSignedMoney(position.pnl, ctx.currency)} <small>${formatSignedPct(position.returnPct)}</small>`, signClass(position.pnl)),
+        cell("Today", `${formatSignedMoney(position.dailyPnl, ctx.currency)} <small>${formatSignedPct(position.dailyPct)}</small>`, signClass(position.dailyPnl)),
+      ].join("");
     }
   }
 
   async function toggleWatchlist(symbol) {
     const sym = symbol.trim().toUpperCase();
     if (!sym) return;
-    const isWatched = state.watchlist.includes(sym);
+    const labels = new Map(state.watchlistItems.map((item) => [item.symbol, item]));
     try {
-      if (isWatched) {
-        const res = await api(`/api/watchlist/${encodeURIComponent(sym)}`, { method: "DELETE" });
-        state.watchlist = (res.watchlist || []).map((w) => w.symbol);
-      } else {
-        const res = await api("/api/watchlist", { method: "POST", body: JSON.stringify({ symbol: sym }) });
-        state.watchlist = (res.watchlist || []).map((w) => w.symbol);
-      }
+      const res = watchedSymbols().includes(sym)
+        ? await api(`/api/watchlist/${encodeURIComponent(sym)}`, { method: "DELETE" })
+        : await api("/api/watchlist", { method: "POST", body: JSON.stringify({ symbol: sym }) });
+      state.watchlistItems = (res.watchlist || []).map((item) => ({ ...labels.get(item.symbol), ...item }));
       renderTickerView();
       renderTickersSidebar();
       await refreshSnapshots();
@@ -1311,93 +1460,183 @@
     }
   }
 
-  let searchDebounce = null;
+  function localSearchEntries() {
+    const entries = new Map();
+    for (const holding of state.overview?.holdings || []) {
+      const symbol = holdingOpenSymbol(holding);
+      if (entries.has(symbol)) continue;
+      entries.set(symbol, {
+        symbol,
+        title: holdingTitle(holding),
+        name: joinParts(holding.label ? holding.displayTicker : null, formatShortExpiry(holding.optionMeta?.expiry), formatCompactMoney(holding.value)),
+        badge: holding.assetType === "stock" ? "Owned" : holding.optionMeta ? "Option" : "Warrant",
+        words: searchWords(holding.ticker, holding.displayTicker, holding.yahooSymbol, holding.label, optionWords(holding.optionMeta)),
+      });
+    }
+    for (const watch of state.watchlistItems) {
+      const symbol = watch.symbol.toUpperCase();
+      if (entries.has(symbol)) continue;
+      const snapName = state.snapshots.get(symbol)?.name;
+      entries.set(symbol, {
+        symbol,
+        title: watch.label || symbol,
+        name: joinParts(watch.label ? symbol : null, snapName !== symbol ? snapName : null),
+        badge: "Watch",
+        words: searchWords(symbol, watch.label, snapName),
+      });
+    }
+    return [...entries.values()];
+  }
+
+  function searchLocal(query) {
+    return localSearchEntries()
+      .map((entry) => ({ entry, score: matchScore(entry.words, entry.title, query) }))
+      .filter((match) => match.score !== null)
+      .sort((first, second) => first.score - second.score || first.entry.title.localeCompare(second.entry.title))
+      .slice(0, 6)
+      .map((match) => match.entry);
+  }
+
+  function searchItems() {
+    return [...state.searchLocal, ...state.searchRemote];
+  }
+
   function closeSearch() {
     $("search-results").classList.add("hidden");
-    state.searchItems = [];
+    state.searchLocal = [];
+    state.searchRemote = [];
     state.searchIdx = -1;
   }
 
-  function renderSearchDropdown() {
+  function closeMobileSearch() {
+    $("topbar").classList.remove("searching");
+  }
+
+  function pickSearchItem(item) {
+    $("global-search").value = "";
+    closeSearch();
+    closeMobileSearch();
+    $("global-search").blur();
+    openTicker(item.symbol);
+  }
+
+  function renderSearchDropdown(pending = false) {
     const box = $("search-results");
-    if (!state.searchItems.length) {
+    const query = $("global-search").value.trim();
+    if (!query) {
       box.classList.add("hidden");
       return;
     }
-    box.classList.remove("hidden");
-    box.innerHTML = state.searchItems.map((item, idx) => `
+    const itemHtml = (item, idx) => `
       <button class="search-item ${idx === state.searchIdx ? "selected" : ""}" data-search-idx="${idx}">
         <div class="search-item-left">
-          <div class="search-item-sym">${escapeHtml(item.symbol)}</div>
-          <div class="search-item-name">${escapeHtml(item.name)}</div>
+          <div class="search-item-sym">${escapeHtml(item.title)}</div>
+          ${item.name ? `<div class="search-item-name">${escapeHtml(item.name)}</div>` : ""}
         </div>
-        <span class="search-item-meta">${escapeHtml([item.exchange, item.quoteType].filter(Boolean).join(" · "))}</span>
-      </button>`).join("");
+        <span class="search-item-right">
+          ${item.meta ? `<span class="search-item-meta">${escapeHtml(item.meta)}</span>` : ""}
+          ${item.badge ? `<span class="badge">${escapeHtml(item.badge)}</span>` : ""}
+        </span>
+      </button>`;
+    let html = "";
+    if (state.searchLocal.length) {
+      html += `<div class="search-group">Your tickers</div>${state.searchLocal.map(itemHtml).join("")}`;
+    }
+    if (state.searchRemote.length) {
+      html += `<div class="search-group">Markets</div>${state.searchRemote.map((item, idx) => itemHtml(item, idx + state.searchLocal.length)).join("")}`;
+    }
+    if (!html) html = `<div class="search-empty">${pending ? "Searching…" : `No results for “${escapeHtml(query)}”. Press Enter to open it anyway.`}</div>`;
+    box.innerHTML = html;
+    box.classList.remove("hidden");
     box.querySelectorAll(".search-item").forEach((el) => {
-      el.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        const item = state.searchItems[Number(el.dataset.searchIdx)];
-        if (item) {
-          $("global-search").value = "";
-          closeSearch();
-          openTicker(item.symbol);
-        }
+      el.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        const item = searchItems()[Number(el.dataset.searchIdx)];
+        if (item) pickSearchItem(item);
       });
     });
+    box.querySelector(".search-item.selected")?.scrollIntoView({ block: "nearest" });
   }
 
+  let searchDebounce = null;
   function bindSearch() {
     const input = $("global-search");
     input.addEventListener("input", () => {
-      const q = input.value.trim();
+      const query = input.value.trim();
       clearTimeout(searchDebounce);
-      if (!q) { closeSearch(); return; }
+      if (!query) {
+        closeSearch();
+        return;
+      }
+      state.searchLocal = searchLocal(query);
+      state.searchRemote = [];
+      state.searchIdx = state.searchLocal.length ? 0 : -1;
+      renderSearchDropdown(true);
+      const seq = ++state.searchSeq;
       searchDebounce = setTimeout(async () => {
         try {
-          const data = await api(`/api/tickers/search?q=${encodeURIComponent(q)}`);
-          state.searchItems = data.results || [];
-          state.searchIdx = state.searchItems.length ? 0 : -1;
-          renderSearchDropdown();
+          const data = await api(`/api/tickers/search?q=${encodeURIComponent(query)}`);
+          if (seq !== state.searchSeq) return;
+          const localSymbols = new Set(state.searchLocal.map((item) => item.symbol));
+          state.searchRemote = (data.results || [])
+            .filter((result) => !localSymbols.has(result.symbol.toUpperCase()))
+            .slice(0, 8)
+            .map((result) => ({
+              symbol: result.symbol,
+              title: result.symbol,
+              name: result.name,
+              meta: result.exchange,
+              badge: result.quoteType,
+            }));
         } catch {
-          closeSearch();
+          state.searchRemote = [];
         }
+        if (seq !== state.searchSeq) return;
+        if (state.searchIdx < 0 && state.searchRemote.length) state.searchIdx = 0;
+        renderSearchDropdown();
       }, 180);
     });
 
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        if (state.searchItems.length) {
-          state.searchIdx = (state.searchIdx + 1) % state.searchItems.length;
-          renderSearchDropdown();
-        }
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        if (state.searchItems.length) {
-          state.searchIdx = (state.searchIdx - 1 + state.searchItems.length) % state.searchItems.length;
-          renderSearchDropdown();
-        }
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        const picked = state.searchItems[state.searchIdx]?.symbol || input.value.trim();
-        if (picked) {
-          input.value = "";
-          closeSearch();
-          openTicker(picked);
-        }
-      } else if (e.key === "Escape") {
+    input.addEventListener("keydown", (event) => {
+      const items = searchItems();
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!items.length) return;
+        state.searchIdx = event.key === "ArrowDown"
+          ? (state.searchIdx + 1) % items.length
+          : (state.searchIdx - 1 + items.length) % items.length;
+        renderSearchDropdown();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const picked = items[state.searchIdx] ?? (input.value.trim() ? { symbol: input.value.trim() } : null);
+        if (picked) pickSearchItem(picked);
+      } else if (event.key === "Escape") {
         closeSearch();
+        closeMobileSearch();
         input.blur();
       }
     });
 
     input.addEventListener("blur", () => setTimeout(closeSearch, 150));
+    input.addEventListener("focus", () => {
+      if (input.value.trim()) input.dispatchEvent(new Event("input"));
+    });
 
-    window.addEventListener("keydown", (e) => {
-      if ((e.key === "/" || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) &&
-        document.activeElement?.tagName !== "INPUT" &&
-        document.activeElement?.tagName !== "TEXTAREA") {
-        e.preventDefault();
+    $("search-open").addEventListener("click", () => {
+      $("topbar").classList.add("searching");
+      input.focus();
+    });
+    $("search-close").addEventListener("click", () => {
+      input.value = "";
+      closeSearch();
+      closeMobileSearch();
+    });
+
+    window.addEventListener("keydown", (event) => {
+      if ((event.key === "/" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")) &&
+        !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+        event.preventDefault();
+        $("topbar").classList.add("searching");
         input.focus();
         input.select();
       }
@@ -1407,6 +1646,25 @@
   function closeMobileSidebar() {
     $("tickers-sidebar").classList.remove("open");
     $("sidebar-scrim").classList.add("hidden");
+  }
+
+  function bindSegment(groupId, onSelect) {
+    const buttons = document.querySelectorAll(`#${groupId} .seg-btn, #${groupId} .r-btn, #${groupId} .u-tab`);
+    buttons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        for (const other of buttons) other.classList.toggle("active", other === btn);
+        onSelect(btn);
+      });
+    });
+  }
+
+  function bindToggle(id, key, render) {
+    $(id).addEventListener("click", (event) => {
+      state[key] = !state[key];
+      event.currentTarget.classList.toggle("active", state[key]);
+      render();
+    });
   }
 
   function bindEvents() {
@@ -1440,132 +1698,105 @@
       btn.addEventListener("click", () => switchMainView(btn.dataset.mainView));
     });
 
-    document.querySelectorAll("#sidebar-tabs .rail-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.panelTab = btn.dataset.panelTab;
-        state.panelTabChosen = true;
-        document.querySelectorAll("#sidebar-tabs .rail-tab").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
+    bindSegment("sidebar-tabs", (btn) => {
+      state.panelTab = btn.dataset.panelTab;
+      state.panelTabChosen = true;
+      renderTickersSidebar();
+    });
+    dropdowns.sort = createDropdown($("sidebar-sort"), {
+      options: [
+        { value: "daily", label: "Daily %" },
+        { value: "value", label: "Size" },
+        { value: "alpha", label: "A–Z" },
+      ],
+      value: state.panelSort,
+      onChange: (value) => {
+        state.panelSort = value;
         renderTickersSidebar();
-      });
+      },
     });
-    $("sidebar-sort").addEventListener("change", (e) => {
-      state.panelSort = e.target.value;
+    $("sidebar-filter").addEventListener("input", (event) => {
+      state.panelFilter = event.target.value;
       renderTickersSidebar();
-    });
-    $("sidebar-filter").addEventListener("input", (e) => {
-      state.panelFilter = e.target.value;
-      renderTickersSidebar();
-    });
-    $("sidebar-add-btn").addEventListener("click", async () => {
-      const sym = $("sidebar-filter").value.trim().toUpperCase();
-      if (!sym) { $("global-search").focus(); return; }
-      $("sidebar-filter").value = "";
-      state.panelFilter = "";
-      if (!state.watchlist.includes(sym)) await toggleWatchlist(sym);
-      openTicker(sym);
     });
 
-    document.querySelectorAll("#personal-kind-group .u-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.personalKind = btn.dataset.kind;
-        document.querySelectorAll("#personal-kind-group .u-tab").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
+    bindSegment("personal-section-tabs", (btn) => setPersonalSection(btn.dataset.section));
+    bindSegment("personal-unit-group", (btn) => {
+      state.personalUnit = btn.dataset.unit;
+      renderPersonalChart();
+    });
+    bindSegment("heatmap-metric-group", (btn) => {
+      state.heatmapMetric = btn.dataset.metric;
+      renderPositions();
+    });
+    bindSegment("personal-range-group", (btn) => {
+      state.personalRange = btn.dataset.prange;
+      renderPersonalChart();
+    });
+
+    dropdowns.benchmark = createDropdown($("personal-benchmark"), {
+      options: BENCHMARK_PRESETS,
+      value: state.personalBenchmark,
+      format: (value) => BENCHMARK_PRESETS.find((option) => option.value === value)?.label ?? `vs ${value}`,
+      search: {
+        placeholder: "Any ticker…",
+        groupTitle: "Tickers",
+        query: async (text) => {
+          const local = searchLocal(text).filter((entry) => !OCC_PATTERN.test(entry.symbol));
+          const remote = await api(`/api/tickers/search?q=${encodeURIComponent(text)}`).then((data) => data.results || []).catch(() => []);
+          const seen = new Set();
+          return [
+            ...local.map((entry) => ({ value: entry.symbol, label: entry.symbol, hint: entry.title !== entry.symbol ? entry.title : entry.badge })),
+            ...remote.map((result) => ({ value: result.symbol.toUpperCase(), label: result.symbol, hint: result.name })),
+          ].filter((option) => !seen.has(option.value) && seen.add(option.value)).slice(0, 10);
+        },
+      },
+      onChange: (value) => {
+        state.personalBenchmark = value;
+        localStorage.setItem("eyri_benchmark", value);
         loadPersonalChart();
-      });
+      },
     });
-    document.querySelectorAll("#personal-unit-group .sw-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (btn.disabled) return;
-        state.personalUnit = btn.dataset.unit;
-        document.querySelectorAll("#personal-unit-group .sw-btn").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
-        renderPersonalChart();
-      });
+    dropdowns.filter = createDropdown($("personal-filter"), {
+      options: [
+        { value: "all", label: "All assets" },
+        { value: "stocks", label: "Stocks" },
+        { value: "options", label: "Options" },
+      ],
+      value: state.personalFilter,
+      onChange: (value) => {
+        state.personalFilter = value;
+        loadOverview();
+        loadPersonalChart();
+      },
     });
-    document.querySelectorAll("#personal-range-group .r-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.personalRange = btn.dataset.prange;
-        document.querySelectorAll("#personal-range-group .r-btn").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
-        renderPersonalChart();
-      });
-    });
-    $("personal-benchmark").addEventListener("change", (e) => {
-      state.personalBenchmark = e.target.value;
-      loadPersonalChart();
-    });
-    $("personal-filter").addEventListener("change", (e) => {
-      state.personalFilter = e.target.value;
-      loadOverview();
-      loadPersonalChart();
-    });
-    $("personal-bucket").addEventListener("change", (e) => {
-      state.personalBucket = e.target.value;
-      loadOverview();
-      loadPersonalChart();
-    });
-    $("personal-toggle-kp").addEventListener("click", (e) => {
-      state.personalShowKp = !state.personalShowKp;
-      e.currentTarget.classList.toggle("active", state.personalShowKp);
-      renderPersonalChart();
-    });
-    $("personal-toggle-buys").addEventListener("click", (e) => {
-      state.personalShowBuys = !state.personalShowBuys;
-      e.currentTarget.classList.toggle("active", state.personalShowBuys);
-      renderPersonalChart();
+    dropdowns.bucket = createDropdown($("personal-bucket"), {
+      options: [{ value: "", label: "Default portfolio" }],
+      value: state.personalBucket,
+      onChange: (value) => {
+        state.personalBucket = value;
+        loadOverview();
+        loadPersonalChart();
+      },
     });
 
-    document.querySelectorAll("#portfolio-subview-tabs .u-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.portfolioSubView = btn.dataset.subview;
-        document.querySelectorAll("#portfolio-subview-tabs .u-tab").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
-        renderPortfolioSubView();
-      });
-    });
+    bindToggle("personal-toggle-kp", "personalShowKp", renderPersonalChart);
+    bindToggle("personal-toggle-buys", "personalShowBuys", renderPersonalChart);
 
     $("ticker-watch-btn").addEventListener("click", () => {
       if (state.tickerData?.symbol) toggleWatchlist(state.tickerData.symbol);
     });
-    document.querySelectorAll("#ticker-range-group .r-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.tickerRange = btn.dataset.trange;
-        document.querySelectorAll("#ticker-range-group .r-btn").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
-        loadTickerView(state.activeSymbol);
-      });
+    bindSegment("ticker-range-group", (btn) => {
+      state.tickerRange = btn.dataset.trange;
+      loadTickerView(state.activeSymbol);
     });
-    document.querySelectorAll("#ticker-style-group .sw-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.tickerStyle = btn.dataset.style;
-        document.querySelectorAll("#ticker-style-group .sw-btn").forEach((b) =>
-          b.classList.toggle("active", b === btn)
-        );
-        renderTickerView();
-      });
-    });
-    $("ticker-toggle-kp").addEventListener("click", (e) => {
-      state.tickerShowKp = !state.tickerShowKp;
-      e.currentTarget.classList.toggle("active", state.tickerShowKp);
+    bindSegment("ticker-style-group", (btn) => {
+      state.tickerStyle = btn.dataset.style;
       renderTickerView();
     });
-    $("ticker-toggle-ext").addEventListener("click", (e) => {
-      state.tickerShowExt = !state.tickerShowExt;
-      e.currentTarget.classList.toggle("active", state.tickerShowExt);
-      renderTickerView();
-    });
-    $("ticker-toggle-trades").addEventListener("click", (e) => {
-      state.tickerShowTrades = !state.tickerShowTrades;
-      e.currentTarget.classList.toggle("active", state.tickerShowTrades);
-      renderTickerView();
-    });
+    bindToggle("ticker-toggle-kp", "tickerShowKp", renderTickerView);
+    bindToggle("ticker-toggle-ext", "tickerShowExt", renderTickerView);
+    bindToggle("ticker-toggle-trades", "tickerShowTrades", renderTickerView);
   }
 
   bindEvents();

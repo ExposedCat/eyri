@@ -40,6 +40,7 @@ import {
 } from "./ibkr_market.ts";
 import {
   addWatchlistSymbol,
+  isPresetBenchmark,
   listWatchlist,
   loadUserTickerContext,
   loadWebOverview,
@@ -138,8 +139,9 @@ function parsePersonalKind(raw: string | null): WebPersonalChartKind {
 }
 
 function parseBenchmark(raw: string | null): WebBenchmarkOption {
-  if (raw === "none" || raw === "sp500" || raw === "momentum" || raw === "spyl") return raw;
-  return "sp500";
+  if (!raw) return "sp500";
+  if (raw === "none" || isPresetBenchmark(raw)) return raw;
+  return sanitizeSymbol(raw) ?? "sp500";
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
@@ -432,20 +434,24 @@ export function createWebHttpHandler(
 
         if (method === "GET" && pathname === "/api/tickers/snapshots") {
           const raw = url.searchParams.get("symbols") ?? "";
-          const symbols = raw.split(",").map((s) => s.trim()).filter(Boolean);
+          const symbols = raw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+          const yahooMap = new Map(
+            (await fetchTickerSnapshots(symbols, fetcher, now()))
+              .filter((snapshot) => !snapshot.error)
+              .map((snapshot) => [snapshot.symbol, snapshot]),
+          );
+          const missing = symbols.filter((symbol) => !yahooMap.has(symbol));
           let ibMap: Map<string, Awaited<ReturnType<typeof fetchTickerSnapshots>>[number]> | null = null;
-          try {
-            ibMap = await fetchTickerSnapshotsViaIbkr(db, userId, symbols, now());
-          } catch (err) {
-            console.warn("IBKR snapshots fallback to Yahoo:", err);
+          if (missing.length) {
+            try {
+              ibMap = await fetchTickerSnapshotsViaIbkr(db, userId, missing, now());
+            } catch (err) {
+              console.warn("IBKR snapshot fallback failed:", err);
+            }
           }
-          const missing = symbols.filter((s) => !ibMap?.has(s.toUpperCase()));
-          const fallbackList = missing.length ? await fetchTickerSnapshots(missing, fetcher, now()) : [];
-          const fallbackMap = new Map(fallbackList.map((s) => [s.symbol.toUpperCase(), s]));
           const snapshots = symbols
-            .map((s) => s.toUpperCase())
-            .map((sym) => ibMap?.get(sym) ?? fallbackMap.get(sym))
-            .filter((s): s is NonNullable<typeof s> => Boolean(s));
+            .map((symbol) => yahooMap.get(symbol) ?? ibMap?.get(symbol))
+            .filter((snapshot): snapshot is NonNullable<typeof snapshot> => Boolean(snapshot));
           return jsonResponse({ snapshots });
         }
 

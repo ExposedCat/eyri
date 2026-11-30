@@ -811,17 +811,20 @@ export async function fetchTickerSnapshot(
   try {
     const chart = await fetchTickerChart(symbol, "1d", request, nowMs);
     const regularBars = chart.bars.filter((b) => b.session === "regular");
-    const sparkSource = (regularBars.length >= 2 ? regularBars : chart.bars).map((b) => b.close);
+    const extendedLive = chart.marketStatus.isExtendedHours && chart.extended ? chart.extended : null;
+    const sparkBars = chart.marketStatus.isOpenNow || regularBars.length < 2 ? chart.bars : regularBars;
+    const price = extendedLive?.price ?? chart.regularPrice;
+    const change = chart.previousClose !== null && chart.previousClose !== 0 ? price - chart.previousClose : null;
     const snapshot: TickerSnapshot = {
-      symbol: chart.symbol,
+      symbol,
       name: chart.name,
       exchange: chart.exchange,
       currency: chart.currency,
       instrumentType: chart.instrumentType,
-      price: chart.regularPrice,
+      price,
       previousClose: chart.previousClose,
-      change: chart.regularChange,
-      changePct: chart.regularChangePct,
+      change,
+      changePct: change !== null ? (change / chart.previousClose!) * 100 : null,
       extended: chart.extended
         ? {
           session: chart.extended.session,
@@ -830,7 +833,7 @@ export async function fetchTickerSnapshot(
         }
         : null,
       marketStatus: chart.marketStatus,
-      sparkline: downsampleSparkline(sparkSource),
+      sparkline: downsampleSparkline(sparkBars.map((bar) => bar.close)),
     };
     snapshotCache.set(symbol, { expiresAt: nowMs + 20_000, value: snapshot });
     return snapshot;

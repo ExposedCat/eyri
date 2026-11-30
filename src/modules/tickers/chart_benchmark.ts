@@ -10,6 +10,9 @@ export const CHART_BENCHMARKS = {
   spyl: { name: "SPYL", symbol: "SPYL.L" },
 } as const;
 export type ChartBenchmarkIndex = keyof typeof CHART_BENCHMARKS;
+export type ChartBenchmarkTicker = { name: string; symbol: string };
+const benchmarkDefinition = (index: ChartBenchmarkIndex | ChartBenchmarkTicker) =>
+  typeof index === "string" ? { ...CHART_BENCHMARKS[index], preset: true } : { ...index, preset: false };
 export function chartBenchmarkIndex(symbol?: string): ChartBenchmarkIndex {
   return symbol === CHART_BENCHMARKS.momentum.symbol ? "momentum"
     : symbol === CHART_BENCHMARKS.spyl.symbol ? "spyl" : "sp500";
@@ -38,18 +41,18 @@ export function buildChartBenchmark(
   purchases: BenchmarkPurchase[],
   start: string,
   end: string,
-  index: ChartBenchmarkIndex = "sp500",
+  index: ChartBenchmarkIndex | ChartBenchmarkTicker = "sp500",
   valuations: BenchmarkValuations = {},
 ): ChartBenchmark {
-  const { name, symbol } = CHART_BENCHMARKS[index];
+  const { name, symbol, preset } = benchmarkDefinition(index);
   if (start > end) throw new Error(`Invalid ${name} benchmark date range.`);
   if (
     history.symbol !== symbol || history.currency !== "USD" ||
-    history.instrumentType !== "ETF"
+    (preset && history.instrumentType !== "ETF")
   ) throw new UserFacingError(`${name} feed returned ${history.symbol !== symbol ? `symbol ${history.symbol} instead of ${symbol}`
     : history.currency !== "USD" ? `${history.currency} prices instead of USD`
     : `type ${history.instrumentType ?? "unknown"} instead of ETF`}. Ask admin to fix the feed.`,
-    { detail: `${name} benchmark must use the ${symbol} USD ETF listing.` });
+    { detail: preset ? `${name} benchmark must use the ${symbol} USD ETF listing.` : `${symbol} benchmark needs USD prices.` });
   if (
     history.splits.some((split) =>
       !Number.isFinite(split.ratio) || split.ratio <= 0
@@ -150,7 +153,7 @@ export function buildChartBenchmark(
       openCostUsd: [...bookCosts.values()].reduce((sum, cost) => sum + cost, 0) });
   }
   return {
-    label: `If ${name} (${symbol})`,
+    label: preset ? `If ${name} (${symbol})` : `If ${name}`,
     symbol,
     asOf: bars.at(-1)!.date,
     points,
@@ -164,10 +167,10 @@ export async function loadChartBenchmark(
   cache: {
     get(symbol: string, start: string, end?: string): Promise<PriceHistory>;
   },
-  index: ChartBenchmarkIndex = "sp500",
+  index: ChartBenchmarkIndex | ChartBenchmarkTicker = "sp500",
   valuations: BenchmarkValuations = {},
 ): Promise<ChartBenchmark> {
-  const { name, symbol } = CHART_BENCHMARKS[index];
+  const { name, symbol } = benchmarkDefinition(index);
   const earliest = purchases.filter((p) => p.amountUsd !== 0 && p.date <= end)
     .map((p) => p.date).sort()[0];
   try {
