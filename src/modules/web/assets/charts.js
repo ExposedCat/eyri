@@ -529,7 +529,6 @@ window.EyriCharts = (() => {
     const {
       bars,
       intraday,
-      style = "area",
       previousClose = null,
       showKeyPoints = true,
       showExtended = true,
@@ -547,27 +546,32 @@ window.EyriCharts = (() => {
       : bars;
     const activeBars = visibleBars.length ? visibleBars : bars;
 
-    const tradeByDate = new Map();
-    if (showTrades && trades.length) {
-      for (const t of trades) {
-        const list = tradeByDate.get(t.date) ?? [];
-        list.push(t);
-        tradeByDate.set(t.date, list);
+    const barIndexFor = (date) => {
+      if (!activeBars.length || date < activeBars[0].date || date > activeBars.at(-1).date) return -1;
+      let index = activeBars.length - 1;
+      while (index > 0 && activeBars[index].date > date) index--;
+      return index;
+    };
+    const eventsByBar = (events) => {
+      const grouped = new Map();
+      for (const event of events) {
+        const index = barIndexFor(event.date);
+        if (index < 0) continue;
+        grouped.set(index, [...(grouped.get(index) ?? []), event]);
       }
-    }
-    const divByDate = new Map(dividends.map((d) => [d.date, d]));
-    const splitByDate = new Map(splits.map((s) => [s.date, s]));
+      return grouped;
+    };
+    const tradesByBar = showTrades ? eventsByBar(trades) : new Map();
+    const dividendsByBar = eventsByBar(dividends);
+    const splitsByBar = eventsByBar(splits);
 
-    let timeFmt = null;
-    try {
-      timeFmt = new Intl.DateTimeFormat("en-US", { timeZone: timezone, hour: "2-digit", minute: "2-digit", hour12: false });
-    } catch {
-      timeFmt = null;
-    }
-    const barLabel = (b, withDate = false) => {
-      if (!intraday) return b.date;
-      const t = timeFmt ? timeFmt.format(new Date(b.time)) : new Date(b.time).toISOString().slice(11, 16);
-      return withDate && b.date ? `${b.date.slice(5)} ${t}` : t;
+    const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone: timezone, hour: "2-digit", minute: "2-digit" });
+    const dayFormat = new Intl.DateTimeFormat("en-US", { timeZone: timezone, weekday: "short" });
+    const multiDay = intraday && new Set(activeBars.map((bar) => bar.date)).size > 1;
+    const barLabel = (bar, withDate = false) => {
+      if (!intraday) return bar.date;
+      const time = timeFormat.format(new Date(bar.time));
+      return withDate || multiDay ? `${dayFormat.format(new Date(bar.time))} ${time}` : time;
     };
 
     return (hoverX, sel, devicePixels) => {
@@ -590,10 +594,8 @@ window.EyriCharts = (() => {
       let loIdx = 0;
       for (let i = 0; i < activeBars.length; i++) {
         const b = activeBars[i];
-        const hi = style === "candles" ? b.high : b.close;
-        const lo = style === "candles" ? b.low : b.close;
-        if (hi > maxP) { maxP = hi; hiIdx = i; }
-        if (lo < minP) { minP = lo; loIdx = i; }
+        if (b.close > maxP) { maxP = b.close; hiIdx = i; }
+        if (b.close < minP) { minP = b.close; loIdx = i; }
         if (b.volume && b.volume > maxVol) maxVol = b.volume;
       }
       if (intraday && previousClose !== null && Number.isFinite(previousClose)) {
@@ -695,60 +697,38 @@ window.EyriCharts = (() => {
       }
 
       const baseline = intraday && previousClose !== null ? previousClose : activeBars[0].open;
-      const isUp = activeBars[activeBars.length - 1].close >= baseline;
-      const mainColor = isUp ? colors.green : colors.red;
+      const netChange = baseline ? (activeBars[activeBars.length - 1].close - baseline) / baseline : 0;
+      const tone = Math.abs(netChange) < 0.001 ? "flat" : netChange > 0 ? "up" : "down";
+      const mainColor = { up: colors.green, down: colors.red, flat: colors.muted }[tone];
+      const tint = { up: "18, 210, 122", down: "255, 76, 94", flat: colors.isLight ? "17, 17, 16" : "160, 159, 152" }[tone];
 
-      if (style === "candles") {
-        const candleW = Math.max(2, Math.min(11, (plotW / activeBars.length) * 0.68));
-        for (let i = 0; i < activeBars.length; i++) {
-          const b = activeBars[i];
-          const x = xFor(i);
-          const yO = yFor(b.open);
-          const yC = yFor(b.close);
-          const col = b.session === "pre"
-            ? colors.amber
-            : b.session === "post"
-            ? colors.indigo
-            : b.close >= b.open ? colors.green : colors.red;
-          ctx.strokeStyle = col;
-          ctx.lineWidth = 1.25;
-          ctx.beginPath();
-          ctx.moveTo(x, yFor(b.high));
-          ctx.lineTo(x, yFor(b.low));
-          ctx.stroke();
+      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + priceH);
+      grad.addColorStop(0, `rgba(${tint}, 0.18)`);
+      grad.addColorStop(1, `rgba(${tint}, 0)`);
 
-          ctx.fillStyle = col;
-          ctx.fillRect(x - candleW / 2, Math.min(yO, yC), candleW, Math.max(1.5, Math.abs(yC - yO)));
-        }
-      } else {
-        const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + priceH);
-        grad.addColorStop(0, isUp ? "rgba(18, 210, 122, 0.2)" : "rgba(255, 76, 94, 0.2)");
-        grad.addColorStop(1, isUp ? "rgba(18, 210, 122, 0.0)" : "rgba(255, 76, 94, 0.0)");
+      ctx.beginPath();
+      ctx.moveTo(xFor(0), yFor(activeBars[0].close));
+      for (let i = 1; i < activeBars.length; i++) ctx.lineTo(xFor(i), yFor(activeBars[i].close));
+      ctx.lineTo(xFor(activeBars.length - 1), pad.top + priceH);
+      ctx.lineTo(xFor(0), pad.top + priceH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
 
+      ctx.lineWidth = 2.2;
+      ctx.lineJoin = "round";
+      for (let i = 1; i < activeBars.length; i++) {
+        const prev = activeBars[i - 1];
+        const curr = activeBars[i];
+        ctx.strokeStyle = curr.session === "pre"
+          ? colors.amber
+          : curr.session === "post"
+          ? colors.indigo
+          : mainColor;
         ctx.beginPath();
-        ctx.moveTo(xFor(0), yFor(activeBars[0].close));
-        for (let i = 1; i < activeBars.length; i++) ctx.lineTo(xFor(i), yFor(activeBars[i].close));
-        ctx.lineTo(xFor(activeBars.length - 1), pad.top + priceH);
-        ctx.lineTo(xFor(0), pad.top + priceH);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
-
-        ctx.lineWidth = 2.2;
-        ctx.lineJoin = "round";
-        for (let i = 1; i < activeBars.length; i++) {
-          const prev = activeBars[i - 1];
-          const curr = activeBars[i];
-          ctx.strokeStyle = curr.session === "pre"
-            ? colors.amber
-            : curr.session === "post"
-            ? colors.indigo
-            : mainColor;
-          ctx.beginPath();
-          ctx.moveTo(xFor(i - 1), yFor(prev.close));
-          ctx.lineTo(xFor(i), yFor(curr.close));
-          ctx.stroke();
-        }
+        ctx.moveTo(xFor(i - 1), yFor(prev.close));
+        ctx.lineTo(xFor(i), yFor(curr.close));
+        ctx.stroke();
       }
 
       // Key points
@@ -756,47 +736,42 @@ window.EyriCharts = (() => {
         const hiBar = activeBars[hiIdx];
         const loBar = activeBars[loIdx];
         const hx = xFor(hiIdx);
-        const hy = yFor(style === "candles" ? hiBar.high : hiBar.close);
+        const hy = yFor(hiBar.close);
         ctx.fillStyle = colors.green;
         ctx.beginPath();
         ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
         ctx.fill();
-        drawCallout(ctx, hx, Math.max(pad.top - 14, hy - 17), `High ${formatPrice(style === "candles" ? hiBar.high : hiBar.close)}`, colors.green, colors, "center", pad.left + plotW);
+        drawCallout(ctx, hx, Math.max(pad.top - 14, hy - 17), `High ${formatPrice(hiBar.close)}`, colors.green, colors, "center", pad.left + plotW);
 
         if (loIdx !== hiIdx) {
           const lx = xFor(loIdx);
-          const ly = yFor(style === "candles" ? loBar.low : loBar.close);
+          const ly = yFor(loBar.close);
           ctx.fillStyle = colors.red;
           ctx.beginPath();
           ctx.arc(lx, ly, 4.2, 0, Math.PI * 2);
           ctx.fill();
-          drawCallout(ctx, lx, Math.min(pad.top + priceH - 12, ly + 18), `Low ${formatPrice(style === "candles" ? loBar.low : loBar.close)}`, colors.red, colors, "center", pad.left + plotW);
+          drawCallout(ctx, lx, Math.min(pad.top + priceH - 12, ly + 18), `Low ${formatPrice(loBar.close)}`, colors.red, colors, "center", pad.left + plotW);
         }
 
         if (!intraday) {
-          const seenDiv = new Set();
-          const seenSplit = new Set();
-          for (let i = 0; i < activeBars.length; i++) {
-            const d = activeBars[i].date;
-            if (divByDate.has(d) && !seenDiv.has(d)) {
-              seenDiv.add(d);
-              drawCallout(ctx, xFor(i), pad.top + priceH - 10, "Div", colors.accent, colors);
-            }
-            if (splitByDate.has(d) && !seenSplit.has(d)) {
-              seenSplit.add(d);
-              drawCallout(ctx, xFor(i), pad.top + 10, splitByDate.get(d).label, colors.indigo, colors);
-            }
+          for (const [index, list] of [...dividendsByBar, ...splitsByBar]) {
+            const isSplit = splitsByBar.get(index) === list;
+            const color = isSplit ? colors.indigo : colors.accent;
+            const y = yFor(activeBars[index].close);
+            ctx.fillStyle = color;
+            ctx.strokeStyle = colors.bg;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(xFor(index), y, 4.4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            drawCallout(ctx, xFor(index), y - 15, isSplit ? list[0].label : "Div", color, colors, "center", pad.left + plotW);
           }
         }
       }
 
-      if (showTrades && tradeByDate.size) {
-        const marked = new Set();
-        for (let i = 0; i < activeBars.length; i++) {
-          const d = activeBars[i].date;
-          if (!tradeByDate.has(d) || marked.has(d)) continue;
-          marked.add(d);
-          const list = tradeByDate.get(d);
+      if (tradesByBar.size) {
+        for (const [i, list] of tradesByBar) {
           const hasBuy = list.some((t) => t.side === "buy");
           ctx.fillStyle = hasBuy ? colors.amber : colors.red;
           ctx.strokeStyle = colors.bg;
@@ -873,9 +848,9 @@ window.EyriCharts = (() => {
             y,
             width,
             height,
-            dividend: divByDate.get(bar.date) ?? null,
-            split: splitByDate.get(bar.date) ?? null,
-            trades: tradeByDate.get(bar.date) ?? [],
+            dividend: dividendsByBar.get(idx)?.[0] ?? null,
+            split: splitsByBar.get(idx)?.[0] ?? null,
+            trades: tradesByBar.get(idx) ?? [],
           });
         }
       }

@@ -157,7 +157,7 @@
               <div class="chart-canvas-wrap">
                 <canvas id="personal-chart-canvas"></canvas>
                 <div id="personal-chart-tooltip" class="chart-tooltip hidden"></div>
-                <div id="personal-chart-loader" class="chart-loader hidden"><div class="spinner"></div></div>
+                <div id="personal-chart-loader" class="chart-loader hidden"><div class="skeleton skeleton-fill"></div></div>
                 <div id="personal-chart-empty" class="chart-empty hidden">No personal chart history yet.</div>
               </div>
 
@@ -234,7 +234,7 @@
               <div class="chart-canvas-wrap tall">
                 <canvas id="ticker-chart-canvas"></canvas>
                 <div id="ticker-chart-tooltip" class="chart-tooltip hidden"></div>
-                <div id="ticker-chart-loader" class="chart-loader hidden"><div class="spinner"></div></div>
+                <div id="ticker-chart-loader" class="chart-loader hidden"><div class="skeleton skeleton-fill"></div></div>
                 <div id="ticker-chart-empty" class="chart-empty hidden">No price bars available for this range.</div>
               </div>
 
@@ -252,10 +252,6 @@
                 </div>
 
                 <div class="chart-toggles">
-                  <div class="seg" id="ticker-style-group">
-                    <button class="seg-btn active" data-style="area">Line</button>
-                    <button class="seg-btn" data-style="candles">Candles</button>
-                  </div>
                   <button class="text-toggle active" id="ticker-toggle-kp" type="button">Key points</button>
                   <button class="text-toggle active" id="ticker-toggle-ext" type="button">Pre/Post</button>
                   <button class="text-toggle active hidden" id="ticker-toggle-trades" type="button">My trades</button>

@@ -54,6 +54,10 @@
     personalShowKp: true,
     personalShowBuys: true,
     personalData: null,
+    personalCache: new Map(),
+    overviewCache: new Map(),
+    tickerCache: new Map(),
+    contextCache: new Map(),
     personalChartHandle: null,
     heatmapMetric: "daily",
     heatmapHandle: null,
@@ -61,7 +65,6 @@
 
     activeSymbol: null,
     tickerRange: "1d",
-    tickerStyle: "area",
     tickerShowKp: true,
     tickerShowExt: true,
     tickerShowTrades: true,
@@ -207,6 +210,24 @@
   }
 
   const joinParts = (...parts) => parts.filter((part) => part !== null && part !== undefined && part !== "").join(" · ");
+
+  const skeleton = (width, height = 14) => `<span class="skeleton" style="width:${width};height:${height}px"></span>`;
+  const EMPTY_ICON = `<svg width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="M6 30C11 21 15 18 20 21C24 23 28 19 34 11" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M6 35H34" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.4"/></svg>`;
+
+  function emptyView(title, text = "") {
+    return `<div class="empty-view">${EMPTY_ICON}<strong>${escapeHtml(title)}</strong>${text ? `<span>${escapeHtml(text)}</span>` : ""}</div>`;
+  }
+
+  function skeletonRows(count = 5) {
+    return `<div class="skeleton-rows">${Array.from({ length: count }, (_, index) =>
+      `<div class="skeleton-row">${skeleton(`${38 + (index * 17) % 30}%`)}${skeleton("18%")}</div>`
+    ).join("")}</div>`;
+  }
+
+  function clearCanvas(id) {
+    const canvas = $(id);
+    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  }
 
   async function api(path, options = {}) {
     const res = await fetch(path, {
@@ -479,7 +500,7 @@
           <span class="broker-dot"></span>
           <span class="broker-name">${escapeHtml(name)}</span>
           <span class="broker-state">${escapeHtml(label)}</span>
-          <button class="broker-restart" type="button" data-host="${escapeHtml(broker.host)}" ${restarting ? "disabled" : ""}
+          <button class="broker-restart" type="button" data-host="${escapeHtml(broker.host)}" data-restarting="${restarting ? "1" : ""}"
             title="Restart IB Gateway (${escapeHtml(broker.host)})" aria-label="Restart IB Gateway">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.13-9.36L23 10"/></svg>
             <span>Restart</span>
@@ -489,7 +510,10 @@
     el.querySelectorAll(".broker-restart").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const host = btn.dataset.host;
-        if (!confirm(`Restart IB Gateway ${host}? IBKR will log in again.`)) return;
+        const prompt = btn.dataset.restarting
+          ? `IB Gateway ${host} is still restarting. Force a fresh restart? IBKR will ask for 2FA again.`
+          : `Restart IB Gateway ${host}? IBKR will log in again.`;
+        if (!confirm(prompt)) return;
         btn.disabled = true;
         try {
           await api("/api/brokers/restart", { method: "POST", body: JSON.stringify({ host }) });
@@ -580,54 +604,73 @@
     const query = new URLSearchParams();
     if (state.personalBucket) query.set("bucket", state.personalBucket);
     if (state.personalFilter !== "all") query.set("filter", state.personalFilter);
+    const key = query.toString();
     if (force) query.set("refresh", "1");
+    const cached = state.overviewCache.get(key);
+    if (cached) applyOverview(cached);
+    else if (state.overview?.key !== key) {
+      state.overview = null;
+      renderOverviewViews();
+    }
     try {
-      const data = await api(`/api/portfolio/overview?${query}`);
-      state.overview = data;
-      state.currency = data.currency || "USD";
-      state.watchlistItems = data.watchlist || [];
-      $("unit-currency-btn").textContent = state.currency;
-
-      if (!state.panelTabChosen) {
-        const tab = data.holdings?.length || !state.watchlistItems.length ? "holdings" : "watchlist";
-        state.panelTab = tab;
-        document.querySelectorAll("#sidebar-tabs .seg-btn").forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.panelTab === tab);
-        });
-      }
-      if (!state.activeSymbol) {
-        state.activeSymbol = defaultTickerSymbol();
-        if (state.mainView === "ticker" && state.activeSymbol) loadTickerView(state.activeSymbol);
-      }
-
-      const bucketRoot = $("personal-bucket");
-      bucketRoot.classList.toggle("hidden", !data.buckets?.length);
-      dropdowns.bucket.setOptions([
-        { value: "", label: "Default portfolio" },
-        ...(data.buckets || []).map((bucket) => ({ value: bucket.name, label: bucket.name })),
-      ]);
-
-      const alertEl = $("personal-alert");
-      if (!data.hasIntegrations) {
-        alertEl.textContent = "No broker accounts connected yet. Connect one with /integrations in Telegram, or explore Markets.";
-        alertEl.classList.remove("hidden");
-      } else if (data.errors?.length) {
-        alertEl.textContent = data.errors.join(" · ");
-        alertEl.classList.remove("hidden");
-      } else {
-        alertEl.classList.add("hidden");
-      }
-
-      if (state.personalSection === "positions") renderPositions();
-      else if (state.personalData) renderPersonalChart();
-      renderSubViewTabs();
-      renderPortfolioSubView();
-      renderTickersSidebar();
-      if (state.tickerData) renderTickerView();
+      const data = { ...(await api(`/api/portfolio/overview?${query}`)), key };
+      state.overviewCache.set(key, data);
+      const current = new URLSearchParams();
+      if (state.personalBucket) current.set("bucket", state.personalBucket);
+      if (state.personalFilter !== "all") current.set("filter", state.personalFilter);
+      if (current.toString() === key) applyOverview(data);
     } catch (err) {
       $("personal-alert").textContent = err instanceof Error ? err.message : String(err);
       $("personal-alert").classList.remove("hidden");
     }
+  }
+
+  function renderOverviewViews() {
+    if (state.personalSection === "positions") renderPositions();
+    else if (state.personalData) renderPersonalChart();
+    renderSubViewTabs();
+    renderPortfolioSubView();
+    renderTickersSidebar();
+  }
+
+  function applyOverview(data) {
+    state.overview = data;
+    state.currency = data.currency || "USD";
+    state.watchlistItems = data.watchlist || [];
+    $("unit-currency-btn").textContent = state.currency;
+
+    if (!state.panelTabChosen) {
+      const tab = data.holdings?.length || !state.watchlistItems.length ? "holdings" : "watchlist";
+      state.panelTab = tab;
+      document.querySelectorAll("#sidebar-tabs .seg-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.panelTab === tab);
+      });
+    }
+    if (!state.activeSymbol) {
+      state.activeSymbol = defaultTickerSymbol();
+      if (state.mainView === "ticker" && state.activeSymbol) loadTickerView(state.activeSymbol);
+    }
+
+    const bucketRoot = $("personal-bucket");
+    bucketRoot.classList.toggle("hidden", !data.buckets?.length);
+    dropdowns.bucket.setOptions([
+      { value: "", label: "Default portfolio" },
+      ...(data.buckets || []).map((bucket) => ({ value: bucket.name, label: bucket.name })),
+    ]);
+
+    const alertEl = $("personal-alert");
+    if (!data.hasIntegrations) {
+      alertEl.textContent = "No broker accounts connected yet. Connect one with /integrations in Telegram, or explore Markets.";
+      alertEl.classList.remove("hidden");
+    } else if (data.errors?.length) {
+      alertEl.textContent = data.errors.join(" · ");
+      alertEl.classList.remove("hidden");
+    } else {
+      alertEl.classList.add("hidden");
+    }
+
+    renderOverviewViews();
+    if (state.tickerData) renderTickerView();
   }
 
   function setPersonalSection(section, shouldLoad = true) {
@@ -656,6 +699,15 @@
     }
   }
 
+  function setHeroLoading() {
+    $("personal-hero-value").innerHTML = skeleton("240px", 46);
+    $("personal-hero-delta").innerHTML = skeleton("130px", 16);
+    $("personal-hero-delta").className = "hero-delta";
+    $("personal-hero-extra").textContent = "";
+    $("personal-hover-date").textContent = "";
+    $("personal-bench-readout").classList.add("hidden");
+  }
+
   function setHero(value, delta, deltaClass, extra = "", date = "") {
     $("personal-hero-value").textContent = value;
     const deltaEl = $("personal-hero-delta");
@@ -666,17 +718,34 @@
   }
 
   function renderPositions() {
-    const summary = state.overview?.summary;
-    setHero(
-      summary ? formatSignedMoney(summary.openPnl) : "—",
-      summary ? formatSignedPct(summary.openPct) : "—",
-      signClass(summary?.openPnl),
-      summary && isNumber(summary.dailyPnl) ? `Today ${formatSignedMoney(summary.dailyPnl)} (${formatSignedPct(summary.dailyPct)})` : "",
-    );
-    const holdings = (state.overview?.holdings || []).filter((holding) => isNumber(holding.value) && holding.value !== 0);
-    $("personal-heatmap-empty").classList.toggle("hidden", Boolean(holdings.length) || !state.overview);
     state.heatmapHandle?.destroy();
+    state.heatmapHandle = null;
+    const summary = state.overview?.summary;
     const daily = state.heatmapMetric === "daily";
+    if (!state.overview) {
+      setHeroLoading();
+      $("personal-heatmap-empty").classList.add("hidden");
+      $("personal-heatmap").innerHTML = `<div class="skeleton skeleton-fill"></div>`;
+      return;
+    }
+    const holdings = (state.overview.holdings || []).filter((holding) => isNumber(holding.value) && holding.value !== 0);
+    if (!summary || !holdings.length) {
+      setHero("", "", "");
+      $("personal-heatmap").innerHTML = "";
+      $("personal-heatmap-empty").innerHTML = emptyView("No open positions", "Nothing is held in this selection.");
+      $("personal-heatmap-empty").classList.remove("hidden");
+      return;
+    }
+    $("personal-heatmap-empty").classList.add("hidden");
+    const [mainPnl, mainPct, otherName, otherPnl, otherPct] = daily
+      ? [summary.dailyPnl, summary.dailyPct, "Total", summary.openPnl, summary.openPct]
+      : [summary.openPnl, summary.openPct, "Today", summary.dailyPnl, summary.dailyPct];
+    setHero(
+      formatSignedMoney(mainPnl),
+      formatSignedPct(mainPct),
+      signClass(mainPnl),
+      isNumber(otherPnl) ? `${otherName} ${formatSignedMoney(otherPnl)} (${formatSignedPct(otherPct)})` : "",
+    );
     state.heatmapHandle = window.EyriCharts.renderHeatmap($("personal-heatmap"), {
       items: holdings.map((holding, index) => ({
         key: String(index),
@@ -704,8 +773,9 @@
       state.subViews[state.personalSection] = views[0].key;
     }
     const current = state.subViews[state.personalSection];
+    head.classList.toggle("hidden", views.length === 1);
     if (views.length === 1) {
-      head.innerHTML = `<h2 class="ledger-title">${escapeHtml(views[0].label)}</h2>`;
+      head.innerHTML = "";
       return;
     }
     head.innerHTML = `<div class="underline-tabs">${views.map((view) =>
@@ -724,11 +794,11 @@
     const body = $("portfolio-subview-body");
     const data = state.overview;
     if (!data) {
-      body.innerHTML = `<div class="empty-state">Loading…</div>`;
+      body.innerHTML = skeletonRows();
       return;
     }
     if (!data.hasIntegrations) {
-      body.innerHTML = `<div class="empty-state">No positions to display for this user.</div>`;
+      body.innerHTML = emptyView("No broker connected", "Connect an account with /integrations in Telegram.");
       return;
     }
     const view = state.subViews[state.personalSection];
@@ -736,7 +806,7 @@
     if (view === "holdings") {
       const rows = data.holdings || [];
       if (!rows.length) {
-        body.innerHTML = `<div class="empty-state">No open positions in this view.</div>`;
+        body.innerHTML = emptyView("No open positions", "Nothing is held in this selection.");
         return;
       }
       body.innerHTML = `
@@ -767,7 +837,7 @@
                   <td class="num">${formatMoney(holding.currentPrice)}</td>
                   <td class="num"><strong>${formatMoney(holding.value)}</strong></td>
                   <td class="num hide-sm">
-                    ${isNumber(holding.weightPct) ? `<span class="weight-bar"><span style="width:${Math.min(100, holding.weightPct).toFixed(1)}%"></span></span>${holding.weightPct.toFixed(1)}%` : "—"}
+                    ${isNumber(holding.weightPct) ? `<span class="weight"><span class="weight-bar"><span style="width:${Math.min(100, holding.weightPct).toFixed(1)}%"></span></span><span class="weight-pct">${holding.weightPct.toFixed(1)}%</span></span>` : "—"}
                   </td>
                   <td class="num ${signClass(holding.dailyPnl)}">${formatSignedMoney(holding.dailyPnl)}<span class="cell-sub">${formatSignedPct(holding.dailyPct)}</span></td>
                   <td class="num ${signClass(holding.pnl)}"><strong>${formatSignedMoney(holding.pnl)}</strong><span class="cell-sub">${formatSignedPct(holding.returnPct)}</span></td>
@@ -779,7 +849,7 @@
     } else if (view === "allocation") {
       const alloc = data.allocation || [];
       if (!alloc.length) {
-        body.innerHTML = `<div class="empty-state">No allocation breakdown available.</div>`;
+        body.innerHTML = emptyView("No allocation yet", "Allocation appears once you hold positions here.");
         return;
       }
       const total = alloc.reduce((sum, entry) => sum + entry.value, 0);
@@ -821,7 +891,7 @@
     } else if (view === "sold") {
       const sold = data.sold || [];
       if (!sold.length) {
-        body.innerHTML = `<div class="empty-state">No realized positions recorded.</div>`;
+        body.innerHTML = emptyView("Nothing sold yet", "Closed positions and their realized P&L appear here.");
         return;
       }
       body.innerHTML = `
@@ -842,7 +912,7 @@
     } else if (view === "history") {
       const years = [...(data.history || [])].sort((first, second) => second.year - first.year);
       if (!years.length) {
-        body.innerHTML = `<div class="empty-state">No purchase history available.</div>`;
+        body.innerHTML = emptyView("No purchases yet", "Your buys appear here by year.");
         return;
       }
       body.innerHTML = years.map((year) => `
@@ -893,34 +963,58 @@
   }
 
   let chartRevalidateTimer = null;
-  async function loadPersonalChart(force = false, silent = false) {
-    clearTimeout(chartRevalidateTimer);
-    const kind = state.personalSection;
-    if (kind === "positions") return;
-    if (!silent) {
-      $("personal-chart-loader").classList.remove("hidden");
-      $("personal-chart-empty").classList.add("hidden");
-    }
-    const query = new URLSearchParams({ kind, benchmark: state.personalBenchmark });
+  function personalChartKey() {
+    const query = new URLSearchParams({ kind: state.personalSection, benchmark: state.personalBenchmark });
     if (state.personalFilter !== "all") query.set("filter", state.personalFilter);
     if (state.personalBucket) query.set("bucket", state.personalBucket);
+    return query.toString();
+  }
+
+  function showPersonalChartLoading() {
+    state.personalChartHandle?.destroy();
+    state.personalChartHandle = null;
+    clearCanvas("personal-chart-canvas");
+    $("personal-chart-tooltip").classList.add("hidden");
+    $("personal-chart-empty").classList.add("hidden");
+    $("personal-chart-notes").classList.add("hidden");
+    $("personal-chart-loader").classList.remove("hidden");
+    setHeroLoading();
+  }
+
+  async function loadPersonalChart(force = false, silent = false) {
+    clearTimeout(chartRevalidateTimer);
+    if (state.personalSection === "positions") return;
+    const key = personalChartKey();
+    const cached = state.personalCache.get(key);
+    if (cached && !silent) {
+      state.personalData = cached;
+      renderPersonalChart();
+    } else if (!cached && !silent) {
+      state.personalData = null;
+      showPersonalChartLoading();
+    }
+    const query = new URLSearchParams(key);
     if (force) query.set("refresh", "1");
 
     try {
       const data = await api(`/api/portfolio/chart?${query}`);
-      if (state.personalSection !== kind) return;
+      state.personalCache.set(key, data);
+      if (personalChartKey() !== key) return;
       state.personalData = data;
       renderPersonalChart();
       if (data.refreshing && state.mainView === "personal") {
         chartRevalidateTimer = setTimeout(() => loadPersonalChart(false, true), 5_000);
       }
     } catch (err) {
-      if (!silent) {
-        $("personal-chart-empty").textContent = err instanceof Error ? err.message : "Failed to load chart.";
-        $("personal-chart-empty").classList.remove("hidden");
-      }
+      if (personalChartKey() !== key || state.personalCache.has(key)) return;
+      state.personalChartHandle?.destroy();
+      state.personalChartHandle = null;
+      clearCanvas("personal-chart-canvas");
+      setHero("", "", "");
+      $("personal-chart-empty").innerHTML = emptyView("Chart unavailable", err instanceof Error ? err.message : String(err));
+      $("personal-chart-empty").classList.remove("hidden");
     } finally {
-      $("personal-chart-loader").classList.add("hidden");
+      if (personalChartKey() === key) $("personal-chart-loader").classList.add("hidden");
     }
   }
 
@@ -951,11 +1045,18 @@
       }
     }
 
-    if (!data || !data.points?.length) {
+    if (!data) return;
+    if (!data.points?.length) {
       state.personalChartHandle?.destroy();
       state.personalChartHandle = null;
+      clearCanvas("personal-chart-canvas");
+      $("personal-chart-loader").classList.add("hidden");
+      $("personal-chart-empty").innerHTML = emptyView(
+        worth ? "No net worth history yet" : "No history yet",
+        data.notes?.[0] ?? "This selection has no purchases to chart.",
+      );
       $("personal-chart-empty").classList.remove("hidden");
-      setHero("—", "—", "");
+      setHero("", "", "");
       return;
     }
     $("personal-chart-empty").classList.add("hidden");
@@ -1177,15 +1278,22 @@
     else items.sort((first, second) => first.title.localeCompare(second.title));
 
     if (!items.length) {
+      if (!state.overview) {
+        listEl.innerHTML = Array.from({ length: 7 }, () => `
+          <div class="ticker-row no-spark">
+            <div class="rail-left">${skeleton("58%", 15)}<div class="rail-sub">${skeleton("40%", 12)}</div></div>
+            <div class="rail-right">${skeleton("52px", 15)}<div>${skeleton("42px", 12)}</div></div>
+          </div>`).join("");
+        return;
+      }
+      const brokerDown = state.brokers.some((broker) => broker.state !== "ready");
       const emptyMsg = query
         ? "No matching tickers."
         : state.panelTab === "watchlist"
         ? "Watchlist is empty. Star a ticker to follow it."
-        : !state.overview
-        ? "Loading…"
-        : state.overview.errors?.length
-        ? "Holdings unavailable while your broker reconnects."
-        : "No holdings.";
+        : brokerDown
+        ? "Holdings will appear when IBKR finishes connecting."
+        : "No holdings in this selection.";
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
       return;
     }
@@ -1220,6 +1328,36 @@
     });
   }
 
+  function showTickerLoading(symbolChanged) {
+    state.tickerChartHandle?.destroy();
+    state.tickerChartHandle = null;
+    clearCanvas("ticker-chart-canvas");
+    $("ticker-chart-tooltip").classList.add("hidden");
+    $("ticker-chart-empty").classList.add("hidden");
+    $("ticker-chart-loader").classList.remove("hidden");
+    $("ticker-view").classList.remove("unavailable");
+    if (!symbolChanged) return;
+    state.tickerData = null;
+    const { ticker, label } = labelForSymbol(state.activeSymbol);
+    $("ticker-symbol").textContent = label || ticker || state.activeSymbol;
+    $("ticker-label").classList.add("hidden");
+    $("ticker-watch-btn").classList.add("hidden");
+    $("ticker-meta").innerHTML = skeleton("220px");
+    $("ticker-price").innerHTML = skeleton("180px", 46);
+    $("ticker-currency").textContent = "";
+    $("ticker-change-badge").innerHTML = skeleton("120px", 16);
+    $("ticker-change-badge").className = "hero-delta";
+    $("ticker-extended-pill").classList.add("hidden");
+    $("ticker-hover-info").textContent = "";
+    $("market-state-pill").className = "pulse-head";
+    $("market-state-label").innerHTML = skeleton("96px");
+    $("market-state-detail").textContent = "";
+    $("market-state-next").textContent = "";
+    $("market-schedule-body").innerHTML = skeletonRows(1);
+    $("ticker-range-52w").classList.add("hidden");
+    $("ticker-position-card").classList.add("hidden");
+  }
+
   async function loadTickerView(symbol, opts = {}) {
     if (!symbol) {
       if (state.overview && !opts.silent) {
@@ -1228,36 +1366,47 @@
       }
       return;
     }
-    if (!opts.silent) {
-      $("ticker-chart-loader").classList.remove("hidden");
-      $("ticker-alert").classList.add("hidden");
-    }
     const symbolKey = symbol.toUpperCase();
+    const range = state.tickerRange;
+    const key = `${symbolKey}|${range}`;
     const symbolChanged = state.tickerContextSymbol !== symbolKey;
     if (symbolChanged) {
-      state.tickerContext = null;
       state.tickerContextSymbol = symbolKey;
+      state.tickerContext = state.contextCache.get(symbolKey) ?? null;
     }
-    if (symbolChanged || opts.silent) {
+    if (!opts.silent) {
+      $("ticker-alert").classList.add("hidden");
+      const cached = state.tickerCache.get(key);
+      if (cached) {
+        state.tickerData = cached;
+        renderTickerView();
+      } else {
+        showTickerLoading(symbolChanged);
+      }
+    }
+    if (symbolChanged || opts.silent || !state.tickerContext) {
       api(`/api/ticker/${encodeURIComponent(symbol)}/context`)
         .then((ctx) => {
+          const context = ctx.userContext || null;
+          state.contextCache.set(symbolKey, context);
           if (state.tickerContextSymbol !== symbolKey) return;
-          state.tickerContext = ctx.userContext || null;
+          state.tickerContext = context;
           if (state.tickerData) renderTickerView();
         })
         .catch(() => {});
     }
-    const range = state.tickerRange;
+    const current = () => state.tickerContextSymbol === symbolKey && state.tickerRange === range;
     try {
       const data = await api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`);
-      if (state.tickerContextSymbol !== symbolKey || state.tickerRange !== range) return;
+      state.tickerCache.set(key, data.chart);
+      if (!current()) return;
       state.tickerData = data.chart;
       renderTickerView();
     } catch (err) {
-      if (opts.silent) return;
+      if (opts.silent || !current() || state.tickerCache.has(key)) return;
       clearTickerChart(err instanceof Error ? err.message : String(err));
     } finally {
-      $("ticker-chart-loader").classList.add("hidden");
+      if (current()) $("ticker-chart-loader").classList.add("hidden");
       renderTickersSidebar();
     }
   }
@@ -1272,10 +1421,9 @@
     $("ticker-view").classList.add("unavailable");
     state.tickerChartHandle?.destroy();
     state.tickerChartHandle = null;
-    const canvas = $("ticker-chart-canvas");
-    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    clearCanvas("ticker-chart-canvas");
     $("ticker-chart-tooltip").classList.add("hidden");
-    $("ticker-chart-empty").textContent = message;
+    $("ticker-chart-empty").innerHTML = emptyView("Chart unavailable", message);
     $("ticker-chart-empty").classList.remove("hidden");
     $("ticker-range-52w").classList.add("hidden");
     $("ticker-position-card").classList.add("hidden");
@@ -1403,7 +1551,7 @@
       extEl.classList.add("hidden");
     }
 
-    $("ticker-toggle-ext").classList.toggle("hidden", !chart.intraday);
+    $("ticker-toggle-ext").classList.toggle("hidden", !chart.intraday || chart.bars.every((bar) => bar.session === "regular"));
     $("ticker-toggle-trades").classList.toggle("hidden", !ctx?.trades?.length);
 
     $("ticker-chart-empty").textContent = "No price bars available for this range.";
@@ -1417,7 +1565,6 @@
       const config = {
         bars: chart.bars,
         intraday: chart.intraday,
-        style: state.tickerStyle,
         previousClose: chart.previousClose,
         showKeyPoints: state.tickerShowKp,
         showExtended: state.tickerShowExt,
@@ -1845,10 +1992,6 @@
     bindSegment("ticker-range-group", (btn) => {
       state.tickerRange = btn.dataset.trange;
       loadTickerView(state.activeSymbol);
-    });
-    bindSegment("ticker-style-group", (btn) => {
-      state.tickerStyle = btn.dataset.style;
-      renderTickerView();
     });
     bindToggle("ticker-toggle-kp", "tickerShowKp", renderTickerView);
     bindToggle("ticker-toggle-ext", "tickerShowExt", renderTickerView);

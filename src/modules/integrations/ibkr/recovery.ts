@@ -31,6 +31,7 @@ type RestartFollow = {
 
 type FollowOptions = {
   restart: boolean;
+  force?: boolean;
   health?: GatewayHealth;
 };
 
@@ -232,8 +233,8 @@ export class GatewayRecovery {
     return request;
   }
 
-  restartAndFollow(integration: Integration, onProgress: GatewayProgress): Promise<void> {
-    return this.followGateway(integration, onProgress, { restart: true });
+  restartAndFollow(integration: Integration, onProgress: GatewayProgress, force = false): Promise<void> {
+    return this.followGateway(integration, onProgress, { restart: true, force });
   }
 
   private followGateway(
@@ -243,7 +244,7 @@ export class GatewayRecovery {
   ): Promise<void> {
     const host = getRestartContainerName(integration.credentials);
     const active = this.followingRestarts.get(host);
-    if (active && (!options.restart || active.restarting)) {
+    if (active && (!options.restart || (active.restarting && !options.force))) {
       active.listeners.add(onProgress);
       onProgress(active.message, active.ready);
       return active.completion;

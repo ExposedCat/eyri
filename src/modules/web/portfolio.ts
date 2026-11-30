@@ -814,6 +814,8 @@ function computePersonalKeyPoints(points: PersonalChartPoint[]): PersonalChartKe
   return { peakValue, troughValue, peakReturn, troughReturn, maxDrawdown, bestDay, worstDay };
 }
 
+class EmptyChartSelection extends Error {}
+
 export async function loadWebPersonalChart(
   db: Database,
   userId: number,
@@ -844,20 +846,21 @@ export async function loadWebPersonalChart(
   if (bucketName !== null && !getUserBucket(db, userId, bucketName)) {
     throw new Error(`Bucket not found: ${bucketName}`);
   }
+  const emptyChart = (notes: string[]): WebPersonalChartResponse => ({
+    currency,
+    kind,
+    filter: filter ?? "all",
+    bucketName,
+    benchmark: benchmarkOption,
+    benchmarkLabel: null,
+    hasBenchmark: false,
+    notes,
+    purchaseDates: [],
+    points: [],
+    keyPoints: computePersonalKeyPoints([]),
+  });
   if (!hasPortfolioViewIntegrations(db, userId, bucketName)) {
-    return {
-      currency,
-      kind,
-      filter: filter ?? "all",
-      bucketName,
-      benchmark: benchmarkOption,
-      benchmarkLabel: null,
-      hasBenchmark: false,
-      notes: ["No broker integrations configured yet. Use /integrations in Telegram to connect an account."],
-      purchaseDates: [],
-      points: [],
-      keyPoints: computePersonalKeyPoints([]),
-    };
+    return emptyChart(["No broker integrations configured yet. Use /integrations in Telegram to connect an account."]);
   }
 
   const useCache = viewLoader === fetchPortfolioView && datasetLoader === loadAllTimeDataset;
@@ -884,6 +887,9 @@ export async function loadWebPersonalChart(
       orders: rawView.orders.filter(matches),
       ...(filter ? { accountPerformances: [] } : {}),
     };
+    if (!view.positions.length && !view.orders.length && (filter || !view.accountPerformances.length)) {
+      throw new EmptyChartSelection();
+    }
     const built = await datasetLoader(
       db,
       { ...view, benchmarkSource: rawView, kind, filter },
@@ -962,7 +968,12 @@ export async function loadWebPersonalChart(
           promise: buildPromise,
         });
       }
-      dataset = await buildPromise;
+      try {
+        dataset = await buildPromise;
+      } catch (error) {
+        if (error instanceof EmptyChartSelection) return emptyChart([]);
+        throw error;
+      }
       updatedAt = new Date().toISOString();
     }
   }
@@ -1183,76 +1194,74 @@ async function computeUserTickerContext(
     return false;
   };
 
-  try {
-    const sharedView = await getSharedPortfolioView(
-      db,
-      userId,
-      null,
-      runtime?.view ?? fetchPortfolioView,
-    );
-    linkedTicker = sharedView.positions.find((position) => positionChartSymbol(position) === symbol)?.ticker.trim().toUpperCase();
-    const cachedFetch = createCachedFxFetch(db, runtime?.request ?? fetch);
-    const fastRuntime: ReportRuntime = {
-      view: () => Promise.resolve(sharedView),
-      request: cachedFetch,
-      rsuQuotes: runtime?.rsuQuotes ?? fetchIntegratedIbkrStockQuotes,
-      chart: runtime?.chart ?? loadAllTimeDataset,
-    };
-
-    const [stocksRes, optionsRes, dpnlRes] = await Promise.allSettled([
-      runReport(db, "stocks", { userId }, fastRuntime),
-      runReport(db, "options", { userId }, fastRuntime),
-      runReport(db, "dpnl", { userId }, fastRuntime),
-    ]);
-
-    let position: UserTickerContext["position"] = null;
-    const positions = [stocksRes, optionsRes].flatMap((result) =>
-      result.status === "fulfilled" ? (result.value as { positions?: Record<string, unknown>[] }).positions ?? [] : []
-    );
-    const found = positions.find((p) => typeof p.ticker === "string" && matchesSymbol(p.ticker));
-    if (found) {
-      let dailyPnl: number | null = null;
-      let dailyPct: number | null = null;
-      if (dpnlRes.status === "fulfilled") {
-        const dPositions = (dpnlRes.value as { positions?: Record<string, unknown>[] }).positions ?? [];
-        const dFound = dPositions.find((p) => typeof p.ticker === "string" && matchesSymbol(p.ticker));
-        if (dFound) {
-          dailyPnl = typeof dFound.pnl === "number" ? dFound.pnl : null;
-          dailyPct = typeof dFound.returnPct === "number" ? dFound.returnPct : null;
-        }
-      }
-      position = {
-        ticker: String(found.ticker),
-        amount: Number(found.amount ?? 0),
-        averagePrice: typeof found.averagePrice === "number" ? found.averagePrice : null,
-        currentPrice: typeof found.currentPrice === "number" ? found.currentPrice : null,
-        cost: typeof found.cost === "number" ? found.cost : null,
-        value: typeof found.value === "number" ? found.value : null,
-        pnl: typeof found.pnl === "number" ? found.pnl : null,
-        returnPct: typeof found.returnPct === "number" ? found.returnPct : null,
-        dailyPnl,
-        dailyPct,
-        period: typeof found.period === "string" ? found.period : null,
-      };
-    }
-
-    const trades: UserTickerTrade[] = [];
-    const orders = sharedView.orders.length ? sharedView.orders : sharedView.historyOrders;
-    for (const order of orders) {
-      if (!matchesSymbol(order.ticker) || !order.quantity) continue;
-      trades.push({
-        date: order.date.toISOString().slice(0, 10),
-        side: order.quantity > 0 ? "buy" : "sell",
-        quantity: Math.abs(order.quantity),
-        price: order.price,
-        currency: order.currency,
-      });
-    }
-    trades.sort((a, b) => a.date.localeCompare(b.date));
-
-    if (!position && !trades.length) return null;
-    return { symbol, currency, position, trades };
-  } catch {
-    return null;
+  const loadView = runtime?.view ?? fetchPortfolioView;
+  const [viewResult, historyResult] = await Promise.allSettled([
+    getSharedPortfolioView(db, userId, null, loadView),
+    loadView(db, userId, null, { positions: false, displayHistory: true }),
+  ]);
+  if (viewResult.status === "fulfilled") {
+    linkedTicker = viewResult.value.positions.find((item) => positionChartSymbol(item) === symbol)?.ticker.trim().toUpperCase();
   }
+  const position = viewResult.status === "fulfilled"
+    ? await findTickerPosition(db, userId, viewResult.value, matchesSymbol, runtime)
+    : null;
+
+  const orders = historyResult.status === "fulfilled"
+    ? historyResult.value.historyOrders
+    : viewResult.status === "fulfilled"
+    ? viewResult.value.orders
+    : [];
+  const trades: UserTickerTrade[] = orders
+    .filter((order) => order.quantity && matchesSymbol(order.ticker))
+    .map((order) => ({
+      date: order.date.toISOString().slice(0, 10),
+      side: order.quantity > 0 ? "buy" as const : "sell" as const,
+      quantity: Math.abs(order.quantity),
+      price: order.price,
+      currency: order.currency,
+    }))
+    .sort((first, second) => first.date.localeCompare(second.date));
+
+  if (!position && !trades.length) return null;
+  return { symbol, currency, position, trades };
+}
+
+async function findTickerPosition(
+  db: Database,
+  userId: number,
+  sharedView: PortfolioViewValue,
+  matchesSymbol: (ticker: string) => boolean,
+  runtime?: ReportRuntime,
+): Promise<UserTickerContext["position"]> {
+  const fastRuntime: ReportRuntime = {
+    view: () => Promise.resolve(sharedView),
+    request: createCachedFxFetch(db, runtime?.request ?? fetch),
+    rsuQuotes: runtime?.rsuQuotes ?? fetchIntegratedIbkrStockQuotes,
+    chart: runtime?.chart ?? loadAllTimeDataset,
+  };
+  const [stocksRes, optionsRes, dpnlRes] = await Promise.allSettled([
+    runReport(db, "stocks", { userId }, fastRuntime),
+    runReport(db, "options", { userId }, fastRuntime),
+    runReport(db, "dpnl", { userId }, fastRuntime),
+  ]);
+  const reportPositions = (result: PromiseSettledResult<unknown>) =>
+    result.status === "fulfilled" ? (result.value as { positions?: Record<string, unknown>[] }).positions ?? [] : [];
+  const found = [...reportPositions(stocksRes), ...reportPositions(optionsRes)]
+    .find((item) => typeof item.ticker === "string" && matchesSymbol(item.ticker));
+  if (!found) return null;
+  const daily = reportPositions(dpnlRes).find((item) => typeof item.ticker === "string" && matchesSymbol(item.ticker));
+  const numberOrNull = (value: unknown) => typeof value === "number" ? value : null;
+  return {
+    ticker: String(found.ticker),
+    amount: Number(found.amount ?? 0),
+    averagePrice: numberOrNull(found.averagePrice),
+    currentPrice: numberOrNull(found.currentPrice),
+    cost: numberOrNull(found.cost),
+    value: numberOrNull(found.value),
+    pnl: numberOrNull(found.pnl),
+    returnPct: numberOrNull(found.returnPct),
+    dailyPnl: numberOrNull(daily?.pnl),
+    dailyPct: numberOrNull(daily?.returnPct),
+    period: typeof found.period === "string" ? found.period : null,
+  };
 }

@@ -547,11 +547,11 @@ export function createWebHttpHandler(
             restartProgress.set(host, { at: now(), message, done: ready === true });
           };
           update("Restart requested…");
-          void gatewayRecovery.restartAndFollow(gateway.integration, update).catch((error) => {
+          void gatewayRecovery.restartAndFollow(gateway.integration, update, true).catch((error) => {
             console.warn(`[Eyri Web] Gateway restart for ${host} failed:`, error);
             update(error instanceof Error && "userMessage" in error
               ? String((error as { userMessage: unknown }).userMessage)
-              : "Gateway restart failed. Ask admin to check it.");
+              : "Gateway restart failed. Ask admin to check it.", true);
           });
           return jsonResponse({ ok: true }, { status: 202 });
         }

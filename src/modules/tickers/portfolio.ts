@@ -534,7 +534,8 @@ function buildIntegratedPortfolioTotals(
       totals.hasDailyPnl = true;
       totals.dailyPnl += position.dailyPnl;
       const baseline = position.dailyPnlTotalBaseline ??
-        position.dailyPnlBaseline;
+        position.dailyPnlBaseline ??
+        (position.totalNow === null ? null : position.totalNow - position.dailyPnl);
       if (baseline === null || baseline === 0) {
         totals.hasMissingDailyPnlPercentage = true;
         return totals;
@@ -554,9 +555,11 @@ function buildIntegratedPortfolioTotals(
   const hasDaily = dailyPnlTotals.hasDailyPnl || !performances.length;
   const daily = {
     dailyChange: hasDaily ? dailyPnlTotals.dailyPnl : null,
-    dailyPercentageChange: !hasDaily ||
-        dailyPnlTotals.hasMissingDailyPnlPercentage ||
-        dailyPnlTotals.dailyPnlBaseline === 0
+    dailyPercentageChange: !performances.length
+      ? 0
+      : !hasDaily ||
+          dailyPnlTotals.hasMissingDailyPnlPercentage ||
+          dailyPnlTotals.dailyPnlBaseline === 0
       ? null
       : (dailyPnlTotals.dailyPnl / dailyPnlTotals.dailyPnlBaseline) * 100,
     dailyIncomplete: dailyPnlTotals.hasMissingDailyPnl,

@@ -742,7 +742,7 @@ async function enrichPortfolioWithDailyPnl(
       ? (dailyPnlByConId.get(position.conId)?.dailyPnl ?? null)
       : null;
     const marketValue = position.conId
-      ? (dailyPnlByConId.get(position.conId)?.marketValue ?? null)
+      ? (dailyPnlByConId.get(position.conId)?.marketValue ?? position.totalNow)
       : null;
     const baseline = dailyPnl === null || marketValue === null
       ? null
