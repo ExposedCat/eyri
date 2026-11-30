@@ -624,7 +624,9 @@ window.EyriCharts = (() => {
           ctx.fillStyle = bandType === "pre"
             ? (colors.isLight ? "rgba(199, 123, 6, 0.08)" : "rgba(245, 166, 35, 0.075)")
             : (colors.isLight ? "rgba(75, 85, 214, 0.08)" : "rgba(141, 151, 255, 0.08)");
-          ctx.fillRect(x1, pad.top, Math.max(2, x2 - x1), plotBottom - pad.top);
+          ctx.beginPath();
+          ctx.roundRect(x1, pad.top, Math.max(2, x2 - x1), plotBottom - pad.top, Math.min(10, (x2 - x1) / 2));
+          ctx.fill();
         };
         for (let i = 0; i < activeBars.length; i++) {
           const s = activeBars[i].session;
