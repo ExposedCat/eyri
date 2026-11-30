@@ -8,6 +8,7 @@ import { getUserIntegrations } from "../database/integration.ts";
 import type { Database } from "../database/setup.ts";
 import { readUser } from "../database/user.ts";
 import { describeIntegration } from "../integrations/description.ts";
+import type { IntegrationPortfolioPosition } from "../integrations/types.ts";
 import { fetchIntegratedIbkrStockQuotes } from "../integrations/ibkr/quotes.ts";
 import { conversionFactor } from "../integrations/usd.ts";
 import { defaultYahooSymbols } from "../market_data/symbols.ts";
@@ -41,6 +42,7 @@ import type { ReportFilter } from "../tickers/performance_command.ts";
 import { type ReportRuntime, runReport } from "../mcp/reports.ts";
 import { ensureWebSchema } from "./auth.ts";
 import { sanitizeSymbol } from "./market.ts";
+import { warrantChartSymbol } from "./warrants.ts";
 
 export type WatchlistItem = {
   symbol: string;
@@ -455,8 +457,12 @@ function formatOptionDisplay(ticker: string): {
   };
 }
 
-function positionConId(position: object) {
-  return "conId" in position && typeof position.conId === "number" ? position.conId : undefined;
+function positionChartSymbol(position: IntegrationPortfolioPosition) {
+  const category = position.assetCategory?.trim().toUpperCase();
+  if (!category || category === "STK" || category === "CASH") return null;
+  const warrant = warrantChartSymbol(position);
+  if (warrant) return warrant;
+  return "conId" in position && typeof position.conId === "number" ? `CONID:${position.conId}` : null;
 }
 
 function guessYahooSymbol(
@@ -666,13 +672,16 @@ export async function loadWebOverview(
     0,
   );
 
-  const nativeByTicker = new Map<string, { currency: string; yahooSymbol?: string; exchange?: string; conId?: number }>();
+  const nativeByTicker = new Map<
+    string,
+    { currency: string; yahooSymbol?: string; exchange?: string; chartSymbol: string | null }
+  >();
   for (const pos of sharedView.positions) {
     nativeByTicker.set(pos.ticker.trim().toUpperCase(), {
       currency: pos.currency || "USD",
       yahooSymbol: pos.yahooSymbol,
       exchange: pos.exchange,
-      conId: positionConId(pos),
+      chartSymbol: positionChartSymbol(pos),
     });
   }
 
@@ -698,9 +707,7 @@ export async function loadWebOverview(
         label: labelOf(item.ticker),
         optionMeta,
         yahooSymbol,
-        chartSymbol: item.assetType === "option" && nativeInfo?.conId
-          ? `CONID:${nativeInfo.conId}`
-          : optionMeta?.occSymbol ?? yahooSymbol,
+        chartSymbol: nativeInfo?.chartSymbol ?? optionMeta?.occSymbol ?? yahooSymbol,
         assetType: item.assetType,
         amount: item.amount ?? null,
         averagePrice: item.averagePrice ?? null,
@@ -1164,10 +1171,10 @@ async function computeUserTickerContext(
   if (!user || !hasPortfolioViewIntegrations(db, userId, null)) return null;
   const currency = user.currency ?? "USD";
 
-  let conIdTicker: string | undefined;
+  let linkedTicker: string | undefined;
   const matchesSymbol = (ticker: string) => {
     const norm = ticker.trim().toUpperCase();
-    if (norm === symbol || norm === conIdTicker) return true;
+    if (norm === symbol || norm === linkedTicker) return true;
     const mapped = readYahooMapping(db, norm)?.toUpperCase();
     if (mapped && mapped === symbol) return true;
     if (yahooOptionContract(norm)?.symbol === symbol) return true;
@@ -1183,8 +1190,7 @@ async function computeUserTickerContext(
       null,
       runtime?.view ?? fetchPortfolioView,
     );
-    const conId = Number(symbol.match(/^CONID:(\d+)$/)?.[1]);
-    conIdTicker = sharedView.positions.find((position) => positionConId(position) === conId)?.ticker.trim().toUpperCase();
+    linkedTicker = sharedView.positions.find((position) => positionChartSymbol(position) === symbol)?.ticker.trim().toUpperCase();
     const cachedFetch = createCachedFxFetch(db, runtime?.request ?? fetch);
     const fastRuntime: ReportRuntime = {
       view: () => Promise.resolve(sharedView),

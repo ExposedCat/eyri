@@ -7,7 +7,7 @@
   const CHEVRON = `<svg class="dd-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
   const OCC_PATTERN = /^([A-Z]{1,6})\d{6}[CP]\d{8}$/;
   const LOCAL_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const DERIVATIVE_TYPES = new Set(["OPT", "WAR", "FOP", "IOPT", "OPTION"]);
+  const DERIVATIVE_TYPES = new Set(["OPT", "WAR", "FOP", "IOPT", "OPTION", "WARRANT"]);
   const UPPERCASE_WORDS = new Set(["ETF", "ETN", "ADR", "PLC", "AG", "SA", "SE", "NV", "LP", "LLC", "REIT", "UCITS", "USD", "EUR", "GBP", "II", "III", "IV", "S&P", "MSCI", "AI", "AMD", "IBM", "ASML", "NVIDIA"]);
   const SECTION_SUBVIEWS = {
     alltime: [{ key: "sold", label: "Sold" }, { key: "history", label: "Purchases" }],
@@ -1046,7 +1046,7 @@
 
   function snapshotSymbols() {
     const holdingSymbols = (state.overview?.holdings || []).flatMap((holding) =>
-      holding.assetType === "stock" || holding.chartSymbol?.startsWith("CONID:")
+      holding.assetType === "stock" || /^(CONID|VONTOBEL|MORGAN_STANLEY):/.test(holding.chartSymbol ?? "")
         ? [holdingOpenSymbol(holding)]
         : holding.optionMeta
         ? [holding.optionMeta.underlying]
@@ -1356,7 +1356,7 @@
     $("ticker-view").classList.remove("unavailable");
     const requested = (state.activeSymbol || chart.symbol).toUpperCase();
     const { ticker, label } = labelForSymbol(requested);
-    const derivative = DERIVATIVE_TYPES.has(chart.instrumentType.toUpperCase()) || requested.startsWith("CONID:");
+    const derivative = DERIVATIVE_TYPES.has(chart.instrumentType.toUpperCase()) || /^(CONID|VONTOBEL|MORGAN_STANLEY):/.test(requested);
     const companyName = prettyName(chart.name);
     const badge = ticker || chart.symbol;
     const name = label || (derivative ? badge : companyName) || badge;

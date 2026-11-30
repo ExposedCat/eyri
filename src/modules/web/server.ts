@@ -39,6 +39,7 @@ import {
   fetchTickerSnapshotsViaIbkr,
   searchTickersViaIbkr,
 } from "./ibkr_market.ts";
+import { fetchWarrantChart, fetchWarrantSnapshot, isWarrantSymbol } from "./warrants.ts";
 import {
   addWatchlistSymbol,
   isPresetBenchmark,
@@ -436,15 +437,19 @@ export function createWebHttpHandler(
         if (method === "GET" && pathname === "/api/tickers/snapshots") {
           const raw = url.searchParams.get("symbols") ?? "";
           const symbols = raw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
-          const contractSymbols = symbols.filter((symbol) => symbol.startsWith("CONID:")).slice(0, 20);
+          const contractSymbols = symbols.filter((symbol) => symbol.startsWith("CONID:") || isWarrantSymbol(symbol)).slice(0, 30);
           const contractSnapshots = await Promise.allSettled(
-            contractSymbols.map((symbol) => fetchContractSnapshotViaIbkr(db, userId, symbol, now())),
+            contractSymbols.map((symbol) =>
+              isWarrantSymbol(symbol)
+                ? fetchWarrantSnapshot(symbol, fetcher, now())
+                : fetchContractSnapshotViaIbkr(db, userId, symbol, now())
+            ),
           );
           const contractMap = new Map(contractSymbols.flatMap((symbol, index) => {
             const result = contractSnapshots[index];
             return result.status === "fulfilled" && result.value ? [[symbol, result.value] as const] : [];
           }));
-          const marketSymbols = symbols.filter((symbol) => !symbol.startsWith("CONID:"));
+          const marketSymbols = symbols.filter((symbol) => !contractSymbols.includes(symbol));
           const yahooMap = new Map(
             (await fetchTickerSnapshots(marketSymbols, fetcher, now()))
               .filter((snapshot) => !snapshot.error)
@@ -474,6 +479,7 @@ export function createWebHttpHandler(
           const rangeParam = (url.searchParams.get("range") ?? "1d").toLowerCase();
           const range: TickerRange = isValidTickerRange(rangeParam) ? rangeParam : "1d";
           const loadChart = async () => {
+            if (isWarrantSymbol(symbol)) return await fetchWarrantChart(symbol, range, fetcher, now());
             if (symbol.startsWith("CONID:")) {
               const contractChart = await fetchTickerChartViaIbkr(db, userId, symbol, range, now());
               if (!contractChart) throw new Error("This instrument's chart needs an IBKR connection.");
