@@ -216,6 +216,7 @@ export function buildHistoricalReportSeries(
       positions.set(lot.integrationId, (positions.get(lot.integrationId) ?? 0) + marked);
     }
     let gain: number, percentage: number | null;
+    let extra: { fx: number | null; capital: number | null } | null = null;
     if (kind === "perf") {
       gain = openValue - openCost; percentage = openCost ? gain / openCost * 100 : 0;
     } else if (kind === "alltime") {
@@ -233,6 +234,7 @@ export function buildHistoricalReportSeries(
         if (!(error instanceof Error) || !/Currency conversion unavailable/.test(error.message)) throw error;
       }
       percentage = fundingReason ? null : deposits > 0 ? gain / deposits * 100 : gain === 0 ? 0 : null;
+      extra = { fx: ignoreFx ? null : fxPnl, capital: fundingReason ? null : deposits };
     } else if (!accounts.length) {
       gain = openValue;
       percentage = null;
@@ -256,7 +258,7 @@ export function buildHistoricalReportSeries(
       gain = worth;
       percentage = null;
     }
-    points.push({ date, gain, percentage });
+    points.push({ date, gain, percentage, ...extra });
     } catch (error) {
       if (!(error instanceof UserFacingError) || !["chart_price", "chart_rate"].includes(error.code)) throw error;
       note(error.userMessage);

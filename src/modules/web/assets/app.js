@@ -47,7 +47,9 @@
 
     personalSection: "alltime",
     personalUnit: "value",
-    personalRange: "all",
+    personalRange: "max",
+    positionsRange: "1d",
+    positionPerf: new Map(),
     personalBenchmark: localStorage.getItem("eyri_benchmark") || "sp500",
     personalFilter: "all",
     personalBucket: "",
@@ -59,7 +61,6 @@
     tickerCache: new Map(),
     contextCache: new Map(),
     personalChartHandle: null,
-    heatmapMetric: "daily",
     heatmapHandle: null,
     subViews: { alltime: "sold", positions: "holdings", worth: "allocation" },
 
@@ -169,6 +170,13 @@
     } catch {
       return new Date(unixMs).toISOString().slice(11, 16);
     }
+  }
+
+  function formatShortDate(isoDate) {
+    const date = new Date(`${isoDate}T00:00:00`);
+    if (Number.isNaN(date.getTime())) return isoDate;
+    const sameYear = date.getFullYear() === new Date().getFullYear();
+    return date.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
   }
 
   function formatShortExpiry(isoDate) {
@@ -636,6 +644,7 @@
 
   async function refreshAll(force = false) {
     $("refresh-btn").classList.add("spinning");
+    if (force) state.positionPerf.clear();
     try {
       const overviewAndSnaps = loadOverview(force).then(() => refreshSnapshots());
       const mainTask = state.mainView === "ticker"
@@ -768,7 +777,7 @@
     $("personal-chart-stage").classList.toggle("hidden", !isChart);
     $("personal-heatmap-stage").classList.toggle("hidden", isChart);
     $("personal-unit-group").classList.toggle("hidden", section !== "alltime");
-    $("heatmap-metric-group").classList.toggle("hidden", isChart);
+    $("personal-heatmap-footer").classList.toggle("hidden", isChart);
     $("personal-benchmark").classList.toggle("hidden", !isChart);
     $("personal-bench-readout").classList.add("hidden");
     renderSubViewTabs();
@@ -803,48 +812,124 @@
     $("personal-hover-date").textContent = date;
   }
 
+  const POSITION_RANGE_SCALE = { "1d": 3, "5d": 6, "1m": 10, "3m": 18, "6m": 25, ytd: 30, "1y": 40, "5y": 80, max: 40 };
+  const POSITION_PERF_TTL_MS = 5 * 60_000;
+  const positionPerfInflight = new Set();
+
+  /** Return and P&L of a holding over the positions range; positions opened inside it count since purchase. */
+  function positionRangePerf(holding, range) {
+    if (range === "1d") return { pct: holding.dailyPct, pnl: holding.dailyPnl };
+    if (range === "max") return { pct: holding.returnPct, pnl: holding.pnl };
+    if (holding.openedAt && holding.openedAt >= rangeStartDate(range)) {
+      return { pct: holding.returnPct, pnl: holding.pnl, sincePurchase: true };
+    }
+    const cached = state.positionPerf.get(`${holdingOpenSymbol(holding)}|${range}`);
+    return cached && Date.now() - cached.at < POSITION_PERF_TTL_MS ? cached : { pending: true };
+  }
+
+  function fetchPositionPerf(holdings, range) {
+    const queue = holdings.filter((holding) => {
+      const key = `${holdingOpenSymbol(holding)}|${range}`;
+      return positionRangePerf(holding, range).pending && !positionPerfInflight.has(key);
+    });
+    const worker = async () => {
+      for (let holding = queue.shift(); holding; holding = queue.shift()) {
+        const symbol = holdingOpenSymbol(holding);
+        const key = `${symbol}|${range}`;
+        positionPerfInflight.add(key);
+        let pct = null;
+        try {
+          let chart = state.tickerCache.get(key);
+          if (!chart) {
+            chart = (await api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`)).chart;
+            state.tickerCache.set(key, chart);
+          }
+          pct = isNumber(chart?.stats?.periodChangePct) ? chart.stats.periodChangePct : null;
+        } catch {
+          pct = null;
+        }
+        positionPerfInflight.delete(key);
+        const pnl = pct !== null && isNumber(holding.value) && pct > -100 ? holding.value * pct / (100 + pct) : null;
+        state.positionPerf.set(key, { pct, pnl, missing: pct === null, at: Date.now() });
+        if (state.personalSection === "positions" && state.positionsRange === range) renderPositions();
+      }
+    };
+    for (let index = 0; index < Math.min(4, queue.length); index += 1) worker();
+  }
+
   function renderPositions() {
-    state.heatmapHandle?.destroy();
-    state.heatmapHandle = null;
     const summary = state.overview?.summary;
-    const daily = state.heatmapMetric === "daily";
+    const range = state.positionsRange;
+    const note = $("positions-range-note");
     if (!state.overview) {
+      state.heatmapHandle?.destroy();
+      state.heatmapHandle = null;
       setHeroLoading();
+      note.textContent = "";
       $("personal-heatmap-empty").classList.add("hidden");
       $("personal-heatmap").innerHTML = `<div class="skeleton skeleton-fill"></div>`;
       return;
     }
     const holdings = (state.overview.holdings || []).filter((holding) => isNumber(holding.value) && holding.value !== 0);
     if (!summary || !holdings.length) {
+      state.heatmapHandle?.destroy();
+      state.heatmapHandle = null;
       setHero("", "", "");
+      note.textContent = "";
       $("personal-heatmap").innerHTML = "";
       $("personal-heatmap-empty").innerHTML = emptyView("No open positions", "Nothing is held in this selection.");
       $("personal-heatmap-empty").classList.remove("hidden");
       return;
     }
     $("personal-heatmap-empty").classList.add("hidden");
-    const [mainPnl, mainPct, otherName, otherPnl, otherPct] = daily
-      ? [summary.dailyPnl, summary.dailyPct, "Total", summary.openPnl, summary.openPct]
-      : [summary.openPnl, summary.openPct, "Today", summary.dailyPnl, summary.dailyPct];
-    setHero(
-      formatSignedMoney(mainPnl),
-      formatSignedPct(mainPct),
-      signClass(mainPnl),
-      isNumber(otherPnl) ? `${otherName} ${formatSignedMoney(otherPnl)} (${formatSignedPct(otherPct)})` : "",
-    );
-    state.heatmapHandle = window.EyriCharts.renderHeatmap($("personal-heatmap"), {
-      items: holdings.map((holding, index) => ({
+
+    const perfs = holdings.map((holding) => positionRangePerf(holding, range));
+    const pending = perfs.some((perf) => perf.pending);
+    if (pending) fetchPositionPerf(holdings, range);
+
+    if (range === "1d") {
+      setHero(formatSignedMoney(summary.dailyPnl), formatSignedPct(summary.dailyPct), signClass(summary.dailyPnl), "Today");
+    } else if (range === "max") {
+      setHero(formatSignedMoney(summary.openPnl), formatSignedPct(summary.openPct), signClass(summary.openPnl), "Since purchase");
+    } else if (pending) {
+      setHeroLoading();
+    } else {
+      let pnl = 0;
+      let basis = 0;
+      perfs.forEach((perf, index) => {
+        if (!isNumber(perf.pnl)) return;
+        pnl += perf.pnl;
+        basis += Math.abs(holdings[index].value - perf.pnl);
+      });
+      setHero(formatSignedMoney(pnl), formatSignedPct(basis > 0 ? (pnl / basis) * 100 : null), signClass(pnl), `Since ${formatShortDate(rangeStartDate(range))}`);
+    }
+    const missing = perfs.filter((perf) => perf.missing).length;
+    const recent = perfs.filter((perf) => perf.sincePurchase).length;
+    note.textContent = [
+      recent ? `${recent} bought within the range: since purchase` : "",
+      missing ? `${missing} without price history` : "",
+    ].filter(Boolean).join(" · ");
+
+    const items = holdings.map((holding, index) => {
+      const perf = perfs[index];
+      return {
         key: String(index),
         weight: Math.abs(holding.value),
-        pct: daily ? holding.dailyPct : holding.returnPct,
+        pct: isNumber(perf.pct) ? perf.pct : null,
+        pending: Boolean(perf.pending),
         title: holdingTitle(holding),
-        subtitle: joinParts(formatCompactMoney(holding.value), formatSignedMoney(daily ? holding.dailyPnl : holding.pnl)),
-        tooltip: `${holdingTitle(holding)} · ${formatMoney(holding.value)} · today ${formatSignedPct(holding.dailyPct)} · total ${formatSignedPct(holding.returnPct)}`,
-      })),
-      scale: daily ? 3 : 40,
+        subtitle: joinParts(formatCompactMoney(holding.value), isNumber(perf.pnl) ? formatSignedMoney(perf.pnl) : null),
+        tooltip: `${holdingTitle(holding)} · ${formatMoney(holding.value)} · ${range.toUpperCase()} ${formatSignedPct(perf.pct)}`,
+      };
+    });
+    const config = {
+      items,
+      scale: POSITION_RANGE_SCALE[range] ?? 20,
       formatPct: formatSignedPct,
       onSelect: (key) => openTicker(holdingOpenSymbol(holdings[Number(key)])),
-    });
+    };
+    if (state.heatmapHandle) state.heatmapHandle.update(config);
+    else state.heatmapHandle = window.EyriCharts.renderHeatmap($("personal-heatmap"), config);
   }
 
   function availableSubViews() {
@@ -1120,17 +1205,60 @@
   }
 
   function filterPersonalPointsByRange(points, range) {
-    if (!points.length || range === "all") return points;
-    const endDate = new Date(`${points[points.length - 1].date}T00:00:00Z`);
-    const cutoff = new Date(endDate);
-    if (range === "1m") cutoff.setUTCMonth(cutoff.getUTCMonth() - 1);
+    if (!points.length || range === "max") return points;
+    const cutoffStr = rangeStartDate(range, points[points.length - 1].date);
+    const sliced = points.filter((point) => point.date >= cutoffStr);
+    return sliced.length >= 2 ? sliced : points;
+  }
+
+  /** First day of a range ending on `endDate` (YYYY-MM-DD); daily points include weekends. */
+  function rangeStartDate(range, endDate = new Date().toISOString().slice(0, 10)) {
+    const cutoff = new Date(`${endDate}T00:00:00Z`);
+    if (range === "1d") cutoff.setUTCDate(cutoff.getUTCDate() - 1);
+    else if (range === "5d") cutoff.setUTCDate(cutoff.getUTCDate() - 7);
+    else if (range === "1m") cutoff.setUTCMonth(cutoff.getUTCMonth() - 1);
     else if (range === "3m") cutoff.setUTCMonth(cutoff.getUTCMonth() - 3);
     else if (range === "6m") cutoff.setUTCMonth(cutoff.getUTCMonth() - 6);
     else if (range === "ytd") cutoff.setUTCMonth(0, 1);
     else if (range === "1y") cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
-    const cutoffStr = cutoff.toISOString().slice(0, 10);
-    const sliced = points.filter((point) => point.date >= cutoffStr);
-    return sliced.length >= 2 ? sliced : points;
+    else if (range === "5y") cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 5);
+    else return "0000-00-00";
+    return cutoff.toISOString().slice(0, 10);
+  }
+
+  /**
+   * Re-expresses P&L points relative to the window start: value, currency P&L and the
+   * benchmark become changes since then, and returns use the capital at work
+   * (start worth plus later contributions) as the base.
+   */
+  function rebasePersonalPoints(points) {
+    const base = points.find((point) => isNumber(point.value)) ?? points[0];
+    const diff = (value, from) => isNumber(value) && isNumber(from) ? value - from : null;
+    return points.map((point) => {
+      const basis = isNumber(point.capital) && isNumber(base.value) ? point.capital + base.value : null;
+      const pct = (change) => change !== null && basis !== null && basis > 0 ? (change / basis) * 100 : null;
+      const value = diff(point.value, base.value);
+      const benchmarkValue = diff(point.benchmarkValue, base.benchmarkValue);
+      return {
+        ...point,
+        value,
+        returnPct: pct(value),
+        fx: diff(point.fx, base.fx ?? 0),
+        benchmarkValue,
+        benchmarkReturnPct: pct(benchmarkValue),
+        basis,
+      };
+    });
+  }
+
+  /** "−$1,562 −4.40% (ex. +$2,261 FX)": the result without currency P&L on cash. */
+  function exFxHtml(point, currency) {
+    if (!isNumber(point.fx) || !isNumber(point.value) || Math.abs(point.fx) < 0.005) return "";
+    const exValue = point.value - point.fx;
+    const basis = isNumber(point.basis) ? point.basis : point.capital;
+    const exPct = isNumber(basis) && basis > 0 ? (exValue / basis) * 100 : null;
+    return `<span class="${signClass(exValue)}">${escapeHtml([formatSignedMoney(exValue, currency), exPct === null ? "" : formatSignedPct(exPct)].filter(Boolean).join(" "))}</span>` +
+      ` <span class="hero-note">(ex. ${escapeHtml(formatSignedMoney(point.fx, currency))} FX)</span>`;
   }
 
   function renderPersonalChart() {
@@ -1162,7 +1290,8 @@
     }
     $("personal-chart-empty").classList.add("hidden");
 
-    const points = filterPersonalPointsByRange(data.points, state.personalRange);
+    const windowed = filterPersonalPointsByRange(data.points, state.personalRange);
+    const points = worth || state.personalRange === "max" ? windowed : rebasePersonalPoints(windowed);
     const mode = worth ? "value" : state.personalUnit;
     const last = points[points.length - 1];
     const first = points[0];
@@ -1182,11 +1311,13 @@
           date,
         );
       } else {
-        const contributed = !hover && isNumber(summary?.contributedCapital)
+        const contributed = !hover && state.personalRange === "max" && isNumber(summary?.contributedCapital)
           ? `on ${formatCompactMoney(summary.contributedCapital, data.currency)} invested`
           : "";
-        if (mode === "pct") setHero(formatSignedPct(point.returnPct), formatSignedMoney(point.value, data.currency), signClass(point.value), contributed, date);
-        else setHero(formatSignedMoney(point.value, data.currency), formatSignedPct(point.returnPct), signClass(point.returnPct ?? point.value), contributed, date);
+        const exFx = exFxHtml(point, data.currency);
+        if (mode === "pct") setHero(formatSignedPct(point.returnPct), formatSignedMoney(point.value, data.currency), signClass(point.value), exFx ? "" : contributed, date);
+        else setHero(formatSignedMoney(point.value, data.currency), formatSignedPct(point.returnPct), signClass(point.value), exFx ? "" : contributed, date);
+        if (exFx) $("personal-hero-extra").innerHTML = exFx;
       }
 
       const benchEl = $("personal-bench-readout");
@@ -1225,6 +1356,9 @@
         ];
         if (!worth && point.returnPct !== null) {
           rows.push(`<div class="tt-row"><span>Return</span><strong class="${signClass(point.returnPct)}">${formatSignedPct(point.returnPct)}</strong></div>`);
+        }
+        if (!worth && isNumber(point.fx) && Math.abs(point.fx) >= 0.005) {
+          rows.push(`<div class="tt-row"><span>Currency</span><strong class="${signClass(point.fx)}">${money(point.fx)}</strong></div>`);
         }
         if (data.hasBenchmark && (point.benchmarkValue !== null || point.benchmarkReturnPct !== null)) {
           const benchText = mode === "pct" ? formatSignedPct(point.benchmarkReturnPct) : money(point.benchmarkValue);
@@ -2092,8 +2226,8 @@
       state.personalUnit = btn.dataset.unit;
       renderPersonalChart();
     });
-    bindSegment("heatmap-metric-group", (btn) => {
-      state.heatmapMetric = btn.dataset.metric;
+    bindSegment("positions-range-group", (btn) => {
+      state.positionsRange = btn.dataset.hrange;
       renderPositions();
     });
     bindSegment("personal-range-group", (btn) => {

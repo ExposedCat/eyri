@@ -1,6 +1,14 @@
 import { UserFacingError } from "../../utils/user_error.ts";
 
-export type ChartPoint = { date: string; percentage: number | null; gain: number | null };
+// `fx` is the currency P/L on cash already included in `gain` and `capital` the
+// contributed capital behind `percentage`; both only on all-time points.
+export type ChartPoint = {
+  date: string;
+  percentage: number | null;
+  gain: number | null;
+  fx?: number | null;
+  capital?: number | null;
+};
 
 export function chartUsesPercentages(datasets: { kind?: string; points: ChartPoint[] }[]) {
   return datasets.length > 0 && datasets[0]?.kind !== "worth" && datasets.every(dataset =>

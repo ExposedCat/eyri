@@ -706,7 +706,7 @@ export async function loadAllTimeDataset(
   const ignoreFx = fx.ignoreFx;
   notes.push(...(args.accountPerformances ?? []).flatMap(account => account.fxUnavailableReason ? [account.fxUnavailableReason] : []));
   const fingerprint = await hash({
-    version: 16,
+    version: 17,
     args: {
       ...args,
       transactionBuckets: [...args.transactionBuckets],

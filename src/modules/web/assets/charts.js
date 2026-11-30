@@ -929,7 +929,8 @@ window.EyriCharts = (() => {
     return rects;
   }
 
-  function renderHeatmap(container, { items, scale, formatPct, onSelect }) {
+  function renderHeatmap(container, initial) {
+    let { items, scale, formatPct, onSelect } = initial;
     const escapeText = (text) => String(text).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
     const draw = () => {
       const { width, height } = container.getBoundingClientRect();
@@ -937,12 +938,13 @@ window.EyriCharts = (() => {
       container.innerHTML = squarify(sorted, width, height).map(({ item, left, top, width: tileWidth, height: tileHeight }) => {
         const strength = item.pct === null ? 0 : Math.min(1, Math.abs(item.pct) / scale);
         const tone = item.pct === null || Math.abs(item.pct) < 0.005 ? "flat" : item.pct > 0 ? "up" : "down";
+        const pct = item.pending ? '<span class="skeleton tile-skeleton"></span>' : escapeText(formatPct(item.pct));
         const size = tileWidth >= 120 && tileHeight >= 70 ? "lg" : tileWidth >= 64 && tileHeight >= 38 ? "md" : "sm";
         return `
           <button class="tile ${tone} ${size}" type="button" data-key="${escapeText(item.key)}" title="${escapeText(item.tooltip)}"
             style="left:${left.toFixed(1)}px;top:${top.toFixed(1)}px;width:${tileWidth.toFixed(1)}px;height:${tileHeight.toFixed(1)}px;--mix:${Math.round(Math.sqrt(strength) * 100)}%">
             <span class="tile-title">${escapeText(item.title)}</span>
-            <span class="tile-pct">${escapeText(formatPct(item.pct))}</span>
+            <span class="tile-pct">${pct}</span>
             <span class="tile-sub">${escapeText(item.subtitle)}</span>
           </button>`;
       }).join("");
@@ -959,7 +961,13 @@ window.EyriCharts = (() => {
       draw();
     });
     observer.observe(container);
-    return { destroy: () => observer.disconnect() };
+    return {
+      destroy: () => observer.disconnect(),
+      update: (next) => {
+        ({ items, scale, formatPct, onSelect } = next);
+        draw();
+      },
+    };
   }
 
   return { createPersonalChart, createTickerChart, sparklineSvg, renderHeatmap };

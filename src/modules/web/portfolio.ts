@@ -62,6 +62,9 @@ export type PersonalChartPoint = {
   returnPct: number | null;
   benchmarkValue: number | null;
   benchmarkReturnPct: number | null;
+  // Currency P/L on cash included in `value`, and the capital behind `returnPct`.
+  fx: number | null;
+  capital: number | null;
 };
 
 export type PersonalChartKeyPoints = {
@@ -685,6 +688,7 @@ export async function loadWebOverview(
     });
   }
 
+  const openedAt = positionOpenDates(sharedView.orders);
   const holdings = combinedHoldings
     .map((item) => {
       const key = item.ticker.toUpperCase();
@@ -721,6 +725,7 @@ export async function loadWebOverview(
         dailyCached: daily?.cached ?? false,
         weightPct,
         period: item.period ?? null,
+        openedAt: openedAt.get(key) ?? null,
       };
     })
     .sort((a, b) => Math.abs(b.value ?? 0) - Math.abs(a.value ?? 0));
@@ -815,6 +820,23 @@ function computePersonalKeyPoints(points: PersonalChartPoint[]): PersonalChartKe
 }
 
 class EmptyChartSelection extends Error {}
+
+/** Date the currently held position in each ticker was last opened from flat. */
+export function positionOpenDates(
+  orders: readonly { ticker: string; date: Date; quantity: number }[],
+): Map<string, string> {
+  const held = new Map<string, number>();
+  const opened = new Map<string, string>();
+  for (const order of [...orders].sort((a, b) => +a.date - +b.date)) {
+    if (!Number.isFinite(order.quantity) || order.quantity === 0) continue;
+    const key = order.ticker.trim().toUpperCase();
+    const before = held.get(key) ?? 0;
+    const after = before + order.quantity;
+    if (Math.abs(before) < 1e-9 && order.quantity > 0) opened.set(key, order.date.toISOString().slice(0, 10));
+    held.set(key, Math.abs(after) < 1e-9 ? 0 : after);
+  }
+  return opened;
+}
 
 export async function loadWebPersonalChart(
   db: Database,
@@ -1041,14 +1063,44 @@ export async function loadWebPersonalChart(
     }
   }
 
+  // Stock or option selections still count the account's currency P/L on cash,
+  // taken from the whole-portfolio series.
+  let accountFx: { date: string; fx: number }[] | null = null;
+  if (kind === "alltime" && filter) {
+    try {
+      const whole = await loadWebPersonalChart(db, userId, {
+        ...options,
+        filter: undefined,
+        benchmark: "none",
+        refresh: false,
+      });
+      accountFx = whole.points.flatMap((p) => p.fx === null ? [] : [{ date: p.date, fx: p.fx }]);
+      if (!accountFx.length) accountFx = null;
+    } catch {
+      accountFx = null;
+    }
+  }
+  let fxIndex = 0;
+  let carriedFx = 0;
+  const fxAt = (date: string) => {
+    while (accountFx && fxIndex < accountFx.length && accountFx[fxIndex].date <= date) {
+      carriedFx = accountFx[fxIndex++].fx;
+    }
+    return carriedFx;
+  };
+
   const points: PersonalChartPoint[] = dataset.points.map((p) => {
     const bench = benchByDate.get(p.date);
+    const fx = accountFx ? fxAt(p.date) : typeof p.fx === "number" && Number.isFinite(p.fx) ? p.fx * rate : null;
+    const gain = p.gain === null ? null : p.gain * rate;
     return {
       date: p.date,
-      value: p.gain === null ? null : p.gain * rate,
+      value: gain === null ? null : accountFx ? gain + fx! : gain,
       returnPct: p.percentage,
       benchmarkValue: bench?.value ?? null,
       benchmarkReturnPct: bench?.pct ?? null,
+      fx,
+      capital: typeof p.capital === "number" && Number.isFinite(p.capital) ? p.capital * rate : null,
     };
   });
 

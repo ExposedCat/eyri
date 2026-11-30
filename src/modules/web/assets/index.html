@@ -87,7 +87,7 @@
           <header class="hero-block">
             <div class="hero-top-bar">
               <div class="underline-tabs" id="personal-section-tabs">
-                <button class="u-tab active" data-section="alltime">All-time</button>
+                <button class="u-tab active" data-section="alltime">Total</button>
                 <button class="u-tab" data-section="positions">Positions</button>
                 <button class="u-tab" data-section="worth">Net worth</button>
               </div>
@@ -96,10 +96,6 @@
                 <div class="seg" id="personal-unit-group">
                   <button class="seg-btn active" data-unit="value" id="unit-currency-btn">USD</button>
                   <button class="seg-btn" data-unit="pct">%</button>
-                </div>
-                <div class="seg hidden" id="heatmap-metric-group">
-                  <button class="seg-btn active" data-metric="daily">Today</button>
-                  <button class="seg-btn" data-metric="total">Total</button>
                 </div>
                 <div id="personal-benchmark"></div>
                 <div id="personal-filter"></div>
@@ -128,12 +124,15 @@
 
             <div class="chart-footer-bar">
               <div class="range-strip" id="personal-range-group">
+                <button class="r-btn" data-prange="1d">1D</button>
+                <button class="r-btn" data-prange="5d">5D</button>
                 <button class="r-btn" data-prange="1m">1M</button>
                 <button class="r-btn" data-prange="3m">3M</button>
                 <button class="r-btn" data-prange="6m">6M</button>
                 <button class="r-btn" data-prange="ytd">YTD</button>
                 <button class="r-btn" data-prange="1y">1Y</button>
-                <button class="r-btn active" data-prange="all">ALL</button>
+                <button class="r-btn" data-prange="5y">5Y</button>
+                <button class="r-btn active" data-prange="max">MAX</button>
               </div>
 
               <div class="chart-toggles">
@@ -148,6 +147,20 @@
           <div class="heatmap-stage hidden" id="personal-heatmap-stage">
             <div id="personal-heatmap" class="heatmap"></div>
             <div id="personal-heatmap-empty" class="chart-empty hidden">No open positions.</div>
+          </div>
+          <div class="chart-footer-bar hidden" id="personal-heatmap-footer">
+            <div class="range-strip" id="positions-range-group">
+              <button class="r-btn active" data-hrange="1d">1D</button>
+              <button class="r-btn" data-hrange="5d">5D</button>
+              <button class="r-btn" data-hrange="1m">1M</button>
+              <button class="r-btn" data-hrange="3m">3M</button>
+              <button class="r-btn" data-hrange="6m">6M</button>
+              <button class="r-btn" data-hrange="ytd">YTD</button>
+              <button class="r-btn" data-hrange="1y">1Y</button>
+              <button class="r-btn" data-hrange="5y">5Y</button>
+              <button class="r-btn" data-hrange="max">MAX</button>
+            </div>
+            <span id="positions-range-note" class="subtle-note"></span>
           </div>
 
           <section class="ledger-section">
