@@ -1244,23 +1244,29 @@
     const watched = new Set(watchedSymbols());
     const ownedStocks = new Map(holdings.filter((holding) => holding.assetType === "stock").map((holding) => [holdingOpenSymbol(holding), holding]));
 
-    const positionSub = (holding) => [
-      { text: formatCompactMoney(holding.value) },
-      isNumber(holding.dailyPnl) ? { text: formatSignedMoney(holding.dailyPnl), cls: signClass(holding.dailyPnl) } : null,
-    ];
+    const positionSub = (holding, changePct) => {
+      const dailyPnl = isNumber(changePct) && isNumber(holding.value)
+        ? holding.value * changePct / (100 + changePct)
+        : holding.dailyPnl;
+      return [
+        { text: formatCompactMoney(holding.value) },
+        isNumber(dailyPnl) ? { text: formatSignedMoney(dailyPnl), cls: signClass(dailyPnl) } : null,
+      ];
+    };
 
     const holdingItem = (holding) => {
       const openSymbol = holdingOpenSymbol(holding);
       const isStock = holding.assetType === "stock";
       const ownSnap = state.snapshots.get(openSymbol);
       const snap = ownSnap ?? state.snapshots.get(holding.optionMeta?.underlying?.toUpperCase() ?? "");
+      const changePct = isStock ? (snap?.changePct ?? holding.dailyPct) : holding.dailyPct;
       return {
         key: `holding:${holding.ticker}`,
         openSymbol,
         title: holdingTitle(holding),
-        sub: positionSub(holding),
+        sub: positionSub(holding, changePct),
         price: isStock ? (snap?.price ?? holding.currentPrice) : holding.currentPrice,
-        changePct: isStock ? (snap?.changePct ?? holding.dailyPct) : holding.dailyPct,
+        changePct,
         marketState: snap?.marketStatus?.state || "UNKNOWN",
         sparkline: ownSnap?.sparkline || [],
         value: holding.value ?? 0,
@@ -1279,7 +1285,7 @@
         key: `watch:${symbol}`,
         openSymbol: symbol,
         title: watch.label || symbol,
-        sub: owned ? positionSub(owned) : [{ text: prettyName(name) }],
+        sub: owned ? positionSub(owned, snap?.changePct ?? owned.dailyPct) : [{ text: prettyName(name) }],
         price: snap?.price ?? null,
         changePct: snap?.changePct ?? null,
         marketState: snap?.marketStatus?.state || "UNKNOWN",
@@ -1507,15 +1513,27 @@
         <strong>${formatPrice(snapshot.extended.price)}</strong>
         <span class="${signClass(snapshot.extended.changePct)}">${formatSignedPct(snapshot.extended.changePct)}</span>`;
     }
-    const { ticker, label } = labelForSymbol(state.activeSymbol);
-    const companyName = snapshot.name !== snapshot.symbol ? prettyName(snapshot.name) : null;
-    const badgeText = ticker || snapshot.symbol;
-    const name = label || companyName || badgeText;
-    $("ticker-symbol").textContent = name;
-    $("ticker-label").textContent = badgeText;
-    $("ticker-label").classList.toggle("hidden", badgeText === name);
-    $("ticker-meta").textContent = joinParts(name !== companyName ? companyName : null, snapshot.exchange);
+    $("ticker-meta").textContent = renderTickerIdentity(
+      snapshot.name !== snapshot.symbol ? snapshot.name : null,
+      snapshot.exchange,
+      snapshot.symbol,
+      DERIVATIVE_TYPES.has(snapshot.instrumentType.toUpperCase()),
+    );
     if (snapshot.marketStatus) renderMarketStatus(snapshot.marketStatus);
+  }
+
+  function renderTickerIdentity(rawName, exchange, fallbackTicker, derivativeType) {
+    const { ticker, label } = labelForSymbol(state.activeSymbol);
+    const derivative = derivativeType || /^(CONID|VONTOBEL|MORGAN_STANLEY):/.test(state.activeSymbol);
+    const realName = prettyName(rawName);
+    const badge = ticker || fallbackTicker;
+    const name = derivative ? label || badge : realName || label || badge;
+    $("ticker-symbol").textContent = name;
+    $("ticker-label").textContent = badge;
+    $("ticker-label").classList.toggle("hidden", badge === name);
+    return derivative
+      ? joinParts(realName !== name ? realName : null, exchange)
+      : joinParts(label !== name ? label : null, exchange);
   }
 
   function updateMarketCountdown() {
@@ -1592,20 +1610,12 @@
     const symbolKey = chart.symbol.toUpperCase();
     $("ticker-view").classList.remove("unavailable");
     const requested = (state.activeSymbol || chart.symbol).toUpperCase();
-    const { ticker, label } = labelForSymbol(requested);
     const derivative = DERIVATIVE_TYPES.has(chart.instrumentType.toUpperCase()) || /^(CONID|VONTOBEL|MORGAN_STANLEY):/.test(requested);
-    const companyName = prettyName(chart.name);
-    const badge = ticker || chart.symbol;
-    const name = label || (derivative ? badge : companyName) || badge;
-
-    $("ticker-symbol").textContent = name;
-    const badgeEl = $("ticker-label");
-    badgeEl.textContent = badge;
-    badgeEl.classList.toggle("hidden", badge === name);
+    const meta = renderTickerIdentity(chart.name !== chart.symbol ? chart.name : null, chart.exchange, chart.symbol, derivative);
 
     const underlying = symbolKey.match(OCC_PATTERN)?.[1];
-    $("ticker-meta").innerHTML = escapeHtml(joinParts(name !== companyName ? companyName : null, chart.exchange)) +
-      (underlying ? ` · Underlying <button type="button" data-open-underlying="${escapeHtml(underlying)}">${escapeHtml(underlying)}</button>` : "");
+    $("ticker-meta").innerHTML = escapeHtml(meta) +
+      (underlying ? `${meta ? " · " : ""}Underlying <button type="button" data-open-underlying="${escapeHtml(underlying)}">${escapeHtml(underlying)}</button>` : "");
     $("ticker-meta").querySelector("[data-open-underlying]")?.addEventListener("click", (event) => openTicker(event.currentTarget.dataset.openUnderlying));
 
     $("ticker-watch-btn").classList.toggle("hidden", derivative);

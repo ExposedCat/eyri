@@ -716,18 +716,14 @@ window.EyriCharts = (() => {
       ctx.fill();
 
       ctx.lineWidth = 2.2;
-      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
       for (let i = 1; i < activeBars.length; i++) {
-        const prev = activeBars[i - 1];
-        const curr = activeBars[i];
-        ctx.strokeStyle = curr.session === "pre"
-          ? colors.amber
-          : curr.session === "post"
-          ? colors.indigo
-          : mainColor;
+        const fromY = yFor(activeBars[i - 1].close);
+        const toY = yFor(activeBars[i].close);
+        ctx.strokeStyle = Math.abs(toY - fromY) < 0.75 ? colors.muted : toY < fromY ? colors.green : colors.red;
         ctx.beginPath();
-        ctx.moveTo(xFor(i - 1), yFor(prev.close));
-        ctx.lineTo(xFor(i), yFor(curr.close));
+        ctx.moveTo(xFor(i - 1), fromY);
+        ctx.lineTo(xFor(i), toY);
         ctx.stroke();
       }
 
