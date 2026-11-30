@@ -822,6 +822,9 @@ export async function fetchTickerSnapshot(
       const recent = await fetchTickerChart(symbol, "5d", request, nowMs);
       const lastSession = recent.bars.findLast((bar) => bar.session === "regular")?.date;
       sparkBars = recent.bars.filter((bar) => bar.date === lastSession && bar.session === "regular");
+      // Thinly traded listings (e.g. small LSE ETFs) can have a single print per session.
+      if (sparkBars.length < 2) sparkBars = recent.bars.filter((bar) => bar.session === "regular");
+      if (sparkBars.length < 2) sparkBars = (await fetchTickerChart(symbol, "1m", request, nowMs)).bars;
     }
     const price = extendedLive?.price ?? chart.regularPrice;
     const change = chart.previousClose !== null && chart.previousClose !== 0 ? price - chart.previousClose : null;
