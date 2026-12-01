@@ -80,6 +80,7 @@
     tickerHoldings: null,
     tickerChartHandle: null,
     comparison: new Map(),
+    comparisonSaved: false,
     comparisonLoad: null,
     countdownTimer: null,
     refreshTimer: null,
@@ -466,6 +467,7 @@
     state.personalData = null;
     state.tickerData = null;
     state.comparison.clear();
+    state.comparisonSaved = false;
     showLogin();
   }
 
@@ -633,11 +635,14 @@
 
     const initial = parseRoute();
     const initialTicker = initial.symbol ?? new URLSearchParams(window.location.search).get("ticker");
+    restoreComparison();
     if (initial.section) state.personalSection = initial.section;
     state.routing = true;
     if (initialTicker) {
       state.activeSymbol = initialTicker.toUpperCase();
       switchMainView("ticker", false);
+    } else if (initial.comparison && state.comparison.size) {
+      switchMainView("comparison", false);
     } else {
       switchMainView("personal", false);
     }
@@ -733,6 +738,7 @@
     $("portfolio-home-mobile").classList.toggle("active", view === "personal");
     $("comparison-home").classList.toggle("active", comparing);
     $("comparison-heading").classList.toggle("hidden", !comparing);
+    $("comparison-dismiss").classList.toggle("hidden", !comparing);
     $("comparison-positions").classList.toggle("hidden", !comparing);
     $("personal-view").classList.toggle("hidden", view !== "personal");
     $("ticker-view").classList.toggle("hidden", view === "personal");
@@ -2107,23 +2113,27 @@
   function renderPositionCard() {
     const ctx = state.tickerContext;
     const posCard = $("ticker-position-card");
-    posCard.classList.toggle("hidden", !ctx?.position && !state.contextPending);
-    if (!ctx?.position && state.contextPending) {
-      $("position-period").textContent = "";
-      $("ticker-position-body").innerHTML = Array.from({ length: 6 }, () =>
-        `<div class="position-cell">${skeleton("70px", 12)}${skeleton("110px", 20)}</div>`
-      ).join("");
-    }
-    if (ctx?.position) {
-      $("position-period").textContent = ctx.position.period ? `Held ${ctx.position.period}` : "";
-      $("ticker-position-body").innerHTML = positionCells(ctx);
-    }
+    const show = Boolean(ctx?.position || state.contextPending);
+    posCard.classList.toggle("hidden", !show);
+    if (show) posCard.innerHTML = positionCardContents("Your position", ctx);
   }
 
-  function positionCells({ position, currency }, colorChanges = true) {
+  function positionCardContents(title, ctx) {
+    const period = ctx?.position?.period;
+    const cells = ctx?.position ? positionCells(ctx) : Array.from({ length: 6 }, () =>
+      `<div class="position-cell">${skeleton("70px", 12)}${skeleton("110px", 20)}</div>`
+    ).join("");
+    return `<div class="section-bar">
+      <h2>${escapeHtml(title)}</h2>
+      <span class="section-meta">${period ? `Held ${escapeHtml(period)}` : ""}</span>
+    </div>
+    <div class="position-grid">${cells}</div>`;
+  }
+
+  function positionCells({ position, currency }) {
     const cell = (name, value, cls = "") => `<div class="position-cell"><span>${name}</span><strong class="${cls}">${value}</strong></div>`;
     const changeCell = (name, value, pct) =>
-      cell(name, `${formatSignedMoney(value, currency)} <small>${formatSignedPct(pct)}</small>`, colorChanges ? signClass(value) : "");
+      cell(name, `${formatSignedMoney(value, currency)} <small>${formatSignedPct(pct)}</small>`, signClass(value));
     return [
       cell("Shares", position.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })),
       cell("Average cost", formatMoney(position.averagePrice, currency)),
@@ -2134,30 +2144,63 @@
     ].join("");
   }
 
-  function renderCompareButton() {
-    const selected = state.comparison.has(state.activeSymbol);
-    const button = $("ticker-compare-btn");
+  function renderCompareButton(button = $("ticker-compare-btn"), symbol = state.activeSymbol) {
+    const selected = state.comparison.has(symbol);
     button.setAttribute("aria-pressed", String(selected));
     button.title = selected ? "Remove from comparison" : "Add to comparison";
   }
 
-  function toggleComparison() {
-    const symbol = state.activeSymbol;
-    if (!symbol || !state.tickerData) return;
+  function toggleComparison(symbol, ticker, name) {
+    if (!symbol || !ticker) return;
     if (!state.comparison.delete(symbol)) {
       const used = new Set([...state.comparison.values()].map(({ color }) => color));
       const available = COMPARISON_PALETTE.filter((color) => !used.has(color));
       const color = available[Math.floor(Math.random() * available.length)] ?? `hsl(${Math.random() * 360} 65% 43%)`;
-      state.comparison.set(symbol, { ticker: state.tickerData.symbol, color });
+      state.comparison.set(symbol, { ticker, name: name?.trim() || ticker, color });
     }
+    updateComparison();
+  }
 
+  const comparisonStorageKey = () => `eyri_comparison:${state.user.userId}`;
+
+  function restoreComparison() {
+    try {
+      const entries = JSON.parse(localStorage.getItem(comparisonStorageKey()) ?? "[]");
+      for (const [symbol, entry] of entries) {
+        if (typeof symbol !== "string" || typeof entry?.ticker !== "string" || typeof entry.name !== "string" ||
+          typeof entry.color !== "string" || !CSS.supports("color", entry.color)) continue;
+        state.comparison.set(symbol, entry);
+      }
+    } catch {
+      // An invalid saved comparison should not prevent the workspace from opening.
+    }
+    state.comparisonSaved = state.comparison.size > 0;
+    renderComparisonSummary();
+  }
+
+  function updateComparison() {
+    if (!state.comparison.size) state.comparisonSaved = false;
+    if (state.comparisonSaved) {
+      localStorage.setItem(comparisonStorageKey(), JSON.stringify([...state.comparison]));
+    } else {
+      localStorage.removeItem(comparisonStorageKey());
+    }
+    renderComparisonSummary();
+  }
+
+  function renderComparisonSummary() {
     const entries = [...state.comparison.values()];
-    $("comparison-home").classList.toggle("hidden", !entries.length);
+    $("comparison-row").classList.toggle("hidden", !entries.length);
     $("comparison-count").textContent = entries.length;
     $("comparison-tickers").textContent = entries.map(({ ticker }) => ticker).join(", ");
-    $("comparison-title").innerHTML = entries.map(({ ticker, color }) =>
-      `<span style="color:${color}">${escapeHtml(ticker)}</span>`
-    ).join(", ");
+    $("comparison-title").textContent = entries.map(({ name }) => Array.from(name).slice(0, 10).join("").trimEnd()).join(", ");
+    $("comparison-badges").innerHTML = entries.map(({ ticker, color }) =>
+      `<span class="ticker-label" style="--ticker-color:${escapeHtml(color)}">${escapeHtml(ticker)}</span>`
+    ).join("");
+    const star = $("comparison-star");
+    star.classList.toggle("active", state.comparisonSaved);
+    star.setAttribute("aria-pressed", String(state.comparisonSaved));
+    star.title = state.comparisonSaved ? "Unsave comparison" : "Save comparison";
     renderCompareButton();
   }
 
@@ -2165,13 +2208,7 @@
     $("comparison-positions").innerHTML = [...state.comparison].map(([symbol, { ticker }]) => {
       const ctx = state.contextCache.get(symbol);
       if (!ctx?.position) return "";
-      return `<section class="position-section">
-        <div class="section-bar">
-          <h2>$${escapeHtml(ticker)} · Your position</h2>
-          <span class="section-meta">${ctx.position.period ? `Held ${escapeHtml(ctx.position.period)}` : ""}</span>
-        </div>
-        <div class="position-grid">${positionCells(ctx, false)}</div>
-      </section>`;
+      return `<section class="position-section">${positionCardContents(`$${ticker} · Your position`, ctx)}</section>`;
     }).join("");
   }
 
@@ -2228,7 +2265,7 @@
         if (!info) return;
         const timeLabel = intraday ? formatLocalDateTime(info.time) : new Date(info.time).toISOString().slice(0, 10);
         const rows = info.values.map(({ ticker, color, value }) =>
-          `<div class="tt-row"><span style="color:${color}">${escapeHtml(ticker)}</span><strong>${formatSignedPct(value)}</strong></div>`
+          `<div class="tt-row"><span style="color:${escapeHtml(color)}">${escapeHtml(ticker)}</span><strong>${formatSignedPct(value)}</strong></div>`
         );
         tooltip.innerHTML = `<div class="tt-date">${timeLabel}</div>${rows.join("")}`;
         positionTooltip(tooltip, info);
@@ -2473,6 +2510,16 @@
       closeMobileSidebar();
       switchMainView("comparison");
     });
+    $("comparison-star").addEventListener("click", () => {
+      state.comparisonSaved = !state.comparisonSaved;
+      updateComparison();
+    });
+    $("comparison-dismiss").addEventListener("click", () => {
+      state.comparison.clear();
+      updateComparison();
+      if (state.activeSymbol) openTicker(state.activeSymbol);
+      else switchMainView("personal");
+    });
     $("broker-status").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("broker-status-mobile").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("account-btn").addEventListener("click", (event) => openPopover("account-popover", event.currentTarget, renderAccountPopover));
@@ -2576,7 +2623,10 @@
     $("ticker-watch-btn").addEventListener("click", () => {
       if (state.tickerData?.symbol) toggleWatchlist(state.tickerData.symbol);
     });
-    $("ticker-compare-btn").addEventListener("click", toggleComparison);
+    $("ticker-compare-btn").addEventListener("click", () => {
+      const chart = state.tickerData;
+      toggleComparison(state.activeSymbol, chart?.symbol, chart?.name);
+    });
     bindSegment("ticker-range-group", (btn) => {
       state.tickerRange = btn.dataset.trange;
       if (state.mainView === "comparison") loadComparisonView({ positions: false });
