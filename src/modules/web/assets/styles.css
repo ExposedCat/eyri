@@ -876,7 +876,15 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .fund-holding-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
 .fund-holding-bar > .negative { background: var(--red); }
 .fund-holding .weight-pct { white-space: nowrap; font-variant-numeric: tabular-nums; }
-#ticker-holdings-more { display: block; margin: 8px auto 0; }
+.fund-holdings-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+  gap: 6px;
+  margin-top: 8px;
+}
+.fund-holdings-actions .r-btn { background: var(--bg-hover); }
+.fund-holdings-actions .r-btn:hover { background: var(--bg-active); }
+.fund-holdings-actions .r-btn:first-child { color: var(--text); font-weight: 600; }
 
 .ribbon-track {
   position: relative;

@@ -291,7 +291,12 @@
             </div>
             <p id="ticker-holdings-status" class="subtle-note" role="status"></p>
             <ul id="ticker-holdings-list" class="fund-holdings" role="list"></ul>
-            <button id="ticker-holdings-more" class="r-btn hidden" type="button" aria-controls="ticker-holdings-list">Load more</button>
+            <div id="ticker-holdings-actions" class="fund-holdings-actions hidden">
+              <button class="r-btn" type="button" data-load-holdings="10" aria-controls="ticker-holdings-list">Load More</button>
+              <button class="r-btn" type="button" data-load-holdings="30" aria-controls="ticker-holdings-list" aria-label="Load 30 more holdings">+30</button>
+              <button class="r-btn" type="button" data-load-holdings="50" aria-controls="ticker-holdings-list" aria-label="Load 50 more holdings">+50</button>
+              <button class="r-btn" type="button" data-load-holdings="100" aria-controls="ticker-holdings-list" aria-label="Load 100 more holdings">+100</button>
+            </div>
           </section>
         </section>
       </main>

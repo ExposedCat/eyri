@@ -2078,19 +2078,18 @@
     const cached = state.tickerHoldings;
     if (cached?.symbol === symbol && cached.expiresAt > Date.now()) return;
 
-    const entry = { symbol, expiresAt: Infinity, holdings: [], complete: false, shown: 0 };
+    const entry = { symbol, expiresAt: Infinity, holdings: [], shown: 0 };
     state.tickerHoldings = entry;
     const status = $("ticker-holdings-status");
     $("ticker-holdings-count").textContent = "";
     $("ticker-holdings-list").replaceChildren();
-    $("ticker-holdings-more").classList.add("hidden");
+    $("ticker-holdings-actions").classList.add("hidden");
     status.classList.remove("hidden");
     status.textContent = "Loading holdings…";
     const data = await api(`/api/ticker/${encodeURIComponent(symbol)}/holdings`).catch(() => null);
     if (state.tickerHoldings !== entry) return;
     entry.expiresAt = Date.now() + (data ? 15 : 1) * 60_000;
     entry.holdings = data?.holdings ?? [];
-    entry.complete = data?.complete === true;
     if (!entry.holdings.length) {
       status.textContent = "Holdings data is unavailable.";
       return;
@@ -2100,10 +2099,10 @@
     showMoreTickerHoldings(entry);
   }
 
-  function showMoreTickerHoldings(entry) {
+  function showMoreTickerHoldings(entry, amount = HOLDINGS_PAGE_SIZE) {
     const { holdings, shown } = entry;
     const largest = Math.max(...holdings.map(({ weightPct }) => Math.abs(weightPct))) || 1;
-    const end = Math.min(shown + HOLDINGS_PAGE_SIZE, holdings.length);
+    const end = Math.min(shown + amount, holdings.length);
     const list = $("ticker-holdings-list");
     const compareIcon = $("ticker-compare-btn").querySelector("svg").outerHTML;
     list.insertAdjacentHTML("beforeend", holdings.slice(shown, end).map(({ symbol, name, weightPct }) => {
@@ -2125,9 +2124,8 @@
     }).join(""));
     list.querySelectorAll("[data-compare-holding]").forEach((button) => renderCompareButton(button, button.dataset.compareHolding));
     entry.shown = end;
-    const count = end < holdings.length ? `${end} of ${holdings.length}` : String(end);
-    $("ticker-holdings-count").textContent = entry.complete ? `${count} holdings` : `Top ${count} available`;
-    $("ticker-holdings-more").classList.toggle("hidden", end === holdings.length);
+    $("ticker-holdings-count").textContent = `${end}/${holdings.length}`;
+    $("ticker-holdings-actions").classList.toggle("hidden", end === holdings.length);
     if (shown) list.children[shown]?.querySelector("a")?.focus({ preventScroll: true });
   }
 
@@ -2664,7 +2662,10 @@
       openTicker(link.dataset.openHolding);
       stage.scrollTop = 0;
     });
-    $("ticker-holdings-more").addEventListener("click", () => showMoreTickerHoldings(state.tickerHoldings));
+    $("ticker-holdings-actions").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-load-holdings]");
+      if (button) showMoreTickerHoldings(state.tickerHoldings, Number(button.dataset.loadHoldings));
+    });
     bindSegment("ticker-range-group", (btn) => {
       state.tickerRange = btn.dataset.trange;
       if (state.mainView === "comparison") loadComparisonView({ positions: false });
