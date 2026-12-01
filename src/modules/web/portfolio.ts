@@ -3,7 +3,7 @@ import {
   fetchHistoricalUsdConversionRates,
   historicalUsdFactor,
 } from "../../utils/exchange_rates.ts";
-import { getUserBucket, getUserBuckets } from "../database/bucket.ts";
+import { getUserBucket, getUserBuckets, readBucketAssignments } from "../database/bucket.ts";
 import { getUserIntegrations } from "../database/integration.ts";
 import type { Database } from "../database/setup.ts";
 import { readUser } from "../database/user.ts";
@@ -11,9 +11,12 @@ import { describeIntegration } from "../integrations/description.ts";
 import type { IntegrationPortfolioPosition } from "../integrations/types.ts";
 import { fetchIntegratedIbkrStockQuotes } from "../integrations/ibkr/quotes.ts";
 import { conversionFactor } from "../integrations/usd.ts";
-import { defaultYahooSymbols } from "../market_data/symbols.ts";
+import { sharedYahooHistoryCache } from "../market_data/yahoo.ts";
 import { dayAfter } from "../market_data/history.ts";
-import { readYahooMapping } from "../market_data/mappings.ts";
+import { hasTrading212OrderHistory } from "../integrations/trading212/adapter.ts";
+import { readTrading212Sync, Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
+import { fetchTrading212Balance } from "../integrations/trading212/ledger.ts";
+import { isCfdAllocation } from "../tickers/cfd_history.ts";
 import { yahooOptionContract } from "../market_data/options.ts";
 import {
   type AllTimeDataset,
@@ -90,6 +93,7 @@ export type WebPersonalChartResponse = {
   points: PersonalChartPoint[];
   keyPoints: PersonalChartKeyPoints;
   cached?: boolean;
+  historySyncPending?: boolean;
   refreshing?: boolean;
   updatedAt?: string;
 };
@@ -253,7 +257,7 @@ export function clearUserPortfolioCaches(db: Database, userId: number, now = Dat
   if (!cache) return;
   const prefix = `${userId}:`;
   for (const [key, entry] of cache.views) {
-    if (key.startsWith(prefix) && now - entry.createdAt > 2_000) cache.views.delete(key);
+    if (key.startsWith(prefix) && !entry.inFlight && now - entry.createdAt > 2_000) cache.views.delete(key);
   }
   for (const [key, entry] of cache.datasets) {
     if (key.startsWith(prefix) && now - entry.createdAt > 2_000) cache.datasets.delete(key);
@@ -299,22 +303,16 @@ function getSharedPortfolioView(
   loader: typeof fetchPortfolioView = fetchPortfolioView,
   forceRefresh = false,
 ): Promise<PortfolioViewValue> {
-  // Custom test loaders bypass the shared cache unless using the default loader.
-  if (loader !== fetchPortfolioView) {
-    return loader(db, userId, bucketName, {
-      positions: true,
-      history: true,
-      displayHistory: true,
-      accountPerformance: true,
-      warrantQuotes: true,
-      dailyPnl: true,
-    });
-  }
+  const load = () => loader(db, userId, bucketName, {
+    positions: true, history: true, displayHistory: true, accountPerformance: true,
+    allowPartialTrading212History: true, warrantQuotes: true, dailyPnl: true,
+  });
+  if (loader !== fetchPortfolioView) return load();
   const cache = getDbCache(db).views;
   const key = `${userId}:${bucketName ?? ""}`;
   const now = Date.now();
   const existing = cache.get(key);
-  if (existing && (existing.expiresAt > now && (!forceRefresh || now - existing.createdAt <= 2_000))) {
+  if (existing && (existing.inFlight || existing.expiresAt > now && (!forceRefresh || now - existing.createdAt <= 2_000))) {
     // While a refresh is still in flight, answer with the last good view instead of waiting on brokers.
     if (!forceRefresh && existing.inFlight && existing.settled && now - existing.settled.at <= VIEW_STALE_MAX_MS) {
       return Promise.resolve(existing.settled.value);
@@ -323,14 +321,7 @@ function getSharedPortfolioView(
   }
   const previous = existing?.settled;
   const entry: ViewCacheEntry = { createdAt: now, expiresAt: now + VIEW_CACHE_TTL_MS, promise: null!, settled: previous, inFlight: true };
-  entry.promise = loader(db, userId, bucketName, {
-    positions: true,
-    history: true,
-    displayHistory: true,
-    accountPerformance: true,
-    warrantQuotes: true,
-    dailyPnl: true,
-  }).then((value) => {
+  entry.promise = load().then((value) => {
     entry.settled = { at: Date.now(), value };
     entry.inFlight = false;
     return value;
@@ -468,25 +459,6 @@ function positionChartSymbol(position: IntegrationPortfolioPosition) {
   return "conId" in position && typeof position.conId === "number" ? `CONID:${position.conId}` : null;
 }
 
-function guessYahooSymbol(
-  db: Database,
-  ticker: string,
-  nativeCurrency: string,
-  hint?: { yahooSymbol?: string; exchange?: string },
-): string {
-  const mapped = readYahooMapping(db, ticker);
-  if (mapped) return mapped;
-  const opt = yahooOptionContract(ticker);
-  if (opt) return opt.symbol;
-  const candidates = defaultYahooSymbols({
-    ticker,
-    currency: nativeCurrency,
-    yahooSymbol: hint?.yahooSymbol,
-    exchange: hint?.exchange,
-  });
-  return candidates[0] ?? ticker.trim().toUpperCase().replace(/\.US$/, "");
-}
-
 export async function loadWebOverview(
   db: Database,
   userId: number,
@@ -511,7 +483,8 @@ export async function loadWebOverview(
     share: bucket.share,
     included: bucket.included,
   }));
-  const integrations = getUserIntegrations(db, userId).map((integration) => ({
+  const accounts = getUserIntegrations(db, userId);
+  const integrations = accounts.map((integration) => ({
     id: integration.id,
     kind: integration.kind,
     description: describeIntegration(integration),
@@ -546,16 +519,30 @@ export async function loadWebOverview(
     };
   }
 
-  // Fetch portfolio view ONCE (shared & coalesced with /api/portfolio/chart!)
-  // instead of hitting IBKR/T212/F24 9 separate times in parallel.
+  // The overview and chart share the same full history request.
   const baseLoader = options.runtime?.view ?? fetchPortfolioView;
-  const sharedView = await getSharedPortfolioView(
+  const fullView = getSharedPortfolioView(
     db,
     userId,
     bucketName,
     baseLoader,
     Boolean(options.refresh),
   );
+  const ownTrading212 = bucketName === null && accounts.length > 0 && accounts.every(i => i.kind === "t212") &&
+    !buckets.some(b => b.included && b.ownerUserId !== userId);
+  const assignedBuckets = ownTrading212 ? new Set(readBucketAssignments(db, userId).values()) : new Set<string>();
+  const wholeTrading212 = ownTrading212 && [...assignedBuckets].every(name =>
+    buckets.some(b => b.ownerUserId === userId && b.name === name && b.included));
+  // A first order import can span many rate-limited pages. Both views share the in-flight
+  // broker positions request. Only an unallocated portfolio can render without its orders.
+  const coldOrders = wholeTrading212 && assignedBuckets.size === 0 &&
+    accounts.some(i => !hasTrading212OrderHistory(db, i.id)) &&
+    accounts.every(i => readTrading212Sync(db, i.id, "orders").last !== "error");
+  const complete = fullView.then(view => ({ view, importing: false }));
+  const { view: sharedView, importing } = coldOrders
+    ? await Promise.race([complete, baseLoader(db, userId, null, { positions: true, dailyPnl: true })
+      .then(view => ({ view, importing: true }))])
+    : await complete;
   const cachedFetch = createCachedFxFetch(db, options.runtime?.request ?? fetch);
   const fastRuntime: ReportRuntime = {
     view: () => Promise.resolve(sharedView),
@@ -570,20 +557,30 @@ export async function loadWebOverview(
     ...(filter ? { filter } : {}),
   };
 
+  const pending = importing || Boolean(sharedView.exportPending);
+  const historyUnavailable = pending || Boolean(sharedView.fundingErrors?.length);
+  // Whole-account balances come directly from T212 while its historical ledger is preparing.
+  const liveWorth = async () => {
+    if (!wholeTrading212 || sharedView.positions.some(isCfdAllocation)) return null;
+    const balances = await Promise.all(accounts.map(fetchTrading212Balance));
+    const rates = await fetchConversionRates(balances.map(b => b.currency), currency, cachedFetch);
+    const total = (key: "cash" | "totalValue") => balances.reduce((sum, b) => sum + b[key] * conversionFactor(b.currency, rates), 0);
+    return { cash: total("cash"), total: { value: total("totalValue") } };
+  };
   const settled = await Promise.allSettled([
-    runReport(db, "worth", reportArgs, fastRuntime),
+    historyUnavailable && !filter ? liveWorth() : runReport(db, "worth", reportArgs, fastRuntime),
     runReport(db, "dpnl", reportArgs, fastRuntime),
     runReport(db, "perf", reportArgs, fastRuntime),
-    runReport(db, "alltime", reportArgs, fastRuntime),
+    (importing || historyUnavailable && !filter) ? null : runReport(db, "alltime", reportArgs, fastRuntime),
     runReport(db, "stocks", reportArgs, fastRuntime),
     runReport(db, "options", reportArgs, fastRuntime),
     runReport(db, "portfolio", reportArgs, fastRuntime),
-    runReport(db, "sold", reportArgs, fastRuntime),
-    runReport(db, "history", reportArgs, fastRuntime),
+    importing ? null : runReport(db, "sold", reportArgs, fastRuntime),
+    importing ? null : runReport(db, "history", reportArgs, fastRuntime),
     runReport(db, "rsu", { userId }, fastRuntime),
   ]);
 
-  const errors: string[] = [];
+  const errors: string[] = [...(sharedView.fundingErrors ?? [])];
   const unwrap = <T>(index: number, label: string): T | null => {
     const res = settled[index];
     if (res.status === "fulfilled") return res.value as T;
@@ -675,19 +672,8 @@ export async function loadWebOverview(
     0,
   );
 
-  const nativeByTicker = new Map<
-    string,
-    { currency: string; yahooSymbol?: string; exchange?: string; chartSymbol: string | null }
-  >();
-  for (const pos of sharedView.positions) {
-    nativeByTicker.set(pos.ticker.trim().toUpperCase(), {
-      currency: pos.currency || "USD",
-      yahooSymbol: pos.yahooSymbol,
-      exchange: pos.exchange,
-      chartSymbol: positionChartSymbol(pos),
-    });
-  }
-
+  const nativeByTicker = new Map(sharedView.positions.map(p => [p.ticker.trim().toUpperCase(), p]));
+  const market = sharedYahooHistoryCache(db);
   const lotsByTicker = openPositionLots(sharedView.orders);
   const holdings = combinedHoldings
     .map((item) => {
@@ -699,19 +685,14 @@ export async function loadWebOverview(
           ? (Math.abs(item.value) / totalHoldingsValue) * 100
           : null);
       const { displayTicker, optionMeta } = formatOptionDisplay(item.ticker);
-      const yahooSymbol = guessYahooSymbol(
-        db,
-        item.ticker,
-        nativeInfo?.currency ?? "USD",
-        nativeInfo,
-      );
+      const yahooSymbol = market.portfolioSymbol(nativeInfo ?? { ticker: item.ticker, currency: "USD" });
       return {
         ticker: item.ticker,
         displayTicker,
         label: labelOf(item.ticker),
         optionMeta,
         yahooSymbol,
-        chartSymbol: nativeInfo?.chartSymbol ?? optionMeta?.occSymbol ?? yahooSymbol,
+        chartSymbol: (nativeInfo && positionChartSymbol(nativeInfo)) ?? optionMeta?.occSymbol ?? yahooSymbol,
         assetType: item.assetType,
         amount: item.amount ?? null,
         averagePrice: item.averagePrice ?? null,
@@ -743,6 +724,8 @@ export async function loadWebOverview(
     bucketName,
     filter: filter ?? "all",
     hasIntegrations: true,
+    historySyncPending: pending,
+    importingOrders: importing,
     buckets,
     integrations,
     watchlist: labeledWatchlist(),
@@ -912,6 +895,8 @@ export async function loadWebPersonalChart(
       viewLoader,
       forceViewRefresh,
     );
+    if (rawView.fundingErrors?.length) throw new Error(rawView.fundingErrors.join("\n"));
+    if (rawView.exportPending) throw new Trading212ExportPending();
     const matches = filter === "stocks"
       ? isStockPosition
       : filter === "options"
@@ -940,6 +925,13 @@ export async function loadWebPersonalChart(
     return built;
   };
 
+  const chartLoadError = (error: unknown) => {
+    if (error instanceof Trading212ExportPending) {
+      return { ...emptyChart(["Trading 212 is preparing your cash and trade history."]), historySyncPending: true };
+    }
+    if (error instanceof EmptyChartSelection) return emptyChart([]);
+    throw error;
+  };
   let dataset: AllTimeDataset;
   let cached = false;
   let refreshing = false;
@@ -947,7 +939,7 @@ export async function loadWebPersonalChart(
 
   const cachedEntry = useCache ? datasetCache.get(datasetKey) : undefined;
   if (cachedEntry && cachedEntry.expiresAt > now && (!options.refresh || now - cachedEntry.createdAt <= 2_000)) {
-    dataset = await cachedEntry.promise;
+    try { dataset = await cachedEntry.promise; } catch (error) { return chartLoadError(error); }
     cached = true;
     updatedAt = new Date(cachedEntry.createdAt).toISOString();
   } else {
@@ -1007,8 +999,7 @@ export async function loadWebPersonalChart(
       try {
         dataset = await buildPromise;
       } catch (error) {
-        if (error instanceof EmptyChartSelection) return emptyChart([]);
-        throw error;
+        return chartLoadError(error);
       }
       updatedAt = new Date().toISOString();
     }
@@ -1248,26 +1239,22 @@ async function computeUserTickerContext(
   if (!user || !hasPortfolioViewIntegrations(db, userId, null)) return null;
   const currency = user.currency ?? "USD";
 
-  let linkedTicker: string | undefined;
-  const matchesSymbol = (ticker: string) => {
-    const norm = ticker.trim().toUpperCase();
-    if (norm === symbol || norm === linkedTicker) return true;
-    const mapped = readYahooMapping(db, norm)?.toUpperCase();
-    if (mapped && mapped === symbol) return true;
-    if (yahooOptionContract(norm)?.symbol === symbol) return true;
-    const base = symbol.split(".")[0];
-    if (norm === base && symbol.includes(".")) return true;
-    return false;
-  };
-
+  const market = sharedYahooHistoryCache(db);
   const loadView = runtime?.view ?? fetchPortfolioView;
   const [viewResult, historyResult] = await Promise.allSettled([
     getSharedPortfolioView(db, userId, null, loadView),
     loadView(db, userId, null, { positions: false, displayHistory: true }),
   ]);
+  const linked = new Set<string>();
   if (viewResult.status === "fulfilled") {
-    linkedTicker = viewResult.value.positions.find((item) => positionChartSymbol(item) === symbol)?.ticker.trim().toUpperCase();
+    for (const p of viewResult.value.positions) {
+      if (p.ticker.trim().toUpperCase() === symbol || positionChartSymbol(p) === symbol ||
+        yahooOptionContract(p.ticker)?.symbol === symbol || market.portfolioSymbol(p) === symbol) {
+        linked.add(p.ticker.trim().toUpperCase());
+      }
+    }
   }
+  const matchesSymbol = (ticker: string) => linked.has(ticker.trim().toUpperCase()) || ticker.trim().toUpperCase() === symbol;
   const position = viewResult.status === "fulfilled"
     ? await findTickerPosition(db, userId, viewResult.value, matchesSymbol, runtime)
     : null;
@@ -1277,8 +1264,14 @@ async function computeUserTickerContext(
     : viewResult.status === "fulfilled"
     ? viewResult.value.orders
     : [];
+  const orderSymbols = new Map<string, string>();
+  const matchesOrder = (order: typeof orders[number]) => {
+    if (matchesSymbol(order.ticker) || yahooOptionContract(order.ticker)?.symbol === symbol) return true;
+    if (!orderSymbols.has(order.ticker)) orderSymbols.set(order.ticker, market.portfolioSymbol(order));
+    return orderSymbols.get(order.ticker) === symbol;
+  };
   const trades: UserTickerTrade[] = orders
-    .filter((order) => order.quantity && matchesSymbol(order.ticker))
+    .filter((order) => order.quantity && matchesOrder(order))
     .map((order) => ({
       date: order.date.toISOString().slice(0, 10),
       side: order.quantity > 0 ? "buy" as const : "sell" as const,

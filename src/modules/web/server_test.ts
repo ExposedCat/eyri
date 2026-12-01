@@ -286,7 +286,28 @@ Deno.test("FORCE_USER authenticates local dev requests without Telegram OAuth", 
   const overviewJson = await overviewRes.json();
   assertEquals(overviewJson.currency, "USD");
 
-  // Broker status lists only the user's IBKR gateways; restart rejects unknown hosts.
+  const brokerStatus = async () => (await (await handler(new Request("http://127.0.0.1:3000/api/brokers/status"))).json()).brokers;
+  assertEquals(await brokerStatus(), []);
+  db.exec("INSERT INTO users (user_id) VALUES (123)");
+  db.exec("INSERT INTO integrations (user_id, kind, credentials_json) VALUES (77777, 't212', '{}'), (123, 't212', '{}')");
+  const [t212] = await brokerStatus();
+  assertEquals((await brokerStatus()).length, 1);
+  assertEquals(t212.kind, "t212");
+  assertEquals(t212.state, "unknown");
+  db.exec(`CREATE TABLE trading212_ledger_exports (integration_id INTEGER, time_to TEXT, fetched_at REAL);
+    CREATE TABLE trading212_ledger_requests (integration_id INTEGER);
+    CREATE TABLE trading212_history_sync (integration_id INTEGER, synced_at REAL);
+    CREATE TABLE trading212_transaction_sync (integration_id INTEGER, synced_at REAL)`);
+  db.prepare("INSERT INTO trading212_ledger_requests VALUES (?)").run(t212.integrationId);
+  assertEquals((await brokerStatus())[0].state, "recovering");
+  db.exec("DELETE FROM trading212_ledger_requests");
+  for (const table of ["trading212_history_sync", "trading212_transaction_sync"]) {
+    db.prepare(`INSERT INTO ${table} VALUES (?, ?)`).run(t212.integrationId, Date.now());
+  }
+  db.prepare("INSERT INTO trading212_ledger_exports VALUES (?, ?, ?)").run(t212.integrationId, "2026-01-02", Date.now());
+  assertEquals((await brokerStatus())[0].state, "ready");
+
+  // A mixed account keeps its IBKR gateway controls.
   db.prepare("INSERT INTO integrations (user_id, kind, credentials_json) VALUES (?, ?, ?)").run(
     77777,
     "ibkr",

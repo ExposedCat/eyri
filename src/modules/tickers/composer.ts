@@ -1,3 +1,4 @@
+import { sharedYahooHistoryCache } from "../market_data/yahoo.ts";
 import { Composer, InputFile } from "grammy";
 import { fetchConversionRates } from "../../utils/exchange_rates.ts";
 import { UserFacingError } from "../../utils/user_error.ts";
@@ -339,7 +340,8 @@ async function moveStocksToBucket(
     return;
   }
   const orders = await fetchAllocatedOrders(ctx, userId);
-  const tickers = matchOrderTickers(orders, tickerInput);
+  const market = sharedYahooHistoryCache(ctx.db);
+  const tickers = matchOrderTickers(orders, tickerInput, order => market.portfolioSymbol(order));
   if (tickers.length !== 1) {
     await ctx.reply(
       tickers.length

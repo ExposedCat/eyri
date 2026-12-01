@@ -157,6 +157,43 @@ export async function fetchYahooHistory(
   };
 }
 
+function yahooListing(db: Database, instrument: HistoricalInstrument) {
+  const globalMapping = readYahooMapping(db, instrument.ticker);
+  const configured = JSON.parse(Deno.env.get("EYRI_YAHOO_SYMBOLS") ?? "{}");
+  const overrideKey =
+    `${instrument.ticker.trim().toUpperCase()}:${instrument.currency.trim().toUpperCase()}`;
+  const override = configured[overrideKey];
+  if (
+    !globalMapping && override !== undefined &&
+    (typeof override !== "string" || !override.trim())
+  ) {
+    throw new Error(
+      `Invalid EYRI_YAHOO_SYMBOLS override for ${overrideKey}.`,
+    );
+  }
+  const explicit = globalMapping ??
+    (typeof override === "string"
+      ? override.trim().toUpperCase()
+      : undefined);
+  const sourceKey = JSON.stringify([
+    instrument.ticker.toUpperCase(),
+    instrument.currency.toUpperCase(),
+    instrument.isin ?? "",
+    instrument.yahooSymbol ?? "",
+    ...(instrument.exchange ? ["exchange", instrument.exchange.toUpperCase()] : []),
+    // Changing a global override must select its own cached resolution.
+    ...(globalMapping
+      ? ["global", globalMapping]
+      : explicit
+      ? ["configured", explicit]
+      : []),
+  ]);
+  const cached = db.prepare(
+    "SELECT symbol FROM yahoo_symbols WHERE source_key = ?",
+  ).get(sourceKey) as { symbol: string } | undefined;
+  return { explicit, sourceKey, cached };
+}
+
 export class YahooHistoryCache {
   private pending = new Map<string, Promise<PriceHistory>>();
   private queues = new Map<string, Promise<unknown>>();
@@ -171,6 +208,14 @@ export class YahooHistoryCache {
     ensureMarketDataSchema(db);
   }
 
+  // Use the listing selected by historical reports when opening a holding or matching bot input.
+  portfolioSymbol(instrument: HistoricalInstrument) {
+    const { explicit, cached } = yahooListing(this.db, instrument);
+    const symbol = explicit ?? cached?.symbol;
+    if (symbol) return symbol.startsWith(DATABENTO_PREFIX) ? symbol.slice(DATABENTO_PREFIX.length) : symbol;
+    return defaultYahooSymbols(instrument)[0] ?? instrument.ticker.trim().toUpperCase();
+  }
+
   async resolve(
     instrument: HistoricalInstrument,
     requiredDate?: string,
@@ -178,39 +223,7 @@ export class YahooHistoryCache {
     allowPartial = false,
   ): Promise<string> {
     const sourceOption = yahooOptionContract(instrument.ticker);
-    const globalMapping = readYahooMapping(this.db, instrument.ticker);
-    const configured = JSON.parse(Deno.env.get("EYRI_YAHOO_SYMBOLS") ?? "{}");
-    const overrideKey =
-      `${instrument.ticker.trim().toUpperCase()}:${instrument.currency.trim().toUpperCase()}`;
-    const override = configured[overrideKey];
-    if (
-      !globalMapping && override !== undefined &&
-      (typeof override !== "string" || !override.trim())
-    ) {
-      throw new Error(
-        `Invalid EYRI_YAHOO_SYMBOLS override for ${overrideKey}.`,
-      );
-    }
-    const explicit = globalMapping ??
-      (typeof override === "string"
-        ? override.trim().toUpperCase()
-        : undefined);
-    const sourceKey = JSON.stringify([
-      instrument.ticker.toUpperCase(),
-      instrument.currency.toUpperCase(),
-      instrument.isin ?? "",
-      instrument.yahooSymbol ?? "",
-      ...(instrument.exchange ? ["exchange", instrument.exchange.toUpperCase()] : []),
-      // Changing a global override must select its own cached resolution.
-      ...(globalMapping
-        ? ["global", globalMapping]
-        : explicit
-        ? ["configured", explicit]
-        : []),
-    ]);
-    const cached = this.db.prepare(
-      "SELECT symbol FROM yahoo_symbols WHERE source_key = ?",
-    ).get(sourceKey) as { symbol: string } | undefined;
+    const { explicit, sourceKey, cached } = yahooListing(this.db, instrument);
     const partial = new Map<string, string>();
     const coversPurchase = async (symbol: string) => {
       if (!requiredDate) return true;

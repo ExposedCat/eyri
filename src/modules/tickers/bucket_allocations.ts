@@ -1,3 +1,4 @@
+import { defaultYahooSymbols } from "../market_data/symbols.ts";
 import type { IntegrationOrder } from "../integrations/types.ts";
 import {
   type BucketAllocations,
@@ -106,13 +107,25 @@ export function applyBucketAllocations(
 }
 
 // Resolves user input such as AAPL to the broker ticker (e.g. AAPL.US).
-export function matchOrderTickers(orders: IntegrationOrder[], input: string) {
+export function matchOrderTickers(
+  orders: IntegrationOrder[],
+  input: string,
+  marketSymbol = (order: IntegrationOrder) => defaultYahooSymbols(order)[0] ?? order.ticker,
+) {
   const wanted = input.trim().toUpperCase();
   const tickers = [...new Set(orders.map((order) => order.ticker))];
   const exact = tickers.filter((ticker) => ticker.toUpperCase() === wanted);
-  return exact.length > 0
-    ? exact
-    : tickers.filter((ticker) => ticker.toUpperCase().split(".")[0] === wanted);
+  if (exact.length) return exact;
+  const symbols = new Map<string, string>();
+  for (const order of orders) {
+    if (!symbols.has(order.ticker)) {
+      symbols.set(order.ticker, marketSymbol(order));
+    }
+  }
+  const listed = tickers.filter(ticker => symbols.get(ticker) === wanted);
+  if (listed.length) return listed;
+  return tickers.filter(ticker => ticker.toUpperCase().split(".")[0] === wanted ||
+    symbols.get(ticker)?.split(".")[0] === wanted);
 }
 
 // Open portfolio (unbucketed) purchase quantity of a ticker per transaction,

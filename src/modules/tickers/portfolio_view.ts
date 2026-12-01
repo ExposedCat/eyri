@@ -7,7 +7,7 @@ import {
   readBucketAssignments,
 } from "../database/bucket.ts";
 import { applyBucketAllocations, scaleOrder } from "./bucket_allocations.ts";
-import { hasUserIntegrations } from "../database/integration.ts";
+import { getUserIntegrations, hasUserIntegrations } from "../database/integration.ts";
 import {
   fetchIntegratedAccountPerformances,
   fetchIntegratedHistoryOrders,
@@ -26,6 +26,7 @@ import type { AccountPerformanceOptions, IntegrationAccountPerformance, Integrat
 import { adjustOrderForCorporateActions } from "../market_data/corporate_actions.ts";
 import { buildBucketCashAccounts, excludeBucketCapital } from "./bucket_funding.ts";
 import { userErrorMessage } from "../../utils/user_error.ts";
+import { isTrading212ExportPending } from "../integrations/trading212/sync_status.ts";
 import { reconcileHistory } from "./history_reconciliation.ts";
 import { fillMissingDailyPnl } from "../market_data/daily_pnl.ts";
 import { sharedYahooHistoryCache } from "../market_data/yahoo.ts";
@@ -110,6 +111,7 @@ export function hasPortfolioViewIntegrations(
 }
 
 type Options = {
+  allowPartialTrading212History?: boolean;
   refreshHistory?: boolean;
   recentHistory?: boolean;
   // Chart replay retries the entire view + calculation together.
@@ -235,15 +237,20 @@ async function loadPortfolioView(
           };
         });
         let accountPerformances: IntegrationAccountPerformance[] = [];
+        let exportPending = false;
         const fundingErrors: string[] = [];
         if (options.accountPerformance && names.has(null) && fetchers.accounts) {
           try {
             accountPerformances = await fetchers.accounts(db, ownerId, livePositions, sourceOrders, options.accountPerformanceOptions, options.gatewayRecovery);
           } catch (error) {
-            if (options.accountPerformanceOptions?.purpose !== "benchmark") throw error;
-            const reference = crypto.randomUUID().slice(0, 8);
-            console.error(`Benchmark funding fetch failed (${reference}):`, error);
-            fundingErrors.push(userErrorMessage(error, reference));
+            if (options.allowPartialTrading212History && isTrading212ExportPending(error)) {
+              exportPending = true;
+            } else if (options.accountPerformanceOptions?.purpose === "benchmark" ||
+              options.allowPartialTrading212History && getUserIntegrations(db, ownerId).every(i => i.kind === "t212")) {
+              const reference = crypto.randomUUID().slice(0, 8);
+              console.error(`Account funding fetch failed (${reference}):`, error);
+              fundingErrors.push(userErrorMessage(error, reference));
+            } else throw error;
           }
         }
         if (options.accountPerformance && names.has(null) && !wholeAccount && accountPerformances.length) {
@@ -304,6 +311,7 @@ async function loadPortfolioView(
           transactionBuckets,
           accountPerformances,
           fundingErrors,
+          exportPending,
         };
       },
     ),
@@ -323,6 +331,7 @@ async function loadPortfolioView(
     accountPerformances: results.flatMap((result) =>
       result.accountPerformances
     ),
+    ...(results.some(result => result.exportPending) ? { exportPending: true } : {}),
     ...(fundingErrors.length ? { fundingErrors } : {}),
     historyOrders: filterHistoryOrdersByBucket(
       orders,

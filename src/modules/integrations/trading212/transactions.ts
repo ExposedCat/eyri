@@ -1,3 +1,4 @@
+import { trackTrading212Sync } from "./sync_status.ts";
 import type { Database } from "../../database/setup.ts";
 import type { Integration } from "../../database/integration.ts";
 import type { IntegrationCashTransaction } from "../types.ts";
@@ -125,7 +126,7 @@ export function fetchTrading212CashHistory(
   }
   const existing = requests.get(integration.id);
   if (existing) return existing;
-  const request = sync(database, integration).finally(() =>
+  const request = trackTrading212Sync(database, integration.id, "cash", sync(database, integration)).finally(() =>
     requests!.delete(integration.id)
   );
   requests.set(integration.id, request);

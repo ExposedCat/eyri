@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { getAllIntegrations, type Integration } from "../database/integration.ts";
 import type { Database } from "../database/setup.ts";
+import { readTrading212Sync } from "../integrations/trading212/sync_status.ts";
 import { probeIntegration } from "../integrations/service.ts";
 import { getIbkrHostPort, parseIbkrCredentials } from "../integrations/ibkr/credentials.ts";
 import { gatewayMonitor, type GatewayHealth } from "../integrations/ibkr/gateway.ts";
@@ -152,22 +153,40 @@ function ibkrSyncChecks(database: Database, integration: Integration, now: numbe
   return checks;
 }
 
-function trading212SyncChecks(database: Database, integration: Integration): Check[] {
+export function trading212SyncChecks(database: Database, integration: Integration): Check[] {
   const checks: Check[] = [];
-  for (const [table, name] of [["trading212_history_sync", "Order history"], ["trading212_transaction_sync", "Cash history"]]) {
-    const row = hasTable(database, table) ? database.prepare(`SELECT CAST(synced_at AS REAL) AS synced FROM ${table} WHERE integration_id=?`).get(integration.id) as { synced: number } | undefined : undefined;
-    checks.push({ name, state: row ? "ok" : "unknown", ...(row ? { lastSuccess: row.synced } : { message: "Not cached yet" }) });
+  for (const [kind, table, name] of [
+    ["orders", "trading212_history_sync", "Order history"],
+    ["cash", "trading212_transaction_sync", "Cash history"],
+  ] as const) {
+    const row = hasTable(database, table) ? database.prepare(`SELECT CAST(synced_at AS REAL) AS synced FROM ${table} WHERE integration_id=?`)
+      .get(integration.id) as { synced: number } | undefined : undefined;
+    const sync = readTrading212Sync(database, integration.id, kind);
+    const check: Check = row ? { name, state: "ok", lastSuccess: row.synced } : { name, state: "unknown", message: "Not cached yet" };
+    if (sync.running) Object.assign(check, { state: "pending", message: "Importing history" });
+    else if (sync.last === "error") Object.assign(check, { state: "error", message: "Import failed. Refresh to retry." });
+    checks.push(check);
   }
-  if (hasTable(database, "trading212_ledger_exports")) {
-    const row = database.prepare("SELECT MAX(time_to) AS through,MAX(CAST(fetched_at AS REAL)) AS fetched FROM trading212_ledger_exports WHERE integration_id=?").get(integration.id) as {
-      through: string | null; fetched: number | null;
-    };
-    const pending = hasTable(database, "trading212_ledger_requests")
-      ? database.prepare("SELECT COUNT(*) AS count FROM trading212_ledger_requests WHERE integration_id=?").get(integration.id)!.count as number : 0;
-    checks.push({ name: "Cash ledger exports", state: pending ? "pending" : row.through ? "ok" : "unknown",
-      message: `${row.through ? `Cached through ${row.through.slice(0, 10)}` : "Not cached yet"}${pending ? `; ${pending} export(s) pending` : ""}`,
-      ...(row.fetched ? { lastSuccess: row.fetched } : {}) });
+  const row = hasTable(database, "trading212_ledger_exports")
+    ? database.prepare("SELECT MAX(time_to) AS through, MAX(fetched_at) AS fetched FROM trading212_ledger_exports WHERE integration_id=?")
+      .get(integration.id) as { through: string | null; fetched: number | null } : undefined;
+  const queued = hasTable(database, "trading212_ledger_requests") &&
+    Boolean(database.prepare("SELECT 1 FROM trading212_ledger_requests WHERE integration_id=? LIMIT 1").get(integration.id));
+  const sync = readTrading212Sync(database, integration.id, "ledger");
+  const ledger: Check = { name: "Cash ledger exports", state: "unknown", message: "Awaiting first export" };
+  if (row?.through) {
+    ledger.state = "ok";
+    ledger.message = `Cached through ${row.through.slice(0, 10)}`;
+    ledger.lastSuccess = row.fetched ?? undefined;
   }
+  if (sync.last === "error" && !sync.running) {
+    ledger.state = "error";
+    ledger.message = "Last ledger sync failed. Refresh the portfolio to retry.";
+  } else if (queued || sync.running || sync.last === "pending") {
+    ledger.state = "pending";
+    ledger.message = queued ? "Trading 212 is preparing the cash and trade export." : "Syncing cash and trade history.";
+  }
+  checks.push(ledger);
   return checks;
 }
 

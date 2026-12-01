@@ -1,3 +1,4 @@
+import { trackTrading212Sync } from "./sync_status.ts";
 import type { Integration } from "../../database/integration.ts";
 import type { Database } from "../../database/setup.ts";
 import type {
@@ -249,6 +250,11 @@ const pendingCfd = new WeakMap<
   Map<number, Promise<IntegrationOrder[]>>
 >();
 
+export function hasTrading212OrderHistory(database: Database, integrationId: number) {
+  ensureHistorySchema(database);
+  return Boolean(database.prepare("SELECT 1 FROM trading212_history_sync WHERE integration_id = ?").get(integrationId));
+}
+
 function fetchCfdOrders(database: Database, integration: Integration) {
   let pending = pendingCfd.get(database);
   if (!pending) {
@@ -315,7 +321,8 @@ export const trading212Adapter: IntegrationAdapter = {
     ];
   },
   fetchOrderHistory(database, integration, options) {
-    if (options?.refresh) return Promise.all([syncHistory(database, integration, true), fetchCfdOrders(database, integration)])
+    const syncOrders = (refresh: boolean) => trackTrading212Sync(database, integration.id, "orders", syncHistory(database, integration, refresh));
+    if (options?.refresh) return Promise.all([syncOrders(true), fetchCfdOrders(database, integration)])
       .then(([orders, cfd]) => [...orders, ...cfd].sort((a, b) => +a.date - +b.date));
     let pending = pendingHistory.get(database);
     if (!pending) {
@@ -325,7 +332,7 @@ export const trading212Adapter: IntegrationAdapter = {
     const existing = pending.get(integration.id);
     if (existing) return existing;
     const request = Promise.all([
-      syncHistory(database, integration),
+      syncOrders(false),
       fetchCfdOrders(database, integration),
     ]).then(([orders, cfd]) =>
       [...orders, ...cfd].sort((a, b) => +a.date - +b.date)

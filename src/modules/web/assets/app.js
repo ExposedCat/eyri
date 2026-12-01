@@ -47,6 +47,7 @@
     panelFilter: "",
     brokers: [],
     brokerTimer: null,
+    historySyncTimer: null,
     overview: null,
     watchlistItems: [],
     snapshots: new Map(),
@@ -457,6 +458,7 @@
 
   async function signOut() {
     closePopovers();
+    clearTimeout(state.historySyncTimer);
     if (state.brokerTimer) clearTimeout(state.brokerTimer);
     await fetch("/api/auth/logout", {
       method: "POST",
@@ -567,10 +569,15 @@
   const BROKER_SEVERITY = { ready: 0, unknown: 1, recovering: 2, blocked: 3, unavailable: 3 };
 
   function brokerView(broker) {
+    if (broker.kind === "t212") {
+      const labels = { ready: "Synced", recovering: broker.checks.some(c => c.name === "Cash ledger exports" && c.state === "pending") ? "Preparing export" : "Syncing", blocked: "Sync failed", unknown: "Awaiting sync" };
+      return { ...broker, tone: broker.state, label: labels[broker.state], title: `Trading 212 #${broker.integrationId}` };
+    }
     const restarting = broker.restart && !broker.restart.done;
     return {
       ...broker,
       restarting,
+      title: state.brokers.length > 1 ? `IB Gateway · ${broker.host}` : "IB Gateway",
       tone: restarting ? "recovering" : broker.state,
       label: restarting ? "Restarting" : (BROKER_LABEL[broker.state] || broker.state),
       detail: restarting ? broker.restart.message : broker.message,
@@ -580,14 +587,21 @@
   function renderBrokerStatus() {
     const pill = $("broker-status");
     const brokers = state.brokers.map(brokerView);
-    pill.classList.toggle("hidden", !brokers.length);
+    const mobile = $("broker-status-mobile");
+    if (!brokers.length) {
+      pill.classList.add("hidden");
+      mobile.classList.add("hidden");
+      $("broker-popover").classList.add("hidden");
+      return;
+    }
     const worst = brokers.reduce((current, broker) =>
-      (BROKER_SEVERITY[broker.tone] ?? 1) > (BROKER_SEVERITY[current?.tone] ?? -1) ? broker : current, null);
-    const tone = worst?.tone ?? "unknown";
-    pill.className = `status-pill ${tone} ${brokers.length ? "" : "hidden"}`;
-    pill.innerHTML = `<span class="broker-dot"></span><b>IBKR</b>${tone === "ready" ? "" : `<span>${escapeHtml(worst.label)}</span>`}`;
-    pill.title = brokers.map((broker) => `${broker.host}: ${broker.label}`).join("\n");
-    $("broker-status-mobile").className = `status-dot-btn ${tone}`;
+      (BROKER_SEVERITY[broker.tone] ?? 1) > (BROKER_SEVERITY[current.tone] ?? 1) ? broker : current);
+    const t212 = worst.kind === "t212";
+    pill.className = `status-pill ${worst.tone}`;
+    pill.innerHTML = `<span class="broker-dot"></span><b>${t212 ? "T212" : "IBKR"}</b>${t212 || worst.tone !== "ready" ? `<span>${escapeHtml(worst.label)}</span>` : ""}`;
+    pill.title = brokers.map(broker => `${broker.title}: ${broker.label}`).join("\n");
+    mobile.className = `status-dot-btn ${worst.tone}`;
+    mobile.setAttribute("aria-label", pill.title);
     if (!$("broker-popover").classList.contains("hidden")) renderBrokerPopover();
   }
 
@@ -595,17 +609,20 @@
     const popover = $("broker-popover");
     popover.innerHTML = state.brokers.map(brokerView).map((broker) => `
       <div class="popover-title">
-        <span>IB Gateway${state.brokers.length > 1 ? ` · ${escapeHtml(broker.host)}` : ""}</span>
+        <span>${escapeHtml(broker.title)}</span>
         <span class="status-text ${escapeHtml(broker.tone)}"><span class="broker-dot"></span>${escapeHtml(broker.label)}</span>
       </div>
       ${broker.detail ? `<div class="popover-note">${escapeHtml(broker.detail)}</div>` : ""}
-      <button class="popover-item" type="button" data-host="${escapeHtml(broker.host)}" data-restarting="${broker.restarting ? "1" : ""}">
+      ${broker.kind === "t212" ? broker.checks.map(check => {
+        const detail = check.message || (check.lastSuccess ? new Date(check.lastSuccess).toLocaleString() : check.state);
+        return `<div class="popover-note">${escapeHtml(check.name)} · ${escapeHtml(detail)}</div>`;
+      }).join("") : `<button class="popover-item" type="button" data-host="${escapeHtml(broker.host)}" data-restarting="${broker.restarting ? "1" : ""}">
         ${broker.restarting ? "Force restart" : "Restart gateway"}
-      </button>`).join("");
+      </button>`}`).join("");
     popover.querySelectorAll("[data-host]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const host = btn.dataset.host;
-        const prompt = btn.dataset.restarting
+        const prompt = btn.dataset.restarting === "1"
           ? `IB Gateway ${host} is still restarting. Force a fresh restart? IBKR will ask for 2FA again.`
           : `Restart IB Gateway ${host}? IBKR will log in again.`;
         if (!confirm(prompt)) return;
@@ -780,7 +797,13 @@
       const current = new URLSearchParams();
       if (state.personalBucket) current.set("bucket", state.personalBucket);
       if (state.personalFilter !== "all") current.set("filter", state.personalFilter);
-      if (current.toString() === key) applyOverview(data);
+      if (current.toString() === key && state.user) {
+        applyOverview(data);
+        clearTimeout(state.historySyncTimer);
+        if (data.historySyncPending) {
+          state.historySyncTimer = setTimeout(() => refreshAll(true), 60_000);
+        }
+      }
     } catch (err) {
       $("personal-alert").textContent = err instanceof Error ? err.message : String(err);
       $("personal-alert").classList.remove("hidden");
@@ -1088,6 +1111,10 @@
     }
     const view = state.subViews[state.personalSection];
 
+    if (data.importingOrders && (view === "sold" || view === "history")) {
+      body.innerHTML = emptyView("Importing Trading 212 orders", "Your trades will appear here after the first sync.");
+      return;
+    }
     if (view === "holdings") {
       const rows = data.holdings || [];
       if (!rows.length) {
@@ -1395,7 +1422,7 @@
       clearCanvas("personal-chart-canvas");
       $("personal-chart-loader").classList.add("hidden");
       $("personal-chart-empty").innerHTML = emptyView(
-        worth ? "No net worth history yet" : "No history yet",
+        data.historySyncPending ? "Syncing Trading 212 history" : worth ? "No net worth history yet" : "No history yet",
         data.notes?.[0] ?? "This selection has no purchases to chart.",
       );
       $("personal-chart-empty").classList.remove("hidden");
@@ -1641,7 +1668,7 @@
           </div>`).join("");
         return;
       }
-      const brokerDown = state.brokers.some((broker) => broker.state !== "ready");
+      const brokerDown = state.brokers.some((broker) => broker.kind === "ibkr" && broker.state !== "ready");
       const emptyMsg = query
         ? "No matching tickers."
         : state.panelTab === "watchlist"

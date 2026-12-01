@@ -1394,3 +1394,26 @@ Deno.test("dpnl bought flags filter today's purchases and last N open purchases"
     db.close();
   }
 });
+
+Deno.test("bucket move accepts the London chart symbol of a Trading 212 purchase", async () => {
+  const db = new Database(":memory:");
+  const previous = globalThis.fetch;
+  try {
+    ensureSchema(db);
+    const h = harness(db);
+    await h.command("/bucket new Core");
+    createIntegration({ database: db, userId: 123456789, kind: "t212", credentials: { apiKey: "bucket-london", secretKey: "test" } });
+    globalThis.fetch = input => {
+      const orders = new URL(String(input)).pathname.endsWith("/orders");
+      return Promise.resolve(Response.json({ nextPagePath: null, items: orders ? [{
+        order: { side: "BUY", instrument: { ticker: "VODl_EQ", currency: "GBP" } },
+        fill: { id: 1, type: "TRADE", filledAt: "2025-03-01", quantity: 5, price: 10 },
+      }] : [] }));
+    };
+    await h.command("/bucket move Core VOD.L 2");
+    match(h.lastText(), /Moved 2 VODL_EQ to Core/);
+  } finally {
+    globalThis.fetch = previous;
+    db.close();
+  }
+});

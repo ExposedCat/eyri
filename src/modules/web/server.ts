@@ -1,3 +1,4 @@
+import { trading212SyncChecks } from "../status/service.ts";
 import type { Database } from "../database/setup.ts";
 import { getUserIntegrations, type Integration } from "../database/integration.ts";
 import { gatewayMonitor } from "../integrations/ibkr/gateway.ts";
@@ -530,6 +531,17 @@ export function createWebHttpHandler(
         }
 
         if (method === "GET" && pathname === "/api/brokers/status") {
+          const integrations = getUserIntegrations(db, userId);
+          if (!integrations.some(i => i.kind === "ibkr")) {
+            const brokers = integrations.filter(i => i.kind === "t212").map(integration => {
+              const checks = trading212SyncChecks(db, integration);
+              const state = checks.some(c => c.state === "error") ? "blocked"
+                : checks.some(c => c.state === "pending") ? "recovering"
+                : checks.every(c => c.state === "ok") ? "ready" : "unknown";
+              return { kind: "t212", integrationId: integration.id, state, checks };
+            });
+            return jsonResponse({ brokers }, { cacheControl: "no-store" });
+          }
           const brokers = await Promise.all(
             userIbkrGateways(userId).map(async ({ host }) => {
               const health = await gatewayMonitor.read(host);

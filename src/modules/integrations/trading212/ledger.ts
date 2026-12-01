@@ -1,3 +1,4 @@
+import { trackTrading212Sync, Trading212ExportPending } from "./sync_status.ts";
 import type { Database } from "../../database/setup.ts";
 import type { Integration } from "../../database/integration.ts";
 import type {
@@ -204,6 +205,26 @@ export type Trading212AccountSummary = {
   };
 };
 
+function trading212Balance(summary: Trading212AccountSummary) {
+  const currency = summary.currency;
+  const cash = summary.cash.availableToTrade + summary.cash.reservedForOrders +
+    summary.cash.inPies;
+  if (
+    !/^[A-Z]{3}$/.test(currency) ||
+    ![summary.totalValue, cash, summary.investments.currentValue].every(
+      Number.isFinite,
+    )
+  ) {
+    throw new Error("Invalid Trading 212 account summary");
+  }
+  return { currency, cash, totalValue: summary.totalValue };
+}
+
+export async function fetchTrading212Balance(integration: Integration) {
+  const client = getTrading212Client(parseTrading212Credentials(integration.credentials));
+  return trading212Balance(await client.get<Trading212AccountSummary>("/api/v0/equity/account/summary"));
+}
+
 export function reconcileTrading212Account(
   integrationId: number,
   rows: Row[],
@@ -219,17 +240,7 @@ export function reconcileTrading212Account(
       transactions.filter((t) => t.type === "TRANSFER").map((t) => t.reference),
     ),
   );
-  const currency = summary.currency;
-  const cash = summary.cash.availableToTrade + summary.cash.reservedForOrders +
-    summary.cash.inPies;
-  if (
-    !/^[A-Z]{3}$/.test(currency) ||
-    ![summary.totalValue, cash, summary.investments.currentValue].every(
-      Number.isFinite,
-    )
-  ) {
-    throw new Error("Invalid Trading 212 account summary");
-  }
+  const { currency, cash } = trading212Balance(summary);
   const contributions = (amounts: Record<string, number>) => {
     if (
       Object.entries(amounts).some(([c, v]) =>
@@ -407,9 +418,7 @@ async function fetchAccount(
     db.prepare(`INSERT INTO trading212_ledger_requests VALUES (?, ?, ?)
       ON CONFLICT(integration_id,time_from) DO UPDATE SET report_id=excluded.report_id`)
       .run(integration.id, timeFrom, created.reportId);
-    throw new Error(
-      "Trading 212 is preparing the complete cash-and-trade export. Retry this report in a minute.",
-    );
+    throw new Trading212ExportPending();
   };
   // Reports have a one-year maximum. Overlapping export rows are deduplicated
   // by stable event identity before any ledger totals are calculated.
@@ -444,6 +453,7 @@ async function fetchAccount(
       "SELECT report_id FROM trading212_ledger_requests WHERE integration_id = ? AND time_from = ?",
     ).get(integration.id, timeFrom) as { report_id: number } | undefined;
     const report = exports.filter((r) =>
+      (r.reportId === requested?.report_id || !["Failed", "Canceled"].includes(r.status)) &&
       +new Date(r.timeFrom) <= start &&
       (r.reportId === requested?.report_id ||
         +new Date(r.timeTo) >= end - 60_000) &&
@@ -463,9 +473,10 @@ async function fetchAccount(
           "Trading 212 cash-and-trade export failed. Retry to request a new export.",
         );
       }
-      throw new Error(
-        "Trading 212 is preparing the complete cash-and-trade export. Retry this report in a minute.",
-      );
+      if (requested?.report_id !== report.reportId) {
+        db.prepare("INSERT OR REPLACE INTO trading212_ledger_requests VALUES (?, ?, ?)").run(integration.id, timeFrom, report.reportId);
+      }
+      throw new Trading212ExportPending();
     }
     const link = new URL(report.downloadLink);
     if (link.protocol !== "https:" || link.username || link.password) {
@@ -530,7 +541,7 @@ export function fetchTrading212AccountPerformance(
   }
   const existing = requests.get(integration.id);
   if (existing) return existing;
-  const request = fetchAccount(db, integration, positions, orders).finally(() =>
+  const request = trackTrading212Sync(db, integration.id, "ledger", fetchAccount(db, integration, positions, orders)).finally(() =>
     requests!.delete(integration.id)
   );
   requests.set(integration.id, request);
