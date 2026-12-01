@@ -36,7 +36,7 @@
     currency: "USD",
     mainView: "personal",
     routing: false,
-    panelTab: "holdings",
+    panelTab: "watchlist",
     panelTabChosen: false,
     panelSort: "daily",
     panelFilter: "",
@@ -786,7 +786,7 @@
     $("unit-currency-btn").textContent = state.currency;
 
     if (!state.panelTabChosen) {
-      const tab = data.holdings?.length || !state.watchlistItems.length ? "holdings" : "watchlist";
+      const tab = state.watchlistItems.length || !data.holdings?.length ? "watchlist" : "holdings";
       state.panelTab = tab;
       document.querySelectorAll("#sidebar-tabs .seg-btn").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.panelTab === tab);
