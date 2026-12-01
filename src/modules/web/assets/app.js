@@ -5,8 +5,8 @@
     "#22d3ee", "#fb923c", "#a3e635", "#2dd4bf", "#a78bfa",
   ];
   const COMPARISON_PALETTE = [
-    "#367cce", "#c7489a", "#b46525", "#7869d5", "#00888c",
-    "#a86670", "#677f34", "#a253c8", "#3c83a3", "#ba6215",
+    "blue", "amber", "teal", "violet", "rose",
+    "lime", "orange", "cyan", "magenta", "slate",
   ];
   const CHEVRON = `<svg class="dd-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
   const OCC_PATTERN = /^([A-Z]{1,6})\d{6}[CP]\d{8}$/;
@@ -2107,14 +2107,17 @@
     const compareIcon = $("ticker-compare-btn").querySelector("svg").outerHTML;
     list.insertAdjacentHTML("beforeend", holdings.slice(shown, end).map(({ symbol, name, weightPct }) => {
       const ticker = escapeHtml(symbol);
-      const label = `<span class="rail-sym">${escapeHtml(name)}</span>
-        ${symbol && symbol !== name ? `<span class="rail-sub">${ticker}</span>` : ""}`;
+      const label = escapeHtml(name);
+      const showTicker = symbol && symbol !== name;
       return `<li class="fund-holding${symbol ? " clickable" : ""}">
-        <div class="fund-holding-name rail-sym-line">
+        <div class="fund-holding-name">
           ${symbol ? `
-            <a class="fund-holding-link" href="#/t/${encodeURIComponent(symbol)}" data-open-holding="${ticker}">${label}</a>
-            <button class="compare-btn" type="button" data-compare-holding="${ticker}" aria-label="Compare ${ticker}">${compareIcon}</button>
-          ` : `<span>${label}</span>`}
+            <div class="rail-sym-line">
+              <a class="fund-holding-link" href="#/t/${encodeURIComponent(symbol)}" data-open-holding="${ticker}"${showTicker ? ` aria-label="${label} (${ticker})"` : ""}><span class="rail-sym">${label}</span></a>
+              <button class="compare-btn" type="button" data-compare-holding="${ticker}" aria-label="Compare ${ticker}">${compareIcon}</button>
+            </div>
+          ` : `<span class="rail-sym">${label}</span>`}
+          ${showTicker ? `<span class="rail-sub">${ticker}</span>` : ""}
         </div>
         <span class="fund-holding-bar" aria-hidden="true">
           <span class="${weightPct < 0 ? "negative" : ""}" style="width:${Math.abs(weightPct) / largest * 100}%"></span>
@@ -2169,13 +2172,16 @@
     button.title = selected ? "Remove from comparison" : "Add to comparison";
   }
 
+  function nextComparisonColor() {
+    const used = new Set([...state.comparison.values()].map(({ color }) => color));
+    return COMPARISON_PALETTE.find((color) => !used.has(color))
+      ?? COMPARISON_PALETTE[state.comparison.size % COMPARISON_PALETTE.length];
+  }
+
   function toggleComparison(symbol, ticker, name) {
     if (!symbol || !ticker) return;
     if (!state.comparison.delete(symbol)) {
-      const used = new Set([...state.comparison.values()].map(({ color }) => color));
-      const available = COMPARISON_PALETTE.filter((color) => !used.has(color));
-      const color = available[Math.floor(Math.random() * available.length)] ?? `hsl(${Math.random() * 360} 65% 43%)`;
-      state.comparison.set(symbol, { ticker, name: name?.trim() || ticker, color });
+      state.comparison.set(symbol, { ticker, name: name?.trim() || ticker, color: nextComparisonColor() });
     }
     updateComparison();
   }
@@ -2187,8 +2193,9 @@
       const entries = JSON.parse(localStorage.getItem(comparisonStorageKey()) ?? "[]");
       for (const [symbol, entry] of entries) {
         if (typeof symbol !== "string" || typeof entry?.ticker !== "string" || typeof entry.name !== "string" ||
-          typeof entry.color !== "string" || !CSS.supports("color", entry.color)) continue;
-        state.comparison.set(symbol, entry);
+          typeof entry.color !== "string") continue;
+        const color = COMPARISON_PALETTE.includes(entry.color) ? entry.color : nextComparisonColor();
+        state.comparison.set(symbol, { ...entry, color });
       }
     } catch {
       // An invalid saved comparison should not prevent the workspace from opening.
@@ -2214,7 +2221,7 @@
     $("comparison-tickers").textContent = entries.map(({ ticker }) => ticker).join(", ");
     $("comparison-title").textContent = entries.map(({ name }) => Array.from(name).slice(0, 10).join("").trimEnd()).join(", ");
     $("comparison-badges").innerHTML = entries.map(({ ticker, color }) =>
-      `<span class="ticker-label" style="--ticker-color:${escapeHtml(color)}">${escapeHtml(ticker)}</span>`
+      `<span class="ticker-label" style="--ticker-color:var(--comparison-${color})">${escapeHtml(ticker)}</span>`
     ).join("");
     const star = $("comparison-star");
     star.classList.toggle("active", state.comparisonSaved);
@@ -2286,7 +2293,7 @@
         if (!info) return;
         const timeLabel = intraday ? formatLocalDateTime(info.time) : new Date(info.time).toISOString().slice(0, 10);
         const rows = info.values.map(({ ticker, color, value }) =>
-          `<div class="tt-row"><span style="color:${escapeHtml(color)}">${escapeHtml(ticker)}</span><strong>${formatSignedPct(value)}</strong></div>`
+          `<div class="tt-row"><span style="color:var(--comparison-${color})">${escapeHtml(ticker)}</span><strong>${formatSignedPct(value)}</strong></div>`
         );
         tooltip.innerHTML = `<div class="tt-date">${timeLabel}</div>${rows.join("")}`;
         positionTooltip(tooltip, info);

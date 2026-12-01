@@ -1,8 +1,5 @@
 window.EyriCharts = (() => {
-  const CALLOUT_FONT = "600 13px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
-  const AXIS_FONT = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-  const CSS = () => {
-    const s = getComputedStyle(document.documentElement);
+  const CSS = (s = getComputedStyle(document.documentElement)) => {
     const get = (name, fallback) => s.getPropertyValue(name).trim() || fallback;
     return {
       text: get("--text", "#f5f4f0"),
@@ -16,6 +13,8 @@ window.EyriCharts = (() => {
       accent: get("--accent", "#4d9bff"),
       amber: get("--amber", "#f5a623"),
       indigo: get("--indigo", "#8d97ff"),
+      axisFont: `${get("--font-weight-500")} ${get("--font-size-12")} ${get("--font-mono")}`,
+      calloutFont: `${get("--font-weight-600")} ${get("--font-size-13")} ${get("--font-sans")}`,
       isLight: document.documentElement.getAttribute("data-theme") === "light",
     };
   };
@@ -63,7 +62,7 @@ window.EyriCharts = (() => {
 
   function drawCallout(ctx, x, y, text, color, colors, align = "center", right = null) {
     ctx.save();
-    ctx.font = CALLOUT_FONT;
+    ctx.font = colors.calloutFont;
     const width = Math.round(ctx.measureText(text).width);
     const limit = right ?? ctx.canvas.getBoundingClientRect().width - 2;
     const preferred = align === "left" ? x : align === "right" ? x - width : x - width / 2;
@@ -249,7 +248,7 @@ window.EyriCharts = (() => {
       const colors = CSS();
       if (!points || points.length < 1) return;
 
-      ctx.font = AXIS_FONT;
+      ctx.font = colors.axisFont;
       const axisWidth = Math.max(...niceTicks(...yExtent(points, mode, kind), 4).map((tick) => ctx.measureText(formatY(tick)).width));
       const pad = { top: 30, right: Math.ceil(axisWidth) + 14, bottom: 30, left: 4 };
       const plotW = Math.max(40, width - pad.left - pad.right);
@@ -267,7 +266,7 @@ window.EyriCharts = (() => {
       const yFor = (v) => pad.top + ((maxY - v) / (maxY - minY)) * plotH;
 
       const ticks = niceTicks(minY, maxY, 4);
-      ctx.font = AXIS_FONT;
+      ctx.font = colors.axisFont;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       for (const tick of ticks) {
@@ -579,7 +578,7 @@ window.EyriCharts = (() => {
       const colors = CSS();
       if (!activeBars || activeBars.length < 1) return;
 
-      ctx.font = AXIS_FONT;
+      ctx.font = colors.axisFont;
       const axisWidth = Math.max(...activeBars.map((bar) => ctx.measureText(formatPrice(bar.high)).width));
       const pad = { top: 30, right: Math.ceil(axisWidth) + 16, bottom: 30, left: 4 };
       const plotW = Math.max(40, width - pad.left - pad.right);
@@ -640,7 +639,7 @@ window.EyriCharts = (() => {
       }
 
       const ticks = niceTicks(minP, maxP, 4);
-      ctx.font = AXIS_FONT;
+      ctx.font = colors.axisFont;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       for (const tick of ticks) {
@@ -877,11 +876,13 @@ window.EyriCharts = (() => {
 
     return (hoverX, _selection, devicePixels) => {
       const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
-      const colors = CSS();
+      const style = getComputedStyle(document.documentElement);
+      const colors = CSS(style);
+      const comparisonColor = (color) => style.getPropertyValue(`--comparison-${color}`).trim();
       const left = 4;
       const top = 24;
       const bottom = height - 30;
-      ctx.font = AXIS_FONT;
+      ctx.font = colors.axisFont;
       const axisWidth = Math.max(0, ...ticks.map(({ label }) => ctx.measureText(label).width));
       const right = width - axisWidth - 14;
       const plotWidth = right - left;
@@ -916,7 +917,7 @@ window.EyriCharts = (() => {
       ctx.lineWidth = 2;
       ctx.lineJoin = "round";
       for (const { color, points } of series) {
-        ctx.strokeStyle = color;
+        ctx.strokeStyle = comparisonColor(color);
         ctx.beginPath();
         const first = points[0];
         ctx.moveTo(xFor(indices.get(first.time)), yFor(first.value));
@@ -946,7 +947,7 @@ window.EyriCharts = (() => {
       ctx.restore();
 
       for (const { color, value } of values) {
-        ctx.fillStyle = color;
+        ctx.fillStyle = comparisonColor(color);
         ctx.beginPath();
         ctx.arc(x, yFor(value), 4, 0, Math.PI * 2);
         ctx.fill();
