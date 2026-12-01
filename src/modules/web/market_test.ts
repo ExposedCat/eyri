@@ -3,6 +3,7 @@ import {
   clearMarketCaches,
   computeMarketSession,
   fetchTickerChart,
+  instrumentName,
   searchTickers,
 } from "./market.ts";
 import {
@@ -212,4 +213,12 @@ Deno.test("IBKR tradingHours / liquidHours parser handles Black Friday early clo
   });
   assertEquals(closedRes.status.state, "CLOSED");
   assertEquals(closedRes.status.nextRegularOpenAt, Date.UTC(2026, 10, 30, 14, 30, 0));
+});
+
+Deno.test("instrument names prefer the long name without a fund's share class", () => {
+  assertEquals(instrumentName("State Street SPDR S&P 500 UCITS ETF USD Accumulation UnHedged", "SSGA SPDR ETFS EUROPE I PLC SS"), "State Street SPDR S&P 500 UCITS ETF");
+  assertEquals(instrumentName("iShares Edge MSCI USA Momentum Factor UCITS ETF USD (Acc)", "x"), "iShares Edge MSCI USA Momentum Factor UCITS ETF");
+  assertEquals(instrumentName("Micron Technology, Inc.", "Micron Technology, Inc."), "Micron Technology, Inc.");
+  assertEquals(instrumentName(undefined, "VANGUARD FUNDS PLC"), "VANGUARD FUNDS PLC");
+  assertEquals(instrumentName(undefined, undefined), null);
 });

@@ -35,6 +35,7 @@
     botUsername: null,
     currency: "USD",
     mainView: "personal",
+    routing: false,
     panelTab: "holdings",
     panelTabChosen: false,
     panelSort: "daily",
@@ -622,7 +623,10 @@
     if (state.user.photoUrl) avatar.innerHTML = `<img src="${escapeHtml(state.user.photoUrl)}" alt="">`;
     else avatar.textContent = name.slice(0, 1).toUpperCase();
 
-    const initialTicker = new URLSearchParams(window.location.search).get("ticker");
+    const initial = parseRoute();
+    const initialTicker = initial.symbol ?? new URLSearchParams(window.location.search).get("ticker");
+    if (initial.section) state.personalSection = initial.section;
+    state.routing = true;
     if (initialTicker) {
       state.activeSymbol = initialTicker.toUpperCase();
       switchMainView("ticker", false);
@@ -630,6 +634,8 @@
       switchMainView("personal", false);
     }
     setPersonalSection(state.personalSection, false);
+    state.routing = false;
+    history.replaceState(null, "", routeHash());
 
     refreshAll();
     if (state.refreshTimer) clearInterval(state.refreshTimer);
@@ -658,6 +664,50 @@
     }
   }
 
+  const ROUTE_SECTIONS = { total: "alltime", positions: "positions", worth: "worth" };
+
+  /** "#/t/NVDA" opens a ticker; "#/total", "#/positions" and "#/worth" a portfolio section. */
+  function parseRoute(hash = location.hash) {
+    const ticker = hash.match(/^#\/t\/(.+)$/);
+    if (ticker) {
+      try {
+        return { symbol: decodeURIComponent(ticker[1]).toUpperCase() };
+      } catch {
+        return {};
+      }
+    }
+    const section = ROUTE_SECTIONS[hash.replace(/^#\/?/, "")];
+    return section ? { section } : {};
+  }
+
+  function routeHash() {
+    if (state.mainView === "ticker" && state.activeSymbol) return `#/t/${encodeURIComponent(state.activeSymbol)}`;
+    return `#/${state.personalSection === "alltime" ? "total" : state.personalSection}`;
+  }
+
+  /** Records a user navigation so the browser's back and forward buttons retrace it. */
+  function pushRoute() {
+    if (state.routing || !state.user) return;
+    const hash = routeHash();
+    if (location.hash !== hash) history.pushState(null, "", hash);
+  }
+
+  function applyRoute() {
+    const route = parseRoute();
+    state.routing = true;
+    try {
+      if (route.symbol) {
+        if (state.mainView !== "ticker" || state.activeSymbol !== route.symbol) openTicker(route.symbol);
+      } else {
+        const section = route.section ?? "alltime";
+        if (section !== state.personalSection) setPersonalSection(section);
+        if (state.mainView !== "personal") switchMainView("personal");
+      }
+    } finally {
+      state.routing = false;
+    }
+  }
+
   function switchMainView(view, shouldLoad = true) {
     state.mainView = view;
     $("portfolio-home").classList.toggle("active", view === "personal");
@@ -669,6 +719,7 @@
       if (view === "ticker") loadTickerView(state.activeSymbol);
     }
     renderTickersSidebar();
+    pushRoute();
   }
 
   function openTicker(symbol) {
@@ -770,6 +821,7 @@
 
   function setPersonalSection(section, shouldLoad = true) {
     state.personalSection = section;
+    if (state.mainView === "personal") pushRoute();
     document.querySelectorAll("#personal-section-tabs .u-tab").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.section === section);
     });
@@ -816,15 +868,47 @@
   const POSITION_PERF_TTL_MS = 5 * 60_000;
   const positionPerfInflight = new Set();
 
-  /** Return and P&L of a holding over the positions range; positions opened inside it count since purchase. */
+  /** Open lots when they reconcile with the held amount; otherwise null (missing history, splits). */
+  function usableLots(holding) {
+    const lots = holding.lots || [];
+    if (!lots.length || !isNumber(holding.amount)) return null;
+    const total = lots.reduce((sum, lot) => sum + lot.quantity, 0);
+    return Math.abs(total - Math.abs(holding.amount)) <= 0.01 * Math.abs(holding.amount) + 1e-6 ? lots : null;
+  }
+
+  /**
+   * Return and P&L of a holding over the positions range. Lots bought before the range
+   * count from the range's starting price, lots bought inside it from their purchase price.
+   */
   function positionRangePerf(holding, range) {
     if (range === "1d") return { pct: holding.dailyPct, pnl: holding.dailyPnl };
     if (range === "max") return { pct: holding.returnPct, pnl: holding.pnl };
-    if (holding.openedAt && holding.openedAt >= rangeStartDate(range)) {
-      return { pct: holding.returnPct, pnl: holding.pnl, sincePurchase: true };
-    }
+    const start = rangeStartDate(range);
+    const lots = usableLots(holding);
+    const heldBefore = lots ? lots.filter((lot) => lot.date < start) : null;
+    if (lots && !heldBefore.length) return { pct: holding.returnPct, pnl: holding.pnl, boughtInside: true };
     const cached = state.positionPerf.get(`${holdingOpenSymbol(holding)}|${range}`);
-    return cached && Date.now() - cached.at < POSITION_PERF_TTL_MS ? cached : { pending: true };
+    if (!cached || Date.now() - cached.at >= POSITION_PERF_TTL_MS) return { pending: true };
+    if (cached.chartPct === null || cached.chartPct <= -100) return { pct: null, pnl: null, missing: true };
+    const startRatio = 100 / (100 + cached.chartPct);
+    if (!lots) return { pct: cached.chartPct, pnl: holding.value * (1 - startRatio) };
+
+    // Order prices may use other units than the report (contract multipliers); scale them to it.
+    const priced = lots.filter((lot) => isNumber(lot.price) && lot.price > 0);
+    const pricedQty = priced.reduce((sum, lot) => sum + lot.quantity, 0);
+    const lotAverage = pricedQty ? priced.reduce((sum, lot) => sum + lot.quantity * lot.price, 0) / pricedQty : null;
+    const scale = lotAverage && isNumber(holding.averagePrice) && holding.averagePrice > 0 ? holding.averagePrice / lotAverage : 1;
+    const total = lots.reduce((sum, lot) => sum + lot.quantity, 0);
+    let pnl = 0;
+    let basis = 0;
+    for (const lot of lots) {
+      const bought = lot.date >= start && isNumber(lot.price) && lot.price > 0 && isNumber(holding.currentPrice) && holding.currentPrice > 0;
+      const ratio = bought ? (lot.price * scale) / holding.currentPrice : startRatio;
+      const share = (lot.quantity / total) * holding.value;
+      pnl += share * (1 - ratio);
+      basis += share * ratio;
+    }
+    return { pct: basis ? (pnl / Math.abs(basis)) * 100 : null, pnl, boughtInside: heldBefore.length < lots.length };
   }
 
   function fetchPositionPerf(holdings, range) {
@@ -849,8 +933,7 @@
           pct = null;
         }
         positionPerfInflight.delete(key);
-        const pnl = pct !== null && isNumber(holding.value) && pct > -100 ? holding.value * pct / (100 + pct) : null;
-        state.positionPerf.set(key, { pct, pnl, missing: pct === null, at: Date.now() });
+        state.positionPerf.set(key, { chartPct: pct, at: Date.now() });
         if (state.personalSection === "positions" && state.positionsRange === range) renderPositions();
       }
     };
@@ -904,9 +987,9 @@
       setHero(formatSignedMoney(pnl), formatSignedPct(basis > 0 ? (pnl / basis) * 100 : null), signClass(pnl), `Since ${formatShortDate(rangeStartDate(range))}`);
     }
     const missing = perfs.filter((perf) => perf.missing).length;
-    const recent = perfs.filter((perf) => perf.sincePurchase).length;
+    const recent = perfs.filter((perf) => perf.boughtInside).length;
     note.textContent = [
-      recent ? `${recent} bought within the range: since purchase` : "",
+      recent ? `Buys within the range count from their price (${recent})` : "",
       missing ? `${missing} without price history` : "",
     ].filter(Boolean).join(" · ");
 
@@ -2178,6 +2261,7 @@
   function bindEvents() {
     bindSearch();
     $("refresh-btn").addEventListener("click", () => refreshAll(true));
+    window.addEventListener("popstate", applyRoute);
     for (const id of ["brand-home", "portfolio-home", "portfolio-home-mobile"]) {
       $(id).addEventListener("click", () => {
         closeMobileSidebar();

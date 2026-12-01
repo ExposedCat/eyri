@@ -149,6 +149,21 @@ const RANGE_CONFIG: Record<TickerRange, { yahooRange: string; interval: string; 
   "max": { yahooRange: "max", interval: "1mo", intraday: false },
 };
 
+/**
+ * Yahoo's short names truncate to ~30 characters and often hold the issuer
+ * ("SSGA SPDR ETFS EUROPE I PLC SS"), so prefer the long name, dropping a fund's
+ * share-class tail ("... UCITS ETF USD Accumulation UnHedged").
+ */
+export function instrumentName(longName: unknown, shortName: unknown): string | null {
+  const long = typeof longName === "string" ? longName.trim() : "";
+  if (long) {
+    const fund = long.match(/^(.*?\bETF)\s+(?:USD|EUR|GBP|CHF|JPY|\(|Acc|Dist|Class|Shares|Hedged)/i);
+    return fund ? fund[1] : long;
+  }
+  const short = typeof shortName === "string" ? shortName.trim() : "";
+  return short || null;
+}
+
 export function isValidTickerRange(value: string): value is TickerRange {
   return Object.prototype.hasOwnProperty.call(RANGE_CONFIG, value);
 }
@@ -731,7 +746,7 @@ export async function fetchTickerChart(
 
   const chartData: TickerChartData = {
     symbol: String(meta.symbol || symbol),
-    name: String(meta.shortName || meta.longName || meta.symbol || symbol),
+    name: instrumentName(meta.longName, meta.shortName) ?? String(meta.symbol || symbol),
     exchange: String(meta.fullExchangeName || meta.exchangeName || ""),
     instrumentType,
     currency,

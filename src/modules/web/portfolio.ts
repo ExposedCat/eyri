@@ -688,7 +688,7 @@ export async function loadWebOverview(
     });
   }
 
-  const openedAt = positionOpenDates(sharedView.orders);
+  const lotsByTicker = openPositionLots(sharedView.orders);
   const holdings = combinedHoldings
     .map((item) => {
       const key = item.ticker.toUpperCase();
@@ -725,7 +725,7 @@ export async function loadWebOverview(
         dailyCached: daily?.cached ?? false,
         weightPct,
         period: item.period ?? null,
-        openedAt: openedAt.get(key) ?? null,
+        lots: lotsByTicker.get(key) ?? [],
       };
     })
     .sort((a, b) => Math.abs(b.value ?? 0) - Math.abs(a.value ?? 0));
@@ -821,21 +821,35 @@ function computePersonalKeyPoints(points: PersonalChartPoint[]): PersonalChartKe
 
 class EmptyChartSelection extends Error {}
 
-/** Date the currently held position in each ticker was last opened from flat. */
-export function positionOpenDates(
-  orders: readonly { ticker: string; date: Date; quantity: number }[],
-): Map<string, string> {
-  const held = new Map<string, number>();
-  const opened = new Map<string, string>();
+export type OpenLot = { date: string; quantity: number; price: number | null };
+
+/** Purchases still held per ticker, oldest first, after sales consume lots first-in first-out. */
+export function openPositionLots(
+  orders: readonly { ticker: string; date: Date; quantity: number; price: number | null }[],
+): Map<string, OpenLot[]> {
+  const lots = new Map<string, OpenLot[]>();
   for (const order of [...orders].sort((a, b) => +a.date - +b.date)) {
     if (!Number.isFinite(order.quantity) || order.quantity === 0) continue;
     const key = order.ticker.trim().toUpperCase();
-    const before = held.get(key) ?? 0;
-    const after = before + order.quantity;
-    if (Math.abs(before) < 1e-9 && order.quantity > 0) opened.set(key, order.date.toISOString().slice(0, 10));
-    held.set(key, Math.abs(after) < 1e-9 ? 0 : after);
+    const list = lots.get(key) ?? [];
+    if (order.quantity > 0) {
+      list.push({
+        date: order.date.toISOString().slice(0, 10),
+        quantity: order.quantity,
+        price: typeof order.price === "number" && Number.isFinite(order.price) ? order.price : null,
+      });
+    } else {
+      let remaining = -order.quantity;
+      while (remaining > 1e-9 && list.length) {
+        const used = Math.min(remaining, list[0].quantity);
+        list[0].quantity -= used;
+        remaining -= used;
+        if (list[0].quantity <= 1e-9) list.shift();
+      }
+    }
+    lots.set(key, list);
   }
-  return opened;
+  return lots;
 }
 
 export async function loadWebPersonalChart(
