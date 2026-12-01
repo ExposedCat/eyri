@@ -27,6 +27,7 @@ import {
 } from "./auth.ts";
 import {
   fetchTickerChart,
+  fetchTickerHoldings,
   fetchTickerSnapshots,
   isValidTickerRange,
   sanitizeSymbol,
@@ -511,6 +512,12 @@ export function createWebHttpHandler(
             loadUserTickerContext(db, userId, symbol, options.reportRuntime),
           ]);
           return jsonResponse({ chart, userContext });
+        }
+
+        const tickerHoldingsMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/holdings$/);
+        if (method === "GET" && tickerHoldingsMatch) {
+          const holdings = await fetchTickerHoldings(decodeURIComponent(tickerHoldingsMatch[1]), fetcher, now());
+          return jsonResponse({ holdings });
         }
 
         const tickerContextMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/context$/);

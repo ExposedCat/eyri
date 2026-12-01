@@ -46,6 +46,11 @@
           <button id="search-open" class="icon-btn" type="button" title="Search (/)" aria-label="Search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg></button>
         </div>
 
+        <button id="comparison-home" class="home-row hidden" type="button">
+          <span class="home-line"><span>Comparison</span><strong id="comparison-count"></strong></span>
+          <span class="home-line"><span id="comparison-tickers" class="home-sub"></span></span>
+        </button>
+
         <button id="portfolio-home" class="home-row" type="button">
           <span class="home-line"><span>Portfolio</span><strong id="home-worth"></strong></span>
           <span class="home-line"><span class="home-sub">Today</span><span id="home-today"></span></span>
@@ -173,6 +178,9 @@
           <div id="ticker-alert" class="inline-notice error hidden"></div>
 
           <header class="hero-block">
+            <div id="comparison-heading" class="ticker-sym-line hidden">
+              <h1 id="comparison-title"></h1>
+            </div>
             <div class="ticker-title-bar">
               <div class="ticker-id">
                 <div class="ticker-sym-line">
@@ -180,6 +188,9 @@
                   <span id="ticker-label" class="ticker-label hidden"></span>
                   <button id="ticker-watch-btn" class="star-btn" title="Toggle watchlist" aria-label="Toggle watchlist">
                     <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                  </button>
+                  <button id="ticker-compare-btn" class="compare-btn hidden" type="button" title="Add to comparison" aria-label="Compare" aria-pressed="false">
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 5-6 5 2 8-8M3 9l5 4 5-4 8 6"/></svg>
                   </button>
                 </div>
                 <div class="ticker-meta-line" id="ticker-meta">Search or pick a ticker</div>
@@ -253,6 +264,15 @@
               <span id="position-period" class="section-meta"></span>
             </div>
             <div id="ticker-position-body" class="position-grid"></div>
+          </section>
+          <div id="comparison-positions" class="canvas-flow hidden"></div>
+
+          <section id="ticker-holdings-card" class="fund-holdings-section hidden" aria-labelledby="ticker-holdings-title">
+            <div class="section-bar">
+              <h2 id="ticker-holdings-title">Top holdings</h2>
+              <a id="ticker-holdings-source" class="section-meta hidden" target="_blank" rel="noreferrer">Yahoo Finance</a>
+            </div>
+            <div id="ticker-holdings-body"></div>
           </section>
         </section>
       </main>

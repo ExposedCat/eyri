@@ -4,6 +4,10 @@
     "#4d9bff", "#12d27a", "#f5a623", "#8d97ff", "#f472b6",
     "#22d3ee", "#fb923c", "#a3e635", "#2dd4bf", "#a78bfa",
   ];
+  const COMPARISON_PALETTE = [
+    "#367cce", "#c7489a", "#b46525", "#7869d5", "#00888c",
+    "#a86670", "#677f34", "#a253c8", "#3c83a3", "#ba6215",
+  ];
   const CHEVRON = `<svg class="dd-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
   const OCC_PATTERN = /^([A-Z]{1,6})\d{6}[CP]\d{8}$/;
   const LOCAL_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -73,7 +77,10 @@
     tickerData: null,
     tickerContext: null,
     tickerContextSymbol: null,
+    tickerHoldings: null,
     tickerChartHandle: null,
+    comparison: new Map(),
+    comparisonLoad: null,
     countdownTimer: null,
     refreshTimer: null,
 
@@ -458,6 +465,7 @@
     state.overview = null;
     state.personalData = null;
     state.tickerData = null;
+    state.comparison.clear();
     showLogin();
   }
 
@@ -642,9 +650,9 @@
     state.refreshTimer = setInterval(() => {
       if (document.visibilityState !== "visible") return;
       refreshSnapshots();
-      if (state.mainView === "ticker" && state.activeSymbol && (state.tickerRange === "1d" || state.tickerRange === "5d")) {
-        loadTickerView(state.activeSymbol, { silent: true });
-      }
+      if (state.tickerRange !== "1d" && state.tickerRange !== "5d") return;
+      if (state.mainView === "ticker") loadTickerView(state.activeSymbol, { silent: true });
+      if (state.mainView === "comparison") loadComparisonView({ silent: true });
     }, 30_000);
   }
 
@@ -655,6 +663,8 @@
       const overviewAndSnaps = loadOverview(force).then(() => refreshSnapshots());
       const mainTask = state.mainView === "ticker"
         ? loadTickerView(state.activeSymbol)
+        : state.mainView === "comparison"
+        ? loadComparisonView()
         : state.personalSection === "positions"
         ? Promise.resolve()
         : loadPersonalChart(force);
@@ -666,8 +676,8 @@
 
   const ROUTE_SECTIONS = { total: "alltime", positions: "positions", worth: "worth" };
 
-  /** "#/t/NVDA" opens a ticker; "#/total", "#/positions" and "#/worth" a portfolio section. */
   function parseRoute(hash = location.hash) {
+    if (hash === "#/comparison") return { comparison: true };
     const ticker = hash.match(/^#\/t\/(.+)$/);
     if (ticker) {
       try {
@@ -681,6 +691,7 @@
   }
 
   function routeHash() {
+    if (state.mainView === "comparison") return "#/comparison";
     if (state.mainView === "ticker" && state.activeSymbol) return `#/t/${encodeURIComponent(state.activeSymbol)}`;
     return `#/${state.personalSection === "alltime" ? "total" : state.personalSection}`;
   }
@@ -698,6 +709,8 @@
     try {
       if (route.symbol) {
         if (state.mainView !== "ticker" || state.activeSymbol !== route.symbol) openTicker(route.symbol);
+      } else if (route.comparison && state.comparison.size) {
+        if (state.mainView !== "comparison") switchMainView("comparison");
       } else {
         const section = route.section ?? "alltime";
         if (section !== state.personalSection) setPersonalSection(section);
@@ -709,14 +722,25 @@
   }
 
   function switchMainView(view, shouldLoad = true) {
+    const comparing = view === "comparison";
+    if (comparing !== (state.mainView === "comparison")) {
+      resetTickerChart();
+      $("ticker-chart-loader").classList.add("hidden");
+      state.comparisonLoad = null;
+    }
     state.mainView = view;
     $("portfolio-home").classList.toggle("active", view === "personal");
     $("portfolio-home-mobile").classList.toggle("active", view === "personal");
+    $("comparison-home").classList.toggle("active", comparing);
+    $("comparison-heading").classList.toggle("hidden", !comparing);
+    $("comparison-positions").classList.toggle("hidden", !comparing);
     $("personal-view").classList.toggle("hidden", view !== "personal");
-    $("ticker-view").classList.toggle("hidden", view !== "ticker");
+    $("ticker-view").classList.toggle("hidden", view === "personal");
+    $("ticker-view").classList.toggle("comparison", comparing);
     if (shouldLoad) {
       if (view === "personal" && state.personalSection !== "positions" && !state.personalData) loadPersonalChart();
       if (view === "ticker") loadTickerView(state.activeSymbol);
+      if (comparing) loadComparisonView();
     }
     renderTickersSidebar();
     pushRoute();
@@ -1652,11 +1676,15 @@
     });
   }
 
-  function showTickerLoading(symbolChanged) {
+  function resetTickerChart() {
     state.tickerChartHandle?.destroy();
     state.tickerChartHandle = null;
     clearCanvas("ticker-chart-canvas");
     $("ticker-chart-tooltip").classList.add("hidden");
+  }
+
+  function showTickerLoading(symbolChanged) {
+    resetTickerChart();
     $("ticker-chart-empty").classList.add("hidden");
     $("ticker-chart-loader").classList.remove("hidden");
     $("ticker-view").classList.remove("unavailable");
@@ -1666,6 +1694,7 @@
     $("ticker-symbol").textContent = label || ticker || state.activeSymbol;
     $("ticker-label").classList.add("hidden");
     $("ticker-watch-btn").classList.add("hidden");
+    $("ticker-compare-btn").classList.add("hidden");
     $("ticker-meta").innerHTML = skeleton("220px");
     $("ticker-price").innerHTML = skeleton("180px", 46);
     $("ticker-currency").textContent = "";
@@ -1679,6 +1708,20 @@
     $("market-state-next").textContent = "";
     $("market-schedule-body").innerHTML = skeletonRows(1);
     $("ticker-range-52w").classList.add("hidden");
+    $("ticker-holdings-card").classList.add("hidden");
+  }
+
+  async function fetchTickerChart(symbol, range) {
+    const { chart } = await api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`);
+    state.tickerCache.set(`${symbol}|${range}`, chart);
+    return chart;
+  }
+
+  async function fetchTickerContext(symbol) {
+    const { userContext } = await api(`/api/ticker/${encodeURIComponent(symbol)}/context`);
+    const context = userContext || null;
+    state.contextCache.set(symbol, context);
+    return context;
   }
 
   async function loadTickerView(symbol, opts = {}) {
@@ -1692,8 +1735,9 @@
     const symbolKey = symbol.toUpperCase();
     const range = state.tickerRange;
     const key = `${symbolKey}|${range}`;
+    const currentSymbol = () => state.mainView === "ticker" && state.tickerContextSymbol === symbolKey;
     const symbolChanged = state.tickerContextSymbol !== symbolKey;
-    if (symbolChanged) {
+    if (symbolChanged || state.contextCache.has(symbolKey)) {
       state.tickerContextSymbol = symbolKey;
       state.tickerContext = state.contextCache.get(symbolKey) ?? null;
       state.contextPending = !state.contextCache.has(symbolKey);
@@ -1714,9 +1758,9 @@
             api(`/api/tickers/snapshots?symbols=${encodeURIComponent(symbolKey)}`)
               .then((data) => {
                 const fetched = data.snapshots?.[0];
-                if (!fetched || state.tickerContextSymbol !== symbolKey) return;
+                if (!fetched) return;
                 state.snapshots.set(symbolKey, fetched);
-                renderTickerQuote(fetched);
+                if (currentSymbol()) renderTickerQuote(fetched);
               })
               .catch(() => {});
           }
@@ -1724,28 +1768,25 @@
       }
     }
     if (symbolChanged || opts.silent || !state.tickerContext) {
-      api(`/api/ticker/${encodeURIComponent(symbol)}/context`)
-        .then((ctx) => {
-          const context = ctx.userContext || null;
-          state.contextCache.set(symbolKey, context);
-          if (state.tickerContextSymbol !== symbolKey) return;
+      fetchTickerContext(symbolKey)
+        .then((context) => {
+          if (!currentSymbol()) return;
           state.tickerContext = context;
           state.contextPending = false;
           if (state.tickerData) renderTickerView();
           else renderPositionCard();
         })
         .catch(() => {
-          if (state.tickerContextSymbol !== symbolKey) return;
+          if (!currentSymbol()) return;
           state.contextPending = false;
           renderPositionCard();
         });
     }
-    const current = () => state.tickerContextSymbol === symbolKey && state.tickerRange === range;
+    const current = () => currentSymbol() && state.tickerRange === range;
     try {
-      const data = await api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`);
-      state.tickerCache.set(key, data.chart);
+      const chart = await fetchTickerChart(symbolKey, range);
       if (!current()) return;
-      state.tickerData = data.chart;
+      state.tickerData = chart;
       renderTickerView();
     } catch (err) {
       if (opts.silent || !current() || state.tickerCache.has(key)) return;
@@ -1763,6 +1804,7 @@
     $("ticker-label").classList.add("hidden");
     $("ticker-meta").textContent = "";
     $("ticker-watch-btn").classList.add("hidden");
+    $("ticker-compare-btn").classList.add("hidden");
     $("ticker-view").classList.add("unavailable");
     state.tickerChartHandle?.destroy();
     state.tickerChartHandle = null;
@@ -1772,6 +1814,7 @@
     $("ticker-chart-empty").classList.remove("hidden");
     $("ticker-range-52w").classList.add("hidden");
     $("ticker-position-card").classList.add("hidden");
+    $("ticker-holdings-card").classList.add("hidden");
   }
 
   function renderMarketStatus(ms) {
@@ -1894,7 +1937,7 @@
 
   function renderTickerView() {
     const chart = state.tickerData;
-    if (!chart) return;
+    if (state.mainView !== "ticker" || !chart) return;
     const ctx = state.tickerContext;
     const symbolKey = chart.symbol.toUpperCase();
     $("ticker-view").classList.remove("unavailable");
@@ -1909,6 +1952,8 @@
 
     $("ticker-watch-btn").classList.toggle("hidden", derivative);
     $("ticker-watch-btn").classList.toggle("active", watchedSymbols().includes(requested));
+    $("ticker-compare-btn").classList.toggle("hidden", derivative);
+    renderCompareButton();
 
     const ms = chart.marketStatus;
     renderMarketStatus(ms);
@@ -2011,6 +2056,52 @@
     }
 
     renderPositionCard();
+    renderTickerHoldings(chart);
+  }
+
+  async function renderTickerHoldings(chart) {
+    const isEtf = chart.instrumentType === "ETF";
+    $("ticker-holdings-card").classList.toggle("hidden", !isEtf);
+    if (!isEtf) {
+      state.tickerHoldings = null;
+      return;
+    }
+
+    const symbol = chart.symbol;
+    const cached = state.tickerHoldings;
+    if (cached?.symbol === symbol && cached.expiresAt > Date.now()) return;
+
+    const entry = { symbol, expiresAt: Infinity };
+    state.tickerHoldings = entry;
+    const body = $("ticker-holdings-body");
+    const source = $("ticker-holdings-source");
+    source.classList.add("hidden");
+    body.innerHTML = '<p class="subtle-note" role="status">Loading holdings…</p>';
+    const encoded = encodeURIComponent(symbol);
+    const data = await api(`/api/ticker/${encoded}/holdings`).catch(() => null);
+    if (state.tickerHoldings !== entry) return;
+    entry.expiresAt = Date.now() + (data ? 15 : 1) * 60_000;
+
+    const holdings = data?.holdings ?? [];
+    if (!holdings.length) {
+      body.innerHTML = '<p class="subtle-note" role="status">Holdings data is unavailable.</p>';
+      return;
+    }
+
+    const largest = Math.max(...holdings.map(({ weightPct }) => Math.abs(weightPct))) || 1;
+    body.innerHTML = `<ul class="fund-holdings" role="list">${holdings.map(({ symbol, name, weightPct }) => `
+      <li class="fund-holding">
+        <div class="fund-holding-name">
+          <strong>${escapeHtml(name)}</strong>
+          ${symbol && symbol !== name ? `<span>${escapeHtml(symbol)}</span>` : ""}
+        </div>
+        <span class="fund-holding-bar" aria-hidden="true">
+          <span class="${weightPct < 0 ? "negative" : ""}" style="width:${Math.abs(weightPct) / largest * 100}%"></span>
+        </span>
+        <span class="fund-holding-weight">${weightPct.toFixed(2)}%</span>
+      </li>`).join("")}</ul>`;
+    source.href = `https://finance.yahoo.com/quote/${encoded}/`;
+    source.classList.remove("hidden");
   }
 
   function renderPositionCard() {
@@ -2024,18 +2115,127 @@
       ).join("");
     }
     if (ctx?.position) {
-      const position = ctx.position;
-      $("position-period").textContent = position.period ? `Held ${position.period}` : "";
-      const cell = (name, value, cls = "") => `<div class="position-cell"><span>${name}</span><strong class="${cls}">${value}</strong></div>`;
-      $("ticker-position-body").innerHTML = [
-        cell("Shares", position.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })),
-        cell("Average cost", formatMoney(position.averagePrice, ctx.currency)),
-        cell("Market value", formatMoney(position.value, ctx.currency)),
-        cell("Cost basis", formatMoney(position.cost, ctx.currency)),
-        cell("Unrealized P&amp;L", `${formatSignedMoney(position.pnl, ctx.currency)} <small>${formatSignedPct(position.returnPct)}</small>`, signClass(position.pnl)),
-        cell("Today", `${formatSignedMoney(position.dailyPnl, ctx.currency)} <small>${formatSignedPct(position.dailyPct)}</small>`, signClass(position.dailyPnl)),
-      ].join("");
+      $("position-period").textContent = ctx.position.period ? `Held ${ctx.position.period}` : "";
+      $("ticker-position-body").innerHTML = positionCells(ctx);
     }
+  }
+
+  function positionCells({ position, currency }, colorChanges = true) {
+    const cell = (name, value, cls = "") => `<div class="position-cell"><span>${name}</span><strong class="${cls}">${value}</strong></div>`;
+    const changeCell = (name, value, pct) =>
+      cell(name, `${formatSignedMoney(value, currency)} <small>${formatSignedPct(pct)}</small>`, colorChanges ? signClass(value) : "");
+    return [
+      cell("Shares", position.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })),
+      cell("Average cost", formatMoney(position.averagePrice, currency)),
+      cell("Market value", formatMoney(position.value, currency)),
+      cell("Cost basis", formatMoney(position.cost, currency)),
+      changeCell("Unrealized P&amp;L", position.pnl, position.returnPct),
+      changeCell("Today", position.dailyPnl, position.dailyPct),
+    ].join("");
+  }
+
+  function renderCompareButton() {
+    const selected = state.comparison.has(state.activeSymbol);
+    const button = $("ticker-compare-btn");
+    button.setAttribute("aria-pressed", String(selected));
+    button.title = selected ? "Remove from comparison" : "Add to comparison";
+  }
+
+  function toggleComparison() {
+    const symbol = state.activeSymbol;
+    if (!symbol || !state.tickerData) return;
+    if (!state.comparison.delete(symbol)) {
+      const used = new Set([...state.comparison.values()].map(({ color }) => color));
+      const available = COMPARISON_PALETTE.filter((color) => !used.has(color));
+      const color = available[Math.floor(Math.random() * available.length)] ?? `hsl(${Math.random() * 360} 65% 43%)`;
+      state.comparison.set(symbol, { ticker: state.tickerData.symbol, color });
+    }
+
+    const entries = [...state.comparison.values()];
+    $("comparison-home").classList.toggle("hidden", !entries.length);
+    $("comparison-count").textContent = entries.length;
+    $("comparison-tickers").textContent = entries.map(({ ticker }) => ticker).join(", ");
+    $("comparison-title").innerHTML = entries.map(({ ticker, color }) =>
+      `<span style="color:${color}">${escapeHtml(ticker)}</span>`
+    ).join(", ");
+    renderCompareButton();
+  }
+
+  function renderComparisonPositions() {
+    $("comparison-positions").innerHTML = [...state.comparison].map(([symbol, { ticker }]) => {
+      const ctx = state.contextCache.get(symbol);
+      if (!ctx?.position) return "";
+      return `<section class="position-section">
+        <div class="section-bar">
+          <h2>$${escapeHtml(ticker)} · Your position</h2>
+          <span class="section-meta">${ctx.position.period ? `Held ${escapeHtml(ctx.position.period)}` : ""}</span>
+        </div>
+        <div class="position-grid">${positionCells(ctx, false)}</div>
+      </section>`;
+    }).join("");
+  }
+
+  async function loadComparisonView({ silent = false, positions = true } = {}) {
+    const range = state.tickerRange;
+    const symbols = [...state.comparison.keys()];
+    const load = {};
+    state.comparisonLoad = load;
+    if (symbols.some((symbol) => state.tickerCache.get(`${symbol}|${range}`)?.bars.length)) {
+      renderComparisonChart(range);
+    } else if (!silent) {
+      showTickerLoading(false);
+    }
+
+    const refreshPositions = positions && Promise.all(symbols.map(async (symbol) => {
+      await fetchTickerContext(symbol).catch(() => {});
+      if (state.mainView === "comparison") renderComparisonPositions();
+    }));
+    if (positions) renderComparisonPositions();
+    await Promise.all(symbols.map((symbol) => fetchTickerChart(symbol, range).catch(() => {})));
+    if (state.comparisonLoad === load) renderComparisonChart(range);
+    await refreshPositions;
+  }
+
+  function renderComparisonChart(range) {
+    const intraday = range === "1d" || range === "5d";
+    const series = [...state.comparison].flatMap(([symbol, entry]) => {
+      const chart = state.tickerCache.get(`${symbol}|${range}`);
+      const bars = chart?.bars ?? [];
+      const base = (range === "1d" ? chart?.previousClose : null) || bars[0]?.open;
+      if (!base) return [];
+      const points = bars.map((bar) => ({
+        time: intraday ? bar.time : Date.parse(bar.date),
+        value: ((bar.close - base) / base) * 100,
+      })).filter(({ time, value }) => isNumber(time) && isNumber(value));
+      return points.length ? [{ ...entry, points }] : [];
+    });
+
+    const empty = $("ticker-chart-empty");
+    empty.textContent = "No price bars available for this range.";
+    empty.classList.toggle("hidden", Boolean(series.length));
+    $("ticker-chart-loader").classList.add("hidden");
+    if (!series.length) {
+      resetTickerChart();
+      return;
+    }
+
+    const tooltip = $("ticker-chart-tooltip");
+    const config = {
+      series,
+      formatTime: (time) => intraday ? formatLocalTime(time) : formatShortDate(new Date(time).toISOString().slice(0, 10)),
+      onHover: (info) => {
+        tooltip.classList.toggle("hidden", !info);
+        if (!info) return;
+        const timeLabel = intraday ? formatLocalDateTime(info.time) : new Date(info.time).toISOString().slice(0, 10);
+        const rows = info.values.map(({ ticker, color, value }) =>
+          `<div class="tt-row"><span style="color:${color}">${escapeHtml(ticker)}</span><strong>${formatSignedPct(value)}</strong></div>`
+        );
+        tooltip.innerHTML = `<div class="tt-date">${timeLabel}</div>${rows.join("")}`;
+        positionTooltip(tooltip, info);
+      },
+    };
+    if (state.tickerChartHandle) state.tickerChartHandle.update(config);
+    else state.tickerChartHandle = window.EyriCharts.createComparisonChart($("ticker-chart-canvas"), config);
   }
 
   async function toggleWatchlist(symbol) {
@@ -2051,6 +2251,7 @@
       renderTickersSidebar();
       await refreshSnapshots();
     } catch (err) {
+      if (state.mainView !== "ticker") return;
       $("ticker-alert").textContent = err instanceof Error ? err.message : String(err);
       $("ticker-alert").classList.remove("hidden");
     }
@@ -2268,6 +2469,10 @@
         switchMainView("personal");
       });
     }
+    $("comparison-home").addEventListener("click", () => {
+      closeMobileSidebar();
+      switchMainView("comparison");
+    });
     $("broker-status").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("broker-status-mobile").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("account-btn").addEventListener("click", (event) => openPopover("account-popover", event.currentTarget, renderAccountPopover));
@@ -2371,9 +2576,11 @@
     $("ticker-watch-btn").addEventListener("click", () => {
       if (state.tickerData?.symbol) toggleWatchlist(state.tickerData.symbol);
     });
+    $("ticker-compare-btn").addEventListener("click", toggleComparison);
     bindSegment("ticker-range-group", (btn) => {
       state.tickerRange = btn.dataset.trange;
-      loadTickerView(state.activeSymbol);
+      if (state.mainView === "comparison") loadComparisonView({ positions: false });
+      else loadTickerView(state.activeSymbol);
     });
     bindToggle("ticker-toggle-kp", "tickerShowKp", renderTickerView);
     bindToggle("ticker-toggle-ext", "tickerShowExt", renderTickerView);

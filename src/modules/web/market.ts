@@ -111,6 +111,12 @@ export type TickerSearchResult = {
   quoteType: string;
 };
 
+export type TickerHolding = {
+  symbol: string;
+  name: string;
+  weightPct: number;
+};
+
 export type TickerSnapshot = {
   symbol: string;
   name: string;
@@ -490,11 +496,80 @@ type CacheEntry<T> = { expiresAt: number; value: T };
 const searchCache = new Map<string, CacheEntry<TickerSearchResult[]>>();
 const chartCache = new Map<string, CacheEntry<TickerChartData>>();
 const snapshotCache = new Map<string, CacheEntry<TickerSnapshot>>();
+const holdingsCache = new Map<string, CacheEntry<Promise<TickerHolding[]>>>();
 
 export function clearMarketCaches() {
   searchCache.clear();
   chartCache.clear();
   snapshotCache.clear();
+  holdingsCache.clear();
+}
+
+function readYahooHoldings(html: string, encodedSymbol: string): TickerHolding[] {
+  // The public quote page embeds a serialized quote summary with the holdings module.
+  const summaries = html.matchAll(
+    /<script\b[^>]*\bdata-url="https:\/\/query[12]\.finance\.yahoo\.com\/v10\/finance\/quoteSummary\/([^"?]+)\?[^"]*"[^>]*>([\s\S]*?)<\/script>/g,
+  );
+  for (const [, symbol, script] of summaries) {
+    if (symbol !== encodedSymbol) continue;
+    const { body } = JSON.parse(script);
+    if (typeof body !== "string") continue;
+    const summary = JSON.parse(body);
+    const rows = summary?.quoteSummary?.result?.[0]?.topHoldings?.holdings;
+    if (!Array.isArray(rows)) continue;
+    const holdings: TickerHolding[] = [];
+    for (const row of rows) {
+      const symbol = typeof row?.symbol === "string" ? row.symbol.trim() : "";
+      const name = typeof row?.holdingName === "string" ? row.holdingName.trim() : "";
+      const weight = finiteOrNull(row?.holdingPercent?.raw);
+      if ((!name && !symbol) || weight === null || !Number.isFinite(weight * 100)) continue;
+      holdings.push({ symbol, name: name || symbol, weightPct: weight * 100 });
+    }
+    return holdings.sort((a, b) => Math.abs(b.weightPct) - Math.abs(a.weightPct)).slice(0, 10);
+  }
+  return [];
+}
+
+export async function fetchTickerHoldings(
+  rawSymbol: string,
+  request: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<TickerHolding[]> {
+  const symbol = sanitizeSymbol(rawSymbol);
+  if (!symbol) throw new Error("Invalid ticker symbol.");
+  const cached = holdingsCache.get(symbol);
+  if (cached && cached.expiresAt > nowMs) return cached.value;
+
+  const encoded = encodeURIComponent(symbol);
+  const value = logFetch(`Web Yahoo holdings ${symbol}`, async () => {
+    // The public quote page can fail over Deno's HTTP/2 transport.
+    using client = Deno.createHttpClient({ http2: false });
+    const options: RequestInit & { client: Deno.HttpClient } = {
+      client,
+      headers: { ...YAHOO_HEADERS, Accept: "text/html" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    };
+    const response = await request(`https://finance.yahoo.com/quote/${encoded}/`, options);
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 404) return [];
+      throw new Error(`Yahoo Finance returned HTTP ${response.status} for holdings.`);
+    }
+    return readYahooHoldings(await response.text(), encoded);
+  });
+  const entry = { expiresAt: nowMs + 15 * 60_000, value };
+  holdingsCache.set(symbol, entry);
+  if (holdingsCache.size > 200) {
+    const oldestKey = holdingsCache.keys().next().value;
+    if (oldestKey) holdingsCache.delete(oldestKey);
+  }
+  try {
+    return await value;
+  } catch (error) {
+    if (holdingsCache.get(symbol) === entry) holdingsCache.delete(symbol);
+    throw error;
+  }
 }
 
 export async function searchTickers(

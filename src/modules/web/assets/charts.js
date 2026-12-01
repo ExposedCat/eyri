@@ -855,6 +855,106 @@ window.EyriCharts = (() => {
     };
   }
 
+  function comparisonRenderer(canvas, { series, formatTime, onHover }) {
+    const valuesByTime = new Map();
+    let min = 0;
+    let max = 0;
+    for (const { ticker, color, points } of series) {
+      for (const { time, value } of points) {
+        if (!valuesByTime.has(time)) valuesByTime.set(time, []);
+        valuesByTime.get(time).push({ ticker, color, value });
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+    }
+
+    const times = [...valuesByTime.keys()].sort((a, b) => a - b);
+    const indices = new Map(times.map((time, index) => [time, index]));
+    const span = max - min || 1;
+    min -= span * 0.1;
+    max += span * 0.1;
+    const ticks = niceTicks(min, max, 4).map((value) => ({ value, label: `${value}%` }));
+
+    return (hoverX, _selection, devicePixels) => {
+      const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
+      const colors = CSS();
+      const left = 4;
+      const top = 24;
+      const bottom = height - 30;
+      ctx.font = AXIS_FONT;
+      const axisWidth = Math.max(0, ...ticks.map(({ label }) => ctx.measureText(label).width));
+      const right = width - axisWidth - 14;
+      const plotWidth = right - left;
+      const xFor = (index) => left + plotWidth * (times.length === 1 ? 0.5 : index / (times.length - 1));
+      const yFor = (value) => top + (bottom - top) * ((max - value) / (max - min));
+
+      ctx.fillStyle = colors.muted;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (const { value, label } of ticks) {
+        const y = yFor(value);
+        ctx.strokeStyle = value === 0 ? colors.muted : colors.line;
+        ctx.lineWidth = hairline;
+        ctx.beginPath();
+        ctx.moveTo(left, crisp(y));
+        ctx.lineTo(right, crisp(y));
+        ctx.stroke();
+        ctx.fillText(label, right + 8, y);
+      }
+
+      const labelCount = Math.min(Math.max(2, Math.floor(plotWidth / 105)), 6, times.length);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      for (let i = 0; i < labelCount; i++) {
+        const index = labelCount === 1 ? 0 : Math.round((i / (labelCount - 1)) * (times.length - 1));
+        const label = formatTime(times[index]);
+        const halfWidth = ctx.measureText(label).width / 2;
+        const x = Math.max(left + halfWidth, Math.min(right - halfWidth, xFor(index)));
+        ctx.fillText(label, x, bottom + 10);
+      }
+
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      for (const { color, points } of series) {
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        const first = points[0];
+        ctx.moveTo(xFor(indices.get(first.time)), yFor(first.value));
+        for (let i = 1; i < points.length; i++) {
+          ctx.lineTo(xFor(indices.get(points[i].time)), yFor(points[i].value));
+        }
+        if (points.length === 1) ctx.arc(xFor(indices.get(first.time)), yFor(first.value), 2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (hoverX === null || hoverX < left || hoverX > right) {
+        onHover(null);
+        return;
+      }
+      const index = Math.round(((hoverX - left) / plotWidth) * (times.length - 1));
+      const time = times[index];
+      const x = xFor(index);
+      const values = valuesByTime.get(time);
+      ctx.save();
+      ctx.strokeStyle = colors.muted;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = hairline;
+      ctx.beginPath();
+      ctx.moveTo(x, top);
+      ctx.lineTo(x, bottom);
+      ctx.stroke();
+      ctx.restore();
+
+      for (const { color, value } of values) {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, yFor(value), 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      onHover({ time, values, x, y: yFor(values[0].value), width, height });
+    };
+  }
+
   function createUpdatableChart(canvas, buildRenderer, config) {
     let render = buildRenderer(canvas, config);
     let onHover = config.onHover;
@@ -871,6 +971,7 @@ window.EyriCharts = (() => {
 
   const createPersonalChart = (canvas, config) => createUpdatableChart(canvas, personalRenderer, config);
   const createTickerChart = (canvas, config) => createUpdatableChart(canvas, tickerRenderer, config);
+  const createComparisonChart = (canvas, config) => createUpdatableChart(canvas, comparisonRenderer, config);
 
   function sparklineSvg(values, positive) {
     if (!values || values.length < 2) {
@@ -970,5 +1071,5 @@ window.EyriCharts = (() => {
     };
   }
 
-  return { createPersonalChart, createTickerChart, sparklineSvg, renderHeatmap };
+  return { createPersonalChart, createTickerChart, createComparisonChart, sparklineSvg, renderHeatmap };
 })();

@@ -1,8 +1,9 @@
-import { deepStrictEqual as assertEquals, ok as assert } from "node:assert/strict";
+import { deepStrictEqual as assertEquals, ok as assert, rejects } from "node:assert/strict";
 import {
   clearMarketCaches,
   computeMarketSession,
   fetchTickerChart,
+  fetchTickerHoldings,
   instrumentName,
   searchTickers,
 } from "./market.ts";
@@ -221,4 +222,44 @@ Deno.test("instrument names prefer the long name without a fund's share class", 
   assertEquals(instrumentName("Micron Technology, Inc.", "Micron Technology, Inc."), "Micron Technology, Inc.");
   assertEquals(instrumentName(undefined, "VANGUARD FUNDS PLC"), "VANGUARD FUNDS PLC");
   assertEquals(instrumentName(undefined, undefined), null);
+});
+
+Deno.test("ETF holdings use the matching embedded summary and cache valid weights, including empty results", async () => {
+  clearMarketCaches();
+  const summary = (symbol: string, rows: unknown[]) =>
+    `<script type="application/json" data-sveltekit-fetched data-url="https://query1.finance.yahoo.com/v10/finance/quoteSummary/${symbol}?formatted=true&amp;modules=topHoldings">${JSON.stringify({
+      body: JSON.stringify({ quoteSummary: { result: [{ topHoldings: { holdings: rows } }] } }),
+    })}</script>`;
+  const html = summary("OTHER", [
+    { symbol: "WRONG", holdingPercent: { raw: 1 } },
+  ]) + summary("CSPX.L", [
+    { symbol: "AAA", holdingName: "A & A", holdingPercent: { raw: 0.0625 } },
+    { symbol: "BBB", holdingPercent: { raw: 0.125 } },
+    { holdingName: "Futures", holdingPercent: { raw: -0.02 } },
+    { symbol: "INVALID", holdingPercent: { fmt: "20%" } },
+  ]);
+  const calls: string[] = [];
+  const request: typeof fetch = (url) => {
+    calls.push(String(url));
+    const body = String(url).endsWith("/CSPX.L/") ? html : summary("EMPTY", []);
+    return Promise.resolve(new Response(body));
+  };
+  const expected = [
+    { symbol: "BBB", name: "BBB", weightPct: 12.5 },
+    { symbol: "AAA", name: "A & A", weightPct: 6.25 },
+    { symbol: "", name: "Futures", weightPct: -2 },
+  ];
+  assertEquals(await Promise.all([
+    fetchTickerHoldings("cspx.l", request, 0),
+    fetchTickerHoldings("CSPX.L", request, 1),
+  ]), [expected, expected]);
+  assertEquals(await fetchTickerHoldings("EMPTY", request, 0), []);
+  assertEquals(await fetchTickerHoldings("EMPTY", request, 1), []);
+  assertEquals(calls, [
+    "https://finance.yahoo.com/quote/CSPX.L/",
+    "https://finance.yahoo.com/quote/EMPTY/",
+  ]);
+
+  await rejects(fetchTickerHoldings("CSPX.L", () => Promise.resolve(new Response(null, { status: 503 })), 900_000), /503/);
+  assertEquals(await fetchTickerHoldings("CSPX.L", request, 900_001), expected);
 });
