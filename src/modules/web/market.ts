@@ -117,6 +117,13 @@ export type TickerHolding = {
   weightPct: number;
 };
 
+type TickerHoldings = { holdings: TickerHolding[]; complete: boolean };
+
+// These listings share the Irish VanEck fund (IE00BMC38736).
+const VANECK_SEMICONDUCTOR_LISTINGS = new Set(["SMH.L", "SMGB.L", "VVSM.DE", "SMH.MI", "SMH.PA", "SMHV.SW"]);
+const VANECK_SEMICONDUCTOR_HOLDINGS =
+  "https://www.vaneck.com/Main/HoldingsBlock/GetContent/?blockid=194732&pageid=233164&ticker=UCTSMH&reactlang=en&reactctr=uk";
+
 export type TickerSnapshot = {
   symbol: string;
   name: string;
@@ -496,7 +503,7 @@ type CacheEntry<T> = { expiresAt: number; value: T };
 const searchCache = new Map<string, CacheEntry<TickerSearchResult[]>>();
 const chartCache = new Map<string, CacheEntry<TickerChartData>>();
 const snapshotCache = new Map<string, CacheEntry<TickerSnapshot>>();
-const holdingsCache = new Map<string, CacheEntry<Promise<TickerHolding[]>>>();
+const holdingsCache = new Map<string, CacheEntry<Promise<TickerHoldings>>>();
 
 export function clearMarketCaches() {
   searchCache.clear();
@@ -519,45 +526,89 @@ function readYahooHoldings(html: string, encodedSymbol: string): TickerHolding[]
     if (!Array.isArray(rows)) continue;
     const holdings: TickerHolding[] = [];
     for (const row of rows) {
-      const symbol = typeof row?.symbol === "string" ? row.symbol.trim() : "";
+      const ticker = typeof row?.symbol === "string" ? sanitizeSymbol(row.symbol) : null;
+      const symbol = ticker && /^[A-Z0-9^]/.test(ticker) ? ticker : "";
       const name = typeof row?.holdingName === "string" ? row.holdingName.trim() : "";
       const weight = finiteOrNull(row?.holdingPercent?.raw);
       if ((!name && !symbol) || weight === null || !Number.isFinite(weight * 100)) continue;
       holdings.push({ symbol, name: name || symbol, weightPct: weight * 100 });
     }
-    return holdings.sort((a, b) => Math.abs(b.weightPct) - Math.abs(a.weightPct)).slice(0, 10);
+    return holdings;
   }
   return [];
+}
+
+async function fetchVanEckSemiconductorHoldings(request: typeof fetch): Promise<TickerHolding[]> {
+  return await logFetch("Web VanEck semiconductor UCITS holdings", async () => {
+    const response = await request(VANECK_SEMICONDUCTOR_HOLDINGS, {
+      headers: YAHOO_HEADERS,
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`VanEck returned HTTP ${response.status} for holdings.`);
+    }
+    const { data } = await response.json();
+    if (data?.Ticker !== "UCTSMH" || data.IsTopTen !== false || !Array.isArray(data.Holdings)) {
+      throw new Error("VanEck did not return the full UCITS fund holdings.");
+    }
+    const rows: { AssetClass?: unknown; Label?: unknown; HoldingName?: unknown; Weight?: unknown }[] = data.Holdings;
+    const holdings: TickerHolding[] = [];
+    for (const row of rows) {
+      if (row?.AssetClass !== "Stock") continue;
+      const symbol = typeof row.Label === "string"
+        ? row.Label.trim().match(/^([A-Z0-9][A-Z0-9.-]*) US$/)?.[1] ?? ""
+        : "";
+      const name = typeof row.HoldingName === "string" ? row.HoldingName.trim() : "";
+      const weightPct = typeof row.Weight === "string" && row.Weight.trim() ? Number(row.Weight) : NaN;
+      if ((!name && !symbol) || !Number.isFinite(weightPct)) continue;
+      holdings.push({ symbol, name: name || symbol, weightPct });
+    }
+    if (!holdings.length || holdings.length !== Number(data.TotalAmount)) {
+      throw new Error("VanEck returned an incomplete list of holdings.");
+    }
+    return holdings;
+  });
 }
 
 export async function fetchTickerHoldings(
   rawSymbol: string,
   request: typeof fetch = fetch,
   nowMs = Date.now(),
-): Promise<TickerHolding[]> {
+): Promise<TickerHoldings> {
   const symbol = sanitizeSymbol(rawSymbol);
   if (!symbol) throw new Error("Invalid ticker symbol.");
   const cached = holdingsCache.get(symbol);
   if (cached && cached.expiresAt > nowMs) return cached.value;
 
-  const encoded = encodeURIComponent(symbol);
-  const value = logFetch(`Web Yahoo holdings ${symbol}`, async () => {
-    // The public quote page can fail over Deno's HTTP/2 transport.
-    using client = Deno.createHttpClient({ http2: false });
-    const options: RequestInit & { client: Deno.HttpClient } = {
-      client,
-      headers: { ...YAHOO_HEADERS, Accept: "text/html" },
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-    };
-    const response = await request(`https://finance.yahoo.com/quote/${encoded}/`, options);
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (response.status === 404) return [];
-      throw new Error(`Yahoo Finance returned HTTP ${response.status} for holdings.`);
+  const sortByWeight = (holdings: TickerHolding[]) =>
+    holdings.sort((a, b) => Math.abs(b.weightPct) - Math.abs(a.weightPct));
+  const value = (async () => {
+    if (VANECK_SEMICONDUCTOR_LISTINGS.has(symbol)) {
+      const holdings = await fetchVanEckSemiconductorHoldings(request).catch(() => null);
+      if (holdings) return { holdings: sortByWeight(holdings), complete: true };
     }
-    return readYahooHoldings(await response.text(), encoded);
-  });
+    const encoded = encodeURIComponent(symbol);
+    const holdings = await logFetch(`Web Yahoo holdings ${symbol}`, async () => {
+      // The public quote page can fail over Deno's HTTP/2 transport.
+      using client = Deno.createHttpClient({ http2: false });
+      const options: RequestInit & { client: Deno.HttpClient } = {
+        client,
+        headers: { ...YAHOO_HEADERS, Accept: "text/html" },
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      };
+      const response = await request(`https://finance.yahoo.com/quote/${encoded}/`, options);
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (response.status === 404) return [];
+        throw new Error(`Yahoo Finance returned HTTP ${response.status} for holdings.`);
+      }
+      return readYahooHoldings(await response.text(), encoded);
+    });
+    return { holdings: sortByWeight(holdings), complete: false };
+  })();
   const entry = { expiresAt: nowMs + 15 * 60_000, value };
   holdingsCache.set(symbol, entry);
   if (holdingsCache.size > 200) {

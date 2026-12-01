@@ -516,8 +516,7 @@ export function createWebHttpHandler(
 
         const tickerHoldingsMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/holdings$/);
         if (method === "GET" && tickerHoldingsMatch) {
-          const holdings = await fetchTickerHoldings(decodeURIComponent(tickerHoldingsMatch[1]), fetcher, now());
-          return jsonResponse({ holdings });
+          return jsonResponse(await fetchTickerHoldings(decodeURIComponent(tickerHoldingsMatch[1]), fetcher, now()));
         }
 
         const tickerContextMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/context$/);

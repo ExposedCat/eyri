@@ -286,10 +286,12 @@
 
           <section id="ticker-holdings-card" class="fund-holdings-section hidden" aria-labelledby="ticker-holdings-title">
             <div class="section-bar">
-              <h2 id="ticker-holdings-title">Top holdings</h2>
-              <a id="ticker-holdings-source" class="section-meta hidden" target="_blank" rel="noreferrer">Yahoo Finance</a>
+              <h2 id="ticker-holdings-title">Holdings</h2>
+              <span id="ticker-holdings-count" class="section-meta" aria-live="polite"></span>
             </div>
-            <div id="ticker-holdings-body"></div>
+            <p id="ticker-holdings-status" class="subtle-note" role="status"></p>
+            <ul id="ticker-holdings-list" class="fund-holdings" role="list"></ul>
+            <button id="ticker-holdings-more" class="r-btn hidden" type="button" aria-controls="ticker-holdings-list">Load more</button>
           </section>
         </section>
       </main>

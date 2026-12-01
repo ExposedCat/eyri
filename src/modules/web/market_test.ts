@@ -244,17 +244,17 @@ Deno.test("ETF holdings use the matching embedded summary and cache valid weight
     const body = String(url).endsWith("/CSPX.L/") ? html : summary("EMPTY", []);
     return Promise.resolve(new Response(body));
   };
-  const expected = [
+  const expected = { complete: false, holdings: [
     { symbol: "BBB", name: "BBB", weightPct: 12.5 },
     { symbol: "AAA", name: "A & A", weightPct: 6.25 },
     { symbol: "", name: "Futures", weightPct: -2 },
-  ];
+  ] };
   assertEquals(await Promise.all([
     fetchTickerHoldings("cspx.l", request, 0),
     fetchTickerHoldings("CSPX.L", request, 1),
   ]), [expected, expected]);
-  assertEquals(await fetchTickerHoldings("EMPTY", request, 0), []);
-  assertEquals(await fetchTickerHoldings("EMPTY", request, 1), []);
+  assertEquals(await fetchTickerHoldings("EMPTY", request, 0), { holdings: [], complete: false });
+  assertEquals(await fetchTickerHoldings("EMPTY", request, 1), { holdings: [], complete: false });
   assertEquals(calls, [
     "https://finance.yahoo.com/quote/CSPX.L/",
     "https://finance.yahoo.com/quote/EMPTY/",
@@ -262,4 +262,34 @@ Deno.test("ETF holdings use the matching embedded summary and cache valid weight
 
   await rejects(fetchTickerHoldings("CSPX.L", () => Promise.resolve(new Response(null, { status: 503 })), 900_000), /503/);
   assertEquals(await fetchTickerHoldings("CSPX.L", request, 900_001), expected);
+});
+
+Deno.test("VanEck UCITS holdings use the full issuer list and fall back when the issuer returns the wrong fund", async () => {
+  clearMarketCaches();
+  const stocks = Array.from({ length: 25 }, (_, index) => ({
+    AssetClass: "Stock", Label: `TEST${index} US`, HoldingName: `Test ${index}`, Weight: String(index),
+  }));
+  const data = {
+    Ticker: "UCTSMH", IsTopTen: false, TotalAmount: "25",
+    Holdings: [...stocks, { AssetClass: "Cash", Label: "--", HoldingName: "Other/Cash", Weight: "0.01" }],
+  };
+  const request: typeof fetch = (input) => {
+    const url = new URL(String(input));
+    assertEquals(url.hostname, "www.vaneck.com");
+    assertEquals(url.searchParams.get("ticker"), "UCTSMH");
+    return Promise.resolve(Response.json({ data }));
+  };
+  const result = await fetchTickerHoldings("SMH.L", request, 0);
+  assertEquals(result.complete, true);
+  assertEquals(result.holdings.length, 25);
+  assertEquals(result.holdings[0], { symbol: "TEST24", name: "Test 24", weightPct: 24 });
+  assertEquals(await fetchTickerHoldings("SMGB.L", request, 0), result);
+
+  const fallback: typeof fetch = (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === "www.vaneck.com") return Promise.resolve(Response.json({ data: { ...data, Ticker: "SMH" } }));
+    assertEquals(url.href, "https://finance.yahoo.com/quote/SMH.L/");
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+  assertEquals(await fetchTickerHoldings("SMH.L", fallback, 900_000), { holdings: [], complete: false });
 });

@@ -11,6 +11,7 @@
   const CHEVRON = `<svg class="dd-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
   const OCC_PATTERN = /^([A-Z]{1,6})\d{6}[CP]\d{8}$/;
   const LOCAL_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const HOLDINGS_PAGE_SIZE = 10;
   const DERIVATIVE_TYPES = new Set(["OPT", "WAR", "FOP", "IOPT", "OPTION", "WARRANT"]);
   const UPPERCASE_WORDS = new Set(["ETF", "ETN", "ADR", "PLC", "AG", "SA", "SE", "NV", "LP", "LLC", "REIT", "UCITS", "USD", "EUR", "GBP", "II", "III", "IV", "S&P", "MSCI", "AI", "AMD", "IBM", "ASML", "NVIDIA"]);
   const SECTION_SUBVIEWS = {
@@ -2077,37 +2078,57 @@
     const cached = state.tickerHoldings;
     if (cached?.symbol === symbol && cached.expiresAt > Date.now()) return;
 
-    const entry = { symbol, expiresAt: Infinity };
+    const entry = { symbol, expiresAt: Infinity, holdings: [], complete: false, shown: 0 };
     state.tickerHoldings = entry;
-    const body = $("ticker-holdings-body");
-    const source = $("ticker-holdings-source");
-    source.classList.add("hidden");
-    body.innerHTML = '<p class="subtle-note" role="status">Loading holdings…</p>';
-    const encoded = encodeURIComponent(symbol);
-    const data = await api(`/api/ticker/${encoded}/holdings`).catch(() => null);
+    const status = $("ticker-holdings-status");
+    $("ticker-holdings-count").textContent = "";
+    $("ticker-holdings-list").replaceChildren();
+    $("ticker-holdings-more").classList.add("hidden");
+    status.classList.remove("hidden");
+    status.textContent = "Loading holdings…";
+    const data = await api(`/api/ticker/${encodeURIComponent(symbol)}/holdings`).catch(() => null);
     if (state.tickerHoldings !== entry) return;
     entry.expiresAt = Date.now() + (data ? 15 : 1) * 60_000;
-
-    const holdings = data?.holdings ?? [];
-    if (!holdings.length) {
-      body.innerHTML = '<p class="subtle-note" role="status">Holdings data is unavailable.</p>';
+    entry.holdings = data?.holdings ?? [];
+    entry.complete = data?.complete === true;
+    if (!entry.holdings.length) {
+      status.textContent = "Holdings data is unavailable.";
       return;
     }
 
+    status.classList.add("hidden");
+    showMoreTickerHoldings(entry);
+  }
+
+  function showMoreTickerHoldings(entry) {
+    const { holdings, shown } = entry;
     const largest = Math.max(...holdings.map(({ weightPct }) => Math.abs(weightPct))) || 1;
-    body.innerHTML = `<ul class="fund-holdings" role="list">${holdings.map(({ symbol, name, weightPct }) => `
-      <li class="fund-holding">
-        <div class="fund-holding-name">
-          <strong>${escapeHtml(name)}</strong>
-          ${symbol && symbol !== name ? `<span>${escapeHtml(symbol)}</span>` : ""}
+    const end = Math.min(shown + HOLDINGS_PAGE_SIZE, holdings.length);
+    const list = $("ticker-holdings-list");
+    const compareIcon = $("ticker-compare-btn").querySelector("svg").outerHTML;
+    list.insertAdjacentHTML("beforeend", holdings.slice(shown, end).map(({ symbol, name, weightPct }) => {
+      const ticker = escapeHtml(symbol);
+      const label = `<span class="rail-sym">${escapeHtml(name)}</span>
+        ${symbol && symbol !== name ? `<span class="rail-sub">${ticker}</span>` : ""}`;
+      return `<li class="fund-holding${symbol ? " clickable" : ""}">
+        <div class="fund-holding-name rail-sym-line">
+          ${symbol ? `
+            <a class="fund-holding-link" href="#/t/${encodeURIComponent(symbol)}" data-open-holding="${ticker}">${label}</a>
+            <button class="compare-btn" type="button" data-compare-holding="${ticker}" aria-label="Compare ${ticker}">${compareIcon}</button>
+          ` : `<span>${label}</span>`}
         </div>
         <span class="fund-holding-bar" aria-hidden="true">
           <span class="${weightPct < 0 ? "negative" : ""}" style="width:${Math.abs(weightPct) / largest * 100}%"></span>
         </span>
-        <span class="fund-holding-weight">${weightPct.toFixed(2)}%</span>
-      </li>`).join("")}</ul>`;
-    source.href = `https://finance.yahoo.com/quote/${encoded}/`;
-    source.classList.remove("hidden");
+        <span class="weight-pct">${weightPct.toFixed(2)}%</span>
+      </li>`;
+    }).join(""));
+    list.querySelectorAll("[data-compare-holding]").forEach((button) => renderCompareButton(button, button.dataset.compareHolding));
+    entry.shown = end;
+    const count = end < holdings.length ? `${end} of ${holdings.length}` : String(end);
+    $("ticker-holdings-count").textContent = entry.complete ? `${count} holdings` : `Top ${count} available`;
+    $("ticker-holdings-more").classList.toggle("hidden", end === holdings.length);
+    if (shown) list.children[shown]?.querySelector("a")?.focus({ preventScroll: true });
   }
 
   function renderPositionCard() {
@@ -2202,6 +2223,8 @@
     star.setAttribute("aria-pressed", String(state.comparisonSaved));
     star.title = state.comparisonSaved ? "Unsave comparison" : "Save comparison";
     renderCompareButton();
+    $("ticker-holdings-list").querySelectorAll("[data-compare-holding]").forEach((button) =>
+      renderCompareButton(button, button.dataset.compareHolding));
   }
 
   function renderComparisonPositions() {
@@ -2627,6 +2650,21 @@
       const chart = state.tickerData;
       toggleComparison(state.activeSymbol, chart?.symbol, chart?.name);
     });
+    $("ticker-holdings-list").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-compare-holding]");
+      if (button) {
+        const ticker = button.dataset.compareHolding;
+        const holding = state.tickerHoldings?.holdings.find(({ symbol }) => symbol === ticker);
+        toggleComparison(ticker, ticker, holding?.name);
+      }
+      const link = event.target.closest("[data-open-holding]");
+      if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const stage = link.closest(".stage");
+      openTicker(link.dataset.openHolding);
+      stage.scrollTop = 0;
+    });
+    $("ticker-holdings-more").addEventListener("click", () => showMoreTickerHoldings(state.tickerHoldings));
     bindSegment("ticker-range-group", (btn) => {
       state.tickerRange = btn.dataset.trange;
       if (state.mainView === "comparison") loadComparisonView({ positions: false });
