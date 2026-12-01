@@ -854,7 +854,7 @@ window.EyriCharts = (() => {
     };
   }
 
-  function comparisonRenderer(canvas, { series, formatTime, onHover }) {
+  function comparisonRenderer(canvas, { series, fill, formatTime, onHover }) {
     const valuesByTime = new Map();
     let min = 0;
     let max = 0;
@@ -914,17 +914,40 @@ window.EyriCharts = (() => {
         ctx.fillText(label, x, bottom + 10);
       }
 
-      ctx.lineWidth = 2;
-      ctx.lineJoin = "round";
-      for (const { color, points } of series) {
-        ctx.strokeStyle = comparisonColor(color);
+      const trace = (points) => {
         ctx.beginPath();
         const first = points[0];
         ctx.moveTo(xFor(indices.get(first.time)), yFor(first.value));
         for (let i = 1; i < points.length; i++) {
           ctx.lineTo(xFor(indices.get(points[i].time)), yFor(points[i].value));
         }
-        if (points.length === 1) ctx.arc(xFor(indices.get(first.time)), yFor(first.value), 2, 0, Math.PI * 2);
+      };
+
+      if (fill) {
+        ctx.save();
+        ctx.globalAlpha = 0.12;
+        const zero = yFor(0);
+        for (const { color, points } of series) {
+          if (points.length < 2) continue;
+          trace(points);
+          ctx.lineTo(xFor(indices.get(points.at(-1).time)), zero);
+          ctx.lineTo(xFor(indices.get(points[0].time)), zero);
+          ctx.closePath();
+          ctx.fillStyle = comparisonColor(color);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      for (const { color, points } of series) {
+        ctx.strokeStyle = comparisonColor(color);
+        trace(points);
+        if (points.length === 1) {
+          const point = points[0];
+          ctx.arc(xFor(indices.get(point.time)), yFor(point.value), 2, 0, Math.PI * 2);
+        }
         ctx.stroke();
       }
 

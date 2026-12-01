@@ -48,10 +48,10 @@
 
         <div id="comparison-row" class="hidden">
           <button id="comparison-home" class="home-row" type="button">
-            <span class="home-line"><span>Comparison</span><strong id="comparison-count"></strong></span>
+            <span class="home-line"><span id="comparison-name">Comparison</span><strong id="comparison-count"></strong></span>
             <span class="home-line"><span id="comparison-tickers" class="home-sub"></span></span>
           </button>
-          <button id="comparison-star" class="star-btn" type="button" title="Save comparison" aria-label="Save comparison" aria-pressed="false">
+          <button id="comparison-star" class="star-btn" type="button" title="Save comparison" aria-label="Save comparison" aria-pressed="false" aria-haspopup="dialog">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
           </button>
         </div>
@@ -265,9 +265,10 @@
                 <button class="text-toggle active" id="ticker-toggle-ext" type="button">Pre/Post</button>
                 <button class="text-toggle active hidden" id="ticker-toggle-trades" type="button">My trades</button>
               </div>
-              <button id="comparison-dismiss" class="icon-btn hidden" type="button" title="Dismiss comparison" aria-label="Dismiss comparison">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
-              </button>
+              <div id="comparison-toggles" class="chart-toggles hidden">
+                <button class="text-toggle" id="comparison-align" type="button" aria-pressed="false">Align start</button>
+                <button class="text-toggle" id="comparison-fill" type="button" aria-pressed="false">Fill</button>
+              </div>
             </div>
           </div>
 
@@ -321,6 +322,18 @@
 
       <div id="broker-popover" class="popover hidden"></div>
       <div id="account-popover" class="popover hidden"></div>
+      <dialog id="comparison-save-dialog" class="popover comparison-save-dialog" aria-labelledby="comparison-save-label">
+        <form id="comparison-save-form">
+          <label id="comparison-save-label" class="popover-title" for="comparison-name-input">Comparison name</label>
+          <div class="search-field">
+            <input id="comparison-name-input" type="text" autocomplete="off" maxlength="60" required autofocus>
+          </div>
+          <div class="chart-toggles comparison-save-actions">
+            <button id="comparison-save-cancel" class="r-btn" type="button">Cancel</button>
+            <button class="r-btn active" type="submit">Save</button>
+          </div>
+        </form>
+      </dialog>
     </div>
   </div>
 

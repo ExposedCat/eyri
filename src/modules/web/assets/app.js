@@ -82,7 +82,9 @@
     tickerHoldings: null,
     tickerChartHandle: null,
     comparison: new Map(),
-    comparisonSaved: false,
+    comparisonName: "",
+    comparisonAlign: false,
+    comparisonFill: false,
     comparisonLoad: null,
     countdownTimer: null,
     refreshTimer: null,
@@ -470,7 +472,9 @@
     state.personalData = null;
     state.tickerData = null;
     state.comparison.clear();
-    state.comparisonSaved = false;
+    state.comparisonName = "";
+    state.comparisonAlign = false;
+    state.comparisonFill = false;
     showLogin();
   }
 
@@ -756,7 +760,7 @@
     $("portfolio-home-mobile").classList.toggle("active", view === "personal");
     $("comparison-home").classList.toggle("active", comparing);
     $("comparison-heading").classList.toggle("hidden", !comparing);
-    $("comparison-dismiss").classList.toggle("hidden", !comparing);
+    $("comparison-toggles").classList.toggle("hidden", !comparing);
     $("comparison-positions").classList.toggle("hidden", !comparing);
     $("personal-view").classList.toggle("hidden", view !== "personal");
     $("ticker-view").classList.toggle("hidden", view === "personal");
@@ -2105,7 +2109,7 @@
     const cached = state.tickerHoldings;
     if (cached?.symbol === symbol && cached.expiresAt > Date.now()) return;
 
-    const entry = { symbol, expiresAt: Infinity, holdings: [], shown: 0 };
+    const entry = { symbol, expiresAt: Infinity, holdings: [], total: null, shown: 0 };
     state.tickerHoldings = entry;
     const status = $("ticker-holdings-status");
     $("ticker-holdings-count").textContent = "";
@@ -2117,6 +2121,7 @@
     if (state.tickerHoldings !== entry) return;
     entry.expiresAt = Date.now() + (data ? 15 : 1) * 60_000;
     entry.holdings = data?.holdings ?? [];
+    if (data?.complete === true) entry.total = entry.holdings.length;
     if (!entry.holdings.length) {
       status.textContent = "Holdings data is unavailable.";
       return;
@@ -2154,7 +2159,7 @@
     }).join(""));
     list.querySelectorAll("[data-compare-holding]").forEach((button) => renderCompareButton(button, button.dataset.compareHolding));
     entry.shown = end;
-    $("ticker-holdings-count").textContent = `${end}/${holdings.length}`;
+    $("ticker-holdings-count").textContent = `${end}/${entry.total ?? "?"}`;
     $("ticker-holdings-actions").classList.toggle("hidden", end === holdings.length);
     if (shown) list.children[shown]?.querySelector("a")?.focus({ preventScroll: true });
   }
@@ -2217,24 +2222,35 @@
 
   function restoreComparison() {
     try {
-      const entries = JSON.parse(localStorage.getItem(comparisonStorageKey()) ?? "[]");
+      const saved = JSON.parse(localStorage.getItem(comparisonStorageKey()) ?? "null");
+      const entries = Array.isArray(saved) ? saved : saved?.entries ?? [];
       for (const [symbol, entry] of entries) {
         if (typeof symbol !== "string" || typeof entry?.ticker !== "string" || typeof entry.name !== "string" ||
           typeof entry.color !== "string") continue;
         const color = COMPARISON_PALETTE.includes(entry.color) ? entry.color : nextComparisonColor();
         state.comparison.set(symbol, { ...entry, color });
       }
+      if (state.comparison.size) {
+        const name = typeof saved?.name === "string" ? saved.name.trim() : "";
+        state.comparisonName = name || "Comparison";
+        state.comparisonAlign = saved?.align === true;
+        state.comparisonFill = saved?.fill === true;
+      }
     } catch {
       // An invalid saved comparison should not prevent the workspace from opening.
     }
-    state.comparisonSaved = state.comparison.size > 0;
     renderComparisonSummary();
   }
 
   function updateComparison() {
-    if (!state.comparison.size) state.comparisonSaved = false;
-    if (state.comparisonSaved) {
-      localStorage.setItem(comparisonStorageKey(), JSON.stringify([...state.comparison]));
+    if (!state.comparison.size) state.comparisonName = "";
+    if (state.comparisonName) {
+      localStorage.setItem(comparisonStorageKey(), JSON.stringify({
+        name: state.comparisonName,
+        entries: [...state.comparison],
+        align: state.comparisonAlign,
+        fill: state.comparisonFill,
+      }));
     } else {
       localStorage.removeItem(comparisonStorageKey());
     }
@@ -2244,16 +2260,25 @@
   function renderComparisonSummary() {
     const entries = [...state.comparison.values()];
     $("comparison-row").classList.toggle("hidden", !entries.length);
+    $("comparison-name").textContent = state.comparisonName || "Comparison";
     $("comparison-count").textContent = entries.length;
     $("comparison-tickers").textContent = entries.map(({ ticker }) => ticker).join(", ");
-    $("comparison-title").textContent = entries.map(({ name }) => Array.from(name).slice(0, 10).join("").trimEnd()).join(", ");
+    $("comparison-title").textContent = state.comparisonName ||
+      entries.map(({ name }) => Array.from(name).slice(0, 10).join("").trimEnd()).join(", ");
     $("comparison-badges").innerHTML = entries.map(({ ticker, color }) =>
       `<span class="ticker-label" style="--ticker-color:var(--comparison-${color})">${escapeHtml(ticker)}</span>`
     ).join("");
     const star = $("comparison-star");
-    star.classList.toggle("active", state.comparisonSaved);
-    star.setAttribute("aria-pressed", String(state.comparisonSaved));
-    star.title = state.comparisonSaved ? "Unsave comparison" : "Save comparison";
+    const saved = Boolean(state.comparisonName);
+    star.classList.toggle("active", saved);
+    star.setAttribute("aria-pressed", String(saved));
+    star.setAttribute("aria-haspopup", saved ? "false" : "dialog");
+    star.title = saved ? "Unsave comparison" : "Save comparison";
+    star.setAttribute("aria-label", star.title);
+    for (const [id, enabled] of [["comparison-align", state.comparisonAlign], ["comparison-fill", state.comparisonFill]]) {
+      $(id).classList.toggle("active", enabled);
+      $(id).setAttribute("aria-pressed", String(enabled));
+    }
     renderCompareButton();
     $("ticker-holdings-list").querySelectorAll("[data-compare-holding]").forEach((button) =>
       renderCompareButton(button, button.dataset.compareHolding));
@@ -2290,20 +2315,34 @@
 
   function renderComparisonChart(range) {
     const intraday = range === "1d" || range === "5d";
-    const series = [...state.comparison].flatMap(([symbol, entry]) => {
+    const datasets = [...state.comparison].flatMap(([symbol, entry]) => {
       const chart = state.tickerCache.get(`${symbol}|${range}`);
       const bars = chart?.bars ?? [];
       const base = (range === "1d" ? chart?.previousClose : null) || bars[0]?.open;
-      if (!base) return [];
-      const points = bars.map((bar) => ({
+      const prices = bars.map((bar) => ({
         time: intraday ? bar.time : Date.parse(bar.date),
-        value: ((bar.close - base) / base) * 100,
-      })).filter(({ time, value }) => isNumber(time) && isNumber(value));
-      return points.length ? [{ ...entry, points }] : [];
+        close: bar.close,
+      })).filter(({ time, close }) => isNumber(time) && isNumber(close));
+      return prices.length ? [{ ...entry, base, prices }] : [];
+    });
+
+    const start = state.comparisonAlign && datasets.length
+      ? Math.max(...datasets.map(({ prices }) => prices[0].time))
+      : null;
+    const noOverlap = start !== null && datasets.some(({ prices }) => prices.at(-1).time < start);
+    const series = noOverlap ? [] : datasets.flatMap(({ ticker, color, base, prices }) => {
+      if (start !== null) {
+        base = prices.findLast(({ time }) => time <= start)?.close;
+        prices = [{ time: start, close: base }, ...prices.filter(({ time }) => time > start)];
+      }
+      if (!base) return [];
+      const points = prices.map(({ time, close }) => ({ time, value: ((close - base) / base) * 100 }))
+        .filter(({ value }) => isNumber(value));
+      return points.length ? [{ ticker, color, points }] : [];
     });
 
     const empty = $("ticker-chart-empty");
-    empty.textContent = "No price bars available for this range.";
+    empty.textContent = noOverlap ? "No shared trading period for this range." : "No price bars available for this range.";
     empty.classList.toggle("hidden", Boolean(series.length));
     $("ticker-chart-loader").classList.add("hidden");
     if (!series.length) {
@@ -2314,6 +2353,7 @@
     const tooltip = $("ticker-chart-tooltip");
     const config = {
       series,
+      fill: state.comparisonFill,
       formatTime: (time) => intraday ? formatLocalTime(time) : formatShortDate(new Date(time).toISOString().slice(0, 10)),
       onHover: (info) => {
         tooltip.classList.toggle("hidden", !info);
@@ -2518,6 +2558,7 @@
     $("search-open-mobile").addEventListener("click", openSearch);
 
     window.addEventListener("keydown", (event) => {
+      if ($("comparison-save-dialog").open) return;
       if (event.key === "Escape") closePopovers();
       if ((event.key === "/" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")) &&
         !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
@@ -2566,15 +2607,34 @@
       switchMainView("comparison");
     });
     $("comparison-star").addEventListener("click", () => {
-      state.comparisonSaved = !state.comparisonSaved;
+      if (!state.comparisonName) {
+        $("comparison-name-input").value = "";
+        $("comparison-save-dialog").showModal();
+        return;
+      }
+      state.comparisonName = "";
       updateComparison();
     });
-    $("comparison-dismiss").addEventListener("click", () => {
-      state.comparison.clear();
+    $("comparison-save-cancel").addEventListener("click", () => $("comparison-save-dialog").close());
+    $("comparison-save-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = $("comparison-name-input");
+      const name = input.value.trim();
+      if (!name) {
+        input.value = "";
+        input.reportValidity();
+        return;
+      }
+      state.comparisonName = name;
       updateComparison();
-      if (state.activeSymbol) openTicker(state.activeSymbol);
-      else switchMainView("personal");
+      $("comparison-save-dialog").close();
     });
+    const applyComparisonSettings = () => {
+      updateComparison();
+      renderComparisonChart(state.tickerRange);
+    };
+    bindToggle("comparison-align", "comparisonAlign", applyComparisonSettings);
+    bindToggle("comparison-fill", "comparisonFill", applyComparisonSettings);
     $("broker-status").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("broker-status-mobile").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("account-btn").addEventListener("click", (event) => openPopover("account-popover", event.currentTarget, renderAccountPopover));

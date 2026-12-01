@@ -293,3 +293,45 @@ Deno.test("VanEck UCITS holdings use the full issuer list and fall back when the
   };
   assertEquals(await fetchTickerHoldings("SMH.L", fallback, 900_000), { holdings: [], complete: false });
 });
+
+Deno.test("iShares Momentum holdings use the issuer's equity count and percentage weights", async () => {
+  clearMarketCaches();
+  const columns = {
+    assetClass: { value: ["Equity", "Cash", "Equity", "Futures"] },
+    ticker: { value: ["AAA", "USD", "BBB", "ESZ6"] },
+    issueName: { value: ["A & A", "US Dollar", "B & B", "Futures"] },
+    holdingPercent: { value: [2.4, 0.1, 4.7, 0] },
+  };
+  const response = (dataPointsByNameMap: unknown) => Response.json({
+    productId: 285208,
+    componentsByNameMap: {
+      holdings: { containersByNameMap: { all: { hasData: true, dataPointsByNameMap } } },
+    },
+  });
+  const request: typeof fetch = (input) => {
+    const url = new URL(String(input));
+    assertEquals(url.hostname, "www.ishares.com");
+    assertEquals(url.searchParams.get("portfolioId"), "285208");
+    assertEquals(url.searchParams.get("component"), "holdings.all");
+    return Promise.resolve(response(columns));
+  };
+  const result = await fetchTickerHoldings("IUMO.L", request, 0);
+  assertEquals(result, {
+    complete: true,
+    holdings: [
+      { symbol: "BBB", name: "B & B", weightPct: 4.7 },
+      { symbol: "AAA", name: "A & A", weightPct: 2.4 },
+    ],
+  });
+  assertEquals(await fetchTickerHoldings("QDVA.DE", request, 0), result);
+
+  const fallback: typeof fetch = (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === "www.ishares.com") {
+      return Promise.resolve(response({ ...columns, holdingPercent: { value: [2.4] } }));
+    }
+    assertEquals(url.href, "https://finance.yahoo.com/quote/IUMO.L/");
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+  assertEquals(await fetchTickerHoldings("IUMO.L", fallback, 900_000), { holdings: [], complete: false });
+});

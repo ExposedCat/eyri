@@ -421,6 +421,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .popover-item:hover, .popover-item.active { background: var(--bg-active); }
 .popover-item.danger { color: var(--red); }
+.comparison-save-dialog { width: 320px; border: 1px solid var(--line); padding: 14px; color: var(--text); }
+.comparison-save-dialog .popover-title { padding: 0 0 8px; }
+.comparison-save-dialog::backdrop { background: color-mix(in srgb, var(--bg) 70%, transparent); }
+.comparison-save-actions { justify-content: flex-end; margin-top: 12px; }
 .status-text { display: inline-flex; align-items: center; gap: 6px; font-weight: var(--font-weight-550); font-size: var(--font-size-12-5); color: var(--text-2); }
 .status-text.ready { color: var(--green); }
 .status-text.recovering { color: var(--amber); }
@@ -560,7 +564,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #comparison-home { width: 100%; margin: 0; }
 #comparison-home .home-line:last-child { padding-right: 24px; }
 #comparison-star { position: absolute; right: 6px; bottom: 7px; }
-#comparison-tickers, #comparison-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#comparison-name, #comparison-tickers, #comparison-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-foot { display: flex; align-items: center; gap: 4px; padding: 8px 10px 10px; }
 .rail-head {
   padding: 4px 14px 10px;
@@ -758,7 +762,6 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .range-strip { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .range-strip::-webkit-scrollbar { display: none; }
 .r-btn { font-size: var(--font-size-13-5); padding: 6px 10px; flex-shrink: 0; }
-#comparison-dismiss { margin-left: auto; }
 
 .chart-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .text-toggle {
@@ -883,7 +886,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .range-bar-ends { display: flex; justify-content: space-between; font-size: var(--font-size-13); color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 #ticker-view.unavailable :is(.hero-figure-row, .market-pulse, .session-ribbon-section) { display: none; }
-#ticker-view.comparison :is(.ticker-title-bar, .hero-figure-row, .chart-toggles, #ticker-range-52w, .session-ribbon-section, #ticker-position-card, #ticker-holdings-card),
+#ticker-view.comparison :is(.ticker-title-bar, .hero-figure-row, .chart-toggles:not(#comparison-toggles), #ticker-range-52w, .session-ribbon-section, #ticker-position-card, #ticker-holdings-card),
 #comparison-positions:empty { display: none; }
 #comparison-positions { margin: 0; }
 .session-ribbon-section, .position-section, .fund-holdings-section { padding: 20px 22px 22px; border-radius: 16px; background: var(--bg-rail); }

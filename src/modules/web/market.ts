@@ -124,6 +124,10 @@ const VANECK_SEMICONDUCTOR_LISTINGS = new Set(["SMH.L", "SMGB.L", "VVSM.DE", "SM
 const VANECK_SEMICONDUCTOR_HOLDINGS =
   "https://www.vaneck.com/Main/HoldingsBlock/GetContent/?blockid=194732&pageid=233164&ticker=UCTSMH&reactlang=en&reactctr=uk";
 
+// These listings share the iShares USA Momentum fund (IE00BD1F4N50).
+const ISHARES_MOMENTUM_LISTINGS = new Set(["IUMO.L", "IUMF.L", "QDVA.DE", "IUMO.SW"]);
+const ISHARES_MOMENTUM_PRODUCT_ID = 285208;
+
 export type TickerSnapshot = {
   symbol: string;
   name: string;
@@ -572,6 +576,64 @@ async function fetchVanEckSemiconductorHoldings(request: typeof fetch): Promise<
   });
 }
 
+async function fetchISharesMomentumHoldings(request: typeof fetch): Promise<TickerHolding[]> {
+  const url = new URL("https://www.ishares.com/varnish-api/uk-retail01-product-data/product-data/api/v2/get-product-data");
+  url.search = new URLSearchParams({
+    appSubType: "ISHARES",
+    appType: "PRODUCT_PAGE",
+    component: "holdings.all",
+    locale: "en_GB",
+    portfolioId: String(ISHARES_MOMENTUM_PRODUCT_ID),
+    targetSite: "ishares-uk",
+    userType: "individual",
+    excludeContent: "true",
+    asOfDate: "",
+    includeConfig: "true",
+  }).toString();
+
+  return await logFetch("Web iShares USA Momentum holdings", async () => {
+    const response = await request(String(url), {
+      headers: { Accept: "application/json", "X-Application-Id": "pp-ui-csr" },
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`iShares returned HTTP ${response.status} for holdings.`);
+    }
+
+    const data = await response.json();
+    const all = data?.componentsByNameMap?.holdings?.containersByNameMap?.all;
+    if (data?.productId !== ISHARES_MOMENTUM_PRODUCT_ID || !all?.hasData) {
+      throw new Error("iShares did not return the full USA Momentum fund holdings.");
+    }
+    const columns = all.dataPointsByNameMap;
+    const assetClasses: unknown = columns?.assetClass?.value;
+    const tickers: unknown = columns?.ticker?.value;
+    const names: unknown = columns?.issueName?.value;
+    const weights: unknown = columns?.holdingPercent?.value;
+    if (!Array.isArray(assetClasses) || !Array.isArray(tickers) || !Array.isArray(names) ||
+      !Array.isArray(weights) || [tickers, names, weights].some((column) => column.length !== assetClasses.length)) {
+      throw new Error("iShares returned incomplete holdings columns.");
+    }
+
+    const holdings: TickerHolding[] = [];
+    for (const [index, assetClass] of assetClasses.entries()) {
+      // The fund's published count excludes cash and derivative positions.
+      if (assetClass !== "Equity") continue;
+      const ticker = tickers[index];
+      const symbol = typeof ticker === "string" ? sanitizeSymbol(ticker.trim().replace(/\s+/g, "-")) ?? "" : "";
+      const issue = names[index];
+      const name = typeof issue === "string" ? issue.trim() : "";
+      const weightPct = finiteOrNull(weights[index]);
+      if ((!name && !symbol) || weightPct === null) throw new Error("iShares returned an incomplete holding.");
+      holdings.push({ symbol, name: name || symbol, weightPct });
+    }
+    if (!holdings.length) throw new Error("iShares returned no equity holdings.");
+    return holdings;
+  });
+}
+
 export async function fetchTickerHoldings(
   rawSymbol: string,
   request: typeof fetch = fetch,
@@ -585,8 +647,11 @@ export async function fetchTickerHoldings(
   const sortByWeight = (holdings: TickerHolding[]) =>
     holdings.sort((a, b) => Math.abs(b.weightPct) - Math.abs(a.weightPct));
   const value = (async () => {
-    if (VANECK_SEMICONDUCTOR_LISTINGS.has(symbol)) {
-      const holdings = await fetchVanEckSemiconductorHoldings(request).catch(() => null);
+    const fetchIssuerHoldings = VANECK_SEMICONDUCTOR_LISTINGS.has(symbol) ? fetchVanEckSemiconductorHoldings
+      : ISHARES_MOMENTUM_LISTINGS.has(symbol) ? fetchISharesMomentumHoldings
+      : null;
+    if (fetchIssuerHoldings) {
+      const holdings = await fetchIssuerHoldings(request).catch(() => null);
       if (holdings) return { holdings: sortByWeight(holdings), complete: true };
     }
     const encoded = encodeURIComponent(symbol);
