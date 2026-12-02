@@ -4,6 +4,7 @@ import {
   computeMarketSession,
   fetchTickerChart,
   fetchTickerHoldings,
+  fetchTickerSnapshot,
   instrumentName,
   searchTickers,
 } from "./market.ts";
@@ -181,6 +182,49 @@ Deno.test("searchTickers filters and returns normalized results", async () => {
   assertEquals(results[0].symbol, "AAPL");
   assertEquals(results[1].symbol, "VWCE.DE");
   assert(results.every((r) => r.quoteType !== "STORY"));
+});
+
+Deno.test("an intraday chart and snapshot share a request and include a newer timestamped quote", async () => {
+  clearMarketCaches();
+  const start = Date.parse("2026-11-27T14:30:00Z") / 1000;
+  const now = (start + 90) * 1000;
+  let quoteTime = start + 75;
+  let requests = 0;
+  const request = (() => {
+    requests++;
+    return Promise.resolve(Response.json({
+      chart: {
+        result: [{
+          meta: {
+            symbol: "AAPL",
+            regularMarketPrice: 103,
+            regularMarketTime: quoteTime,
+            previousClose: 100,
+            currentTradingPeriod: { regular: { start, end: start + 3600 } },
+          },
+          timestamp: [start, start + 60],
+          indicators: { quote: [{ close: [100, 101] }] },
+        }],
+      },
+    }));
+  }) as typeof fetch;
+
+  const [chart, snapshot] = await Promise.all([
+    fetchTickerChart("AAPL", "1d", request, now),
+    fetchTickerSnapshot("AAPL", request, now),
+  ]);
+  assertEquals(requests, 1);
+  assertEquals(chart.bars.map(({ time, close }) => [time, close]), [
+    [start * 1000, 100],
+    [(start + 60) * 1000, 101],
+    [(start + 75) * 1000, 103],
+  ]);
+  assertEquals(chart.bars.at(-1)?.volume, null);
+  assertEquals(snapshot.sparkline, [100, 101, 103]);
+
+  quoteTime = start + 60;
+  const withOlderQuote = await fetchTickerChart("AAPL", "1d", request, now + 20_000);
+  assertEquals(withOlderQuote.bars.map(({ close }) => close), [100, 101]);
 });
 
 Deno.test("IBKR tradingHours / liquidHours parser handles Black Friday early close and weekend rollover", () => {

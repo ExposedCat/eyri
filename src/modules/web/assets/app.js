@@ -88,6 +88,7 @@
     comparisonLoad: null,
     countdownTimer: null,
     refreshTimer: null,
+    portfolioRefreshTimer: null,
 
     searchLocal: [],
     searchRemote: [],
@@ -479,11 +480,14 @@
   }
 
   function showLogin(errorMsg = null) {
+    state.user = null;
     $("splash").classList.add("hidden");
     $("workspace").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     if (state.countdownTimer) clearInterval(state.countdownTimer);
     if (state.refreshTimer) clearInterval(state.refreshTimer);
+    if (state.portfolioRefreshTimer) clearInterval(state.portfolioRefreshTimer);
+    clearTimeout(chartRevalidateTimer);
 
     const errEl = $("login-error");
     errEl.textContent = errorMsg ?? "";
@@ -673,14 +677,25 @@
     history.replaceState(null, "", routeHash());
 
     refreshAll();
-    if (state.refreshTimer) clearInterval(state.refreshTimer);
-    state.refreshTimer = setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      refreshSnapshots();
-      if (state.tickerRange !== "1d" && state.tickerRange !== "5d") return;
-      if (state.mainView === "ticker") loadTickerView(state.activeSymbol, { silent: true });
-      if (state.mainView === "comparison") loadComparisonView({ silent: true });
-    }, 30_000);
+    state.refreshTimer = setInterval(refreshMarket, 20_000);
+    state.portfolioRefreshTimer = setInterval(refreshPortfolio, 30_000);
+  }
+
+  function canRefresh() {
+    return state.user && document.visibilityState === "visible";
+  }
+
+  function refreshMarket() {
+    if (!canRefresh()) return;
+    refreshSnapshots();
+    if (state.mainView === "ticker") loadTickerView(state.activeSymbol, { silent: true });
+    if (state.mainView === "comparison") loadComparisonView({ silent: true });
+  }
+
+  function refreshPortfolio() {
+    if (!canRefresh()) return;
+    loadOverview(false, true);
+    if (state.mainView === "personal") loadPersonalChart(false, true);
   }
 
   async function refreshAll(force = false) {
@@ -783,34 +798,42 @@
     loadTickerView(cleaned);
   }
 
-  async function loadOverview(force = false) {
+  let overviewLoad = null;
+  async function loadOverview(force = false, silent = false) {
     const query = new URLSearchParams();
     if (state.personalBucket) query.set("bucket", state.personalBucket);
     if (state.personalFilter !== "all") query.set("filter", state.personalFilter);
     const key = query.toString();
+    if (silent && overviewLoad?.key === key) return;
+    const load = { key };
+    overviewLoad = load;
     if (force) query.set("refresh", "1");
     const cached = state.overviewCache.get(key);
-    if (cached) applyOverview(cached);
-    else if (state.overview?.key !== key) {
+    if (cached && !silent) applyOverview(cached);
+    else if (!silent && state.overview?.key !== key) {
       state.overview = null;
       renderOverviewViews();
     }
     try {
       const data = { ...(await api(`/api/portfolio/overview?${query}`)), key };
+      if (!state.user || overviewLoad !== load) return;
       state.overviewCache.set(key, data);
-      const current = new URLSearchParams();
-      if (state.personalBucket) current.set("bucket", state.personalBucket);
-      if (state.personalFilter !== "all") current.set("filter", state.personalFilter);
-      if (current.toString() === key && state.user) {
-        applyOverview(data);
+      applyOverview(data, silent);
+      if (data.historySyncPending) {
+        state.historySyncTimer ??= setTimeout(() => {
+          state.historySyncTimer = null;
+          if (state.user) refreshAll(true);
+        }, 60_000);
+      } else {
         clearTimeout(state.historySyncTimer);
-        if (data.historySyncPending) {
-          state.historySyncTimer = setTimeout(() => refreshAll(true), 60_000);
-        }
+        state.historySyncTimer = null;
       }
     } catch (err) {
+      if (silent || !state.user || overviewLoad !== load) return;
       $("personal-alert").textContent = err instanceof Error ? err.message : String(err);
       $("personal-alert").classList.remove("hidden");
+    } finally {
+      if (overviewLoad === load) overviewLoad = null;
     }
   }
 
@@ -837,7 +860,7 @@
     renderTickersSidebar();
   }
 
-  function applyOverview(data) {
+  function applyOverview(data, silent = false) {
     state.overview = data;
     state.currency = data.currency || "USD";
     state.watchlistItems = data.watchlist || [];
@@ -874,7 +897,7 @@
     }
 
     renderOverviewViews();
-    if (state.tickerData) renderTickerView();
+    if (!silent && state.tickerData) renderTickerView();
   }
 
   function setPersonalSection(section, shouldLoad = true) {
@@ -1294,6 +1317,7 @@
   }
 
   let chartRevalidateTimer = null;
+  let personalChartLoad = null;
   function personalChartKey() {
     const query = new URLSearchParams({ kind: state.personalSection, benchmark: state.personalBenchmark });
     if (state.personalFilter !== "all") query.set("filter", state.personalFilter);
@@ -1313,9 +1337,12 @@
   }
 
   async function loadPersonalChart(force = false, silent = false) {
-    clearTimeout(chartRevalidateTimer);
     if (state.personalSection === "positions") return;
     const key = personalChartKey();
+    if (silent && personalChartLoad?.key === key) return;
+    const load = { key };
+    personalChartLoad = load;
+    clearTimeout(chartRevalidateTimer);
     const cached = state.personalCache.get(key);
     if (cached && !silent) {
       state.personalData = cached;
@@ -1329,15 +1356,18 @@
 
     try {
       const data = await api(`/api/portfolio/chart?${query}`);
+      if (!state.user || personalChartLoad !== load) return;
       state.personalCache.set(key, data);
       if (personalChartKey() !== key) return;
       state.personalData = data;
       renderPersonalChart();
       if (data.refreshing && state.mainView === "personal") {
-        chartRevalidateTimer = setTimeout(() => loadPersonalChart(false, true), 5_000);
+        chartRevalidateTimer = setTimeout(() => {
+          if (canRefresh() && state.mainView === "personal") loadPersonalChart(false, true);
+        }, 5_000);
       }
     } catch (err) {
-      if (personalChartKey() !== key || state.personalCache.has(key)) return;
+      if (!state.user || personalChartLoad !== load || personalChartKey() !== key || state.personalCache.has(key)) return;
       state.personalChartHandle?.destroy();
       state.personalChartHandle = null;
       clearCanvas("personal-chart-canvas");
@@ -1345,7 +1375,10 @@
       $("personal-chart-empty").innerHTML = emptyView("Chart unavailable", err instanceof Error ? err.message : String(err));
       $("personal-chart-empty").classList.remove("hidden");
     } finally {
-      if (personalChartKey() === key) $("personal-chart-loader").classList.add("hidden");
+      if (personalChartLoad === load) {
+        personalChartLoad = null;
+        if (personalChartKey() === key) $("personal-chart-loader").classList.add("hidden");
+      }
     }
   }
 
@@ -1533,21 +1566,34 @@
         ? [holding.optionMeta.underlying]
         : []
     );
-    return [...new Set([...holdingSymbols, ...watchedSymbols()].filter(Boolean).map((symbol) => symbol.toUpperCase()))];
+    return [...new Set([...watchedSymbols(), ...holdingSymbols].filter(Boolean).map((symbol) => symbol.toUpperCase()))];
   }
 
+  let snapshotsRefreshing = false;
   async function refreshSnapshots() {
+    if (!state.user || snapshotsRefreshing) return;
+    const user = state.user;
     const symbols = snapshotSymbols();
     if (!symbols.length) {
       renderTickersSidebar();
       return;
     }
+    let offset = 0;
+    const loadBatches = async () => {
+      while (offset < symbols.length && state.user === user) {
+        const batch = symbols.slice(offset, offset + 3);
+        offset += batch.length;
+        const data = await api(`/api/tickers/snapshots?symbols=${encodeURIComponent(batch.join(","))}`).catch(() => null);
+        if (!data || state.user !== user) continue;
+        for (const snap of data.snapshots || []) state.snapshots.set(snap.symbol.toUpperCase(), snap);
+        renderTickersSidebar();
+      }
+    };
+    snapshotsRefreshing = true;
     try {
-      const data = await api(`/api/tickers/snapshots?symbols=${encodeURIComponent(symbols.join(","))}`);
-      for (const snap of data.snapshots || []) state.snapshots.set(snap.symbol.toUpperCase(), snap);
-      renderTickersSidebar();
-    } catch {
-      renderTickersSidebar();
+      await Promise.all([loadBatches(), loadBatches(), loadBatches()]);
+    } finally {
+      snapshotsRefreshing = false;
     }
   }
 
@@ -1749,10 +1795,18 @@
     $("ticker-holdings-card").classList.add("hidden");
   }
 
-  async function fetchTickerChart(symbol, range) {
-    const { chart } = await api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`);
-    state.tickerCache.set(`${symbol}|${range}`, chart);
-    return chart;
+  const pendingTickerCharts = new Map();
+  function fetchTickerChart(symbol, range) {
+    const key = `${symbol}|${range}`;
+    if (pendingTickerCharts.has(key)) return pendingTickerCharts.get(key);
+    const request = api(`/api/ticker/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(range)}&context=0`)
+      .then(({ chart }) => {
+        state.tickerCache.set(key, chart);
+        return chart;
+      })
+      .finally(() => pendingTickerCharts.delete(key));
+    pendingTickerCharts.set(key, request);
+    return request;
   }
 
   async function fetchTickerContext(symbol) {
@@ -1773,7 +1827,7 @@
     const symbolKey = symbol.toUpperCase();
     const range = state.tickerRange;
     const key = `${symbolKey}|${range}`;
-    const currentSymbol = () => state.mainView === "ticker" && state.tickerContextSymbol === symbolKey;
+    const currentSymbol = () => state.user && state.mainView === "ticker" && state.tickerContextSymbol === symbolKey;
     const symbolChanged = state.tickerContextSymbol !== symbolKey;
     if (symbolChanged || state.contextCache.has(symbolKey)) {
       state.tickerContextSymbol = symbolKey;
@@ -2039,6 +2093,7 @@
         dividends: chart.dividends || [],
         splits: chart.splits || [],
         trades: ctx?.trades || [],
+        currency: chart.currency,
         timezone: LOCAL_TZ,
         formatPrice,
         onHover: (info) => {
@@ -2297,7 +2352,7 @@
     const symbols = [...state.comparison.keys()];
     const load = {};
     state.comparisonLoad = load;
-    if (symbols.some((symbol) => state.tickerCache.get(`${symbol}|${range}`)?.bars.length)) {
+    if (!silent && symbols.some((symbol) => state.tickerCache.get(`${symbol}|${range}`)?.bars.length)) {
       renderComparisonChart(range);
     } else if (!silent) {
       showTickerLoading(false);
@@ -2308,8 +2363,13 @@
       if (state.mainView === "comparison") renderComparisonPositions();
     }));
     if (positions) renderComparisonPositions();
-    await Promise.all(symbols.map((symbol) => fetchTickerChart(symbol, range).catch(() => {})));
-    if (state.comparisonLoad === load) renderComparisonChart(range);
+    const current = () => state.user && state.mainView === "comparison" && state.comparisonLoad === load;
+    const loaded = await Promise.all(symbols.map(async (symbol) => {
+      const chart = await fetchTickerChart(symbol, range).catch(() => null);
+      if (chart && current()) renderComparisonChart(range);
+      return chart;
+    }));
+    if (!silent && !loaded.some(Boolean) && current()) renderComparisonChart(range);
     await refreshPositions;
   }
 
@@ -2596,6 +2656,10 @@
     bindSearch();
     $("refresh-btn").addEventListener("click", () => refreshAll(true));
     window.addEventListener("popstate", applyRoute);
+    document.addEventListener("visibilitychange", () => {
+      refreshMarket();
+      refreshPortfolio();
+    });
     for (const id of ["brand-home", "portfolio-home", "portfolio-home-mobile"]) {
       $(id).addEventListener("click", () => {
         closeMobileSidebar();

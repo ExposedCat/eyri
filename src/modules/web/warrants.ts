@@ -78,7 +78,7 @@ async function fetchMorganStanleyPoints(isin: string, daily: boolean, request: t
 }
 
 function loadPoints(issuer: Issuer, isin: string, kind: "day" | "week" | "daily", request: typeof fetch, nowMs: number) {
-  const key = `${issuer}:${isin}:${kind}`;
+  const key = `${issuer}:${isin}:${issuer === "morgan_stanley" && kind !== "daily" ? "week" : kind}`;
   const hit = cache.get(key);
   if (hit && hit.expiresAt > nowMs) return hit.promise;
   const detail = { day: 1, week: 2, daily: 6 }[kind];
@@ -86,8 +86,10 @@ function loadPoints(issuer: Issuer, isin: string, kind: "day" | "week" | "daily"
     ? fetchVontobelPoints(isin, detail, request)
     : fetchMorganStanleyPoints(isin, kind === "daily", request))
     .then((points) => points.sort((first, second) => first.time - second.time));
-  promise.catch(() => cache.delete(key));
-  cache.set(key, { expiresAt: nowMs + (kind === "daily" ? 10 * 60_000 : 60_000), promise });
+  promise.catch(() => {
+    if (cache.get(key)?.promise === promise) cache.delete(key);
+  });
+  cache.set(key, { expiresAt: nowMs + (kind === "daily" ? 10 * 60_000 : 20_000), promise });
   if (cache.size > 300) cache.delete(cache.keys().next().value!);
   return promise;
 }
@@ -129,7 +131,15 @@ export async function fetchWarrantChart(
   const recentDated = withDates(recent, false);
   const latest = recentDated.at(-1)!;
   const dated = points === null ? recentDated : withDates(points, !intraday);
-  if (!intraday && (dated.at(-1)?.date ?? "") < latest.date) dated.push(latest);
+  if (points !== null && intraday) {
+    const lastTime = dated.at(-1)?.time ?? 0;
+    for (const point of recentDated) {
+      if (point.time > lastTime) dated.push(point);
+    }
+  } else if (!intraday) {
+    if (dated.at(-1)?.date === latest.date) dated.pop();
+    if ((dated.at(-1)?.date ?? "") < latest.date) dated.push(latest);
+  }
   const dates = [...new Set(dated.map((point) => point.date))];
   let selected = dated;
   if (intraday) {

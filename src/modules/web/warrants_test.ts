@@ -25,6 +25,9 @@ Deno.test("warrant positions chart from the issuer feed with one price across ra
   equal(day.previousClose, 0.077);
   ok(Math.abs(day.regularChangePct! - (0.066 / 0.077 - 1) * 100) < 1e-9);
 
+  const week = await fetchWarrantChart(`VONTOBEL:${isin}`, "5d", request, now);
+  deepStrictEqual(week.bars.slice(-2).map((bar) => bar.close), [0.07, 0.066]);
+
   const max = await fetchWarrantChart(`VONTOBEL:${isin}`, "max", request, now);
   deepStrictEqual(max.bars.map((bar) => [bar.date, bar.close]), [["2026-11-26", 0.08], ["2026-11-27", 0.077], ["2026-11-30", 0.066]]);
   equal(max.regularPrice, day.regularPrice);

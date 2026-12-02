@@ -17,7 +17,7 @@ import { hasTrading212OrderHistory } from "../integrations/trading212/adapter.ts
 import { readTrading212Sync, Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
 import { fetchTrading212Balance } from "../integrations/trading212/ledger.ts";
 import { isCfdAllocation } from "../tickers/cfd_history.ts";
-import { yahooOptionContract } from "../market_data/options.ts";
+import { historicalQuoteMultiplier, yahooOptionContract } from "../market_data/options.ts";
 import {
   type AllTimeDataset,
   hasChartBenchmarkInputs,
@@ -103,6 +103,7 @@ export type UserTickerTrade = {
   side: "buy" | "sell";
   quantity: number;
   price: number | null;
+  quotePrice?: number;
   currency: string;
 };
 
@@ -146,13 +147,12 @@ const VIEW_CACHE_TTL_MS = 60_000;
 /** How long an expired view may still be served instantly while it refreshes in the background. */
 const VIEW_STALE_MAX_MS = 15 * 60_000;
 const TICKER_CONTEXT_TTL_MS = 60_000;
-const DATASET_CACHE_TTL_MS = 120_000;
-const PERSISTENT_CHART_FRESH_MS = 5 * 60_000;
+const DATASET_CACHE_TTL_MS = 60_000;
 const FX_CACHE_TTL_MS = 120_000;
 const CUSTOM_BENCHMARK_TTL_MS = 10 * 60_000;
 const WATCHLIST_LIMIT = 40;
 const dbCaches = new WeakMap<Database, CacheBucket>();
-const backgroundChartRefreshes = new WeakMap<Database, Map<string, Promise<void>>>();
+const backgroundChartRefreshes = new WeakMap<Database, Map<string, Promise<AllTimeDataset>>>();
 
 function readPersistentChartCache(
   db: Database,
@@ -301,7 +301,7 @@ function getSharedPortfolioView(
   userId: number,
   bucketName: string | null,
   loader: typeof fetchPortfolioView = fetchPortfolioView,
-  forceRefresh = false,
+  { forceRefresh = false, waitForFresh = false } = {},
 ): Promise<PortfolioViewValue> {
   const load = () => loader(db, userId, bucketName, {
     positions: true, history: true, displayHistory: true, accountPerformance: true,
@@ -309,12 +309,13 @@ function getSharedPortfolioView(
   });
   if (loader !== fetchPortfolioView) return load();
   const cache = getDbCache(db).views;
+  const canServeStale = !forceRefresh && !waitForFresh;
   const key = `${userId}:${bucketName ?? ""}`;
   const now = Date.now();
   const existing = cache.get(key);
   if (existing && (existing.inFlight || existing.expiresAt > now && (!forceRefresh || now - existing.createdAt <= 2_000))) {
     // While a refresh is still in flight, answer with the last good view instead of waiting on brokers.
-    if (!forceRefresh && existing.inFlight && existing.settled && now - existing.settled.at <= VIEW_STALE_MAX_MS) {
+    if (canServeStale && existing.inFlight && existing.settled && now - existing.settled.at <= VIEW_STALE_MAX_MS) {
       return Promise.resolve(existing.settled.value);
     }
     return existing.promise;
@@ -340,7 +341,7 @@ function getSharedPortfolioView(
   });
   cache.set(key, entry);
   // Stale-while-revalidate: a recent good view answers immediately while the refresh runs.
-  if (!forceRefresh && previous && now - previous.at <= VIEW_STALE_MAX_MS) {
+  if (canServeStale && previous && now - previous.at <= VIEW_STALE_MAX_MS) {
     entry.promise.catch(() => {});
     return Promise.resolve(previous.value);
   }
@@ -526,7 +527,7 @@ export async function loadWebOverview(
     userId,
     bucketName,
     baseLoader,
-    Boolean(options.refresh),
+    { forceRefresh: options.refresh },
   );
   const ownTrading212 = bucketName === null && accounts.length > 0 && accounts.every(i => i.kind === "t212") &&
     !buckets.some(b => b.included && b.ownerUserId !== userId);
@@ -893,7 +894,7 @@ export async function loadWebPersonalChart(
       userId,
       bucketName,
       viewLoader,
-      forceViewRefresh,
+      { forceRefresh: forceViewRefresh, waitForFresh: true },
     );
     if (rawView.fundingErrors?.length) throw new Error(rawView.fundingErrors.join("\n"));
     if (rawView.exportPending) throw new Trading212ExportPending();
@@ -956,7 +957,7 @@ export async function loadWebPersonalChart(
       dataset = persisted ? persisted.dataset : seededFromTelegram!;
       cached = true;
       updatedAt = persisted?.updatedAt;
-      const isStale = !persisted || persisted.ageMs > PERSISTENT_CHART_FRESH_MS;
+      const isStale = !persisted || persisted.ageMs >= DATASET_CACHE_TTL_MS;
       if (isStale) {
         let inflight = backgroundChartRefreshes.get(db);
         if (!inflight) {
@@ -965,7 +966,10 @@ export async function loadWebPersonalChart(
         }
         refreshing = true;
         if (!inflight.has(datasetKey)) {
-          const job = buildFreshDataset(false)
+          const running = inflight;
+          const job = buildFreshDataset(false);
+          running.set(datasetKey, job);
+          job
             .then((fresh) => {
               datasetCache.set(datasetKey, {
                 createdAt: Date.now(),
@@ -977,13 +981,13 @@ export async function loadWebPersonalChart(
               console.warn(`Background personal chart refresh failed (${datasetKey}):`, err);
             })
             .finally(() => {
-              inflight!.delete(datasetKey);
+              running.delete(datasetKey);
             });
-          inflight.set(datasetKey, job);
         }
       }
     } else {
-      const buildPromise = buildFreshDataset(Boolean(options.refresh)).catch((error) => {
+      const background = useCache ? backgroundChartRefreshes.get(db)?.get(datasetKey) : undefined;
+      const buildPromise = (background ?? buildFreshDataset(Boolean(options.refresh))).catch((error) => {
         if (datasetCache.get(datasetKey)?.promise === buildPromise) {
           datasetCache.delete(datasetKey);
         }
@@ -1030,13 +1034,14 @@ export async function loadWebPersonalChart(
       const [switched] = await switchChartBenchmarks(db, [dataset], benchmarkOption);
       if (switched) {
         dataset = switched;
-        if (useCache) {
+        const datasetTime = updatedAt ? Date.parse(updatedAt) : NaN;
+        if (useCache && !refreshing && Number.isFinite(datasetTime) && datasetCache.get(datasetKey) === cachedEntry) {
           datasetCache.set(datasetKey, {
-            createdAt: now,
-            expiresAt: now + DATASET_CACHE_TTL_MS,
+            createdAt: datasetTime,
+            expiresAt: datasetTime + DATASET_CACHE_TTL_MS,
             promise: Promise.resolve(dataset),
           });
-          writePersistentChartCache(db, datasetKey, userId, dataset);
+          writePersistentChartCache(db, datasetKey, userId, dataset, datasetTime);
         }
       }
     } catch (error) {
@@ -1277,6 +1282,7 @@ async function computeUserTickerContext(
       side: order.quantity > 0 ? "buy" as const : "sell" as const,
       quantity: Math.abs(order.quantity),
       price: order.price,
+      ...(order.price === null ? {} : { quotePrice: order.price / historicalQuoteMultiplier(order) }),
       currency: order.currency,
     }))
     .sort((first, second) => first.date.localeCompare(second.date));

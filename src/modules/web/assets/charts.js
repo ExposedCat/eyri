@@ -535,6 +535,7 @@ window.EyriCharts = (() => {
       dividends = [],
       splits = [],
       trades = [],
+      currency,
       timezone = "America/New_York",
       formatPrice,
       onHover,
@@ -551,16 +552,39 @@ window.EyriCharts = (() => {
       while (index > 0 && activeBars[index].date > date) index--;
       return index;
     };
-    const eventsByBar = (events) => {
+    const barIndexForTrade = (trade) => {
+      if (!intraday || trade.side !== "buy") return barIndexFor(trade.date);
+      const price = trade.quotePrice ?? trade.price;
+      if (!Number.isFinite(price)) return -1;
+      const tradeCurrency = trade.currency === "GBp" ? "GBX" : trade.currency.toUpperCase();
+      const scale = tradeCurrency === currency ? 1
+        : tradeCurrency === "GBP" && currency === "GBX" ? 100
+        : tradeCurrency === "GBX" && currency === "GBP" ? 0.01
+        : null;
+      if (scale === null) return -1;
+
+      let closest = -1;
+      let bestDistance = Infinity;
+      for (const [index, bar] of activeBars.entries()) {
+        if (bar.date !== trade.date) continue;
+        const distance = Math.abs(bar.close - price * scale);
+        if (distance < bestDistance) {
+          closest = index;
+          bestDistance = distance;
+        }
+      }
+      return closest;
+    };
+    const eventsByBar = (events, indexFor = (event) => barIndexFor(event.date)) => {
       const grouped = new Map();
       for (const event of events) {
-        const index = barIndexFor(event.date);
+        const index = indexFor(event);
         if (index < 0) continue;
         grouped.set(index, [...(grouped.get(index) ?? []), event]);
       }
       return grouped;
     };
-    const tradesByBar = showTrades ? eventsByBar(trades) : new Map();
+    const tradesByBar = showTrades ? eventsByBar(trades, barIndexForTrade) : new Map();
     const dividendsByBar = eventsByBar(dividends);
     const splitsByBar = eventsByBar(splits);
 

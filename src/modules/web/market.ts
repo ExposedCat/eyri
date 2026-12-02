@@ -504,8 +504,9 @@ async function yahooJson(url: string, request: typeof fetch, label: string) {
 }
 
 type CacheEntry<T> = { expiresAt: number; value: T };
+const INTRADAY_CACHE_TTL_MS = 15_000;
 const searchCache = new Map<string, CacheEntry<TickerSearchResult[]>>();
-const chartCache = new Map<string, CacheEntry<TickerChartData>>();
+const chartCache = new Map<string, CacheEntry<Promise<TickerChartData>>>();
 const snapshotCache = new Map<string, CacheEntry<TickerSnapshot>>();
 const holdingsCache = new Map<string, CacheEntry<Promise<TickerHoldings>>>();
 
@@ -749,6 +750,24 @@ export async function fetchTickerChart(
   const cached = chartCache.get(cacheKey);
   if (cached && cached.expiresAt > nowMs) return cached.value;
 
+  const entry = { expiresAt: Infinity, value: loadYahooChart(symbol, range, request, nowMs) };
+  chartCache.set(cacheKey, entry);
+  if (chartCache.size > 200) {
+    const oldestKey = chartCache.keys().next().value;
+    if (oldestKey) chartCache.delete(oldestKey);
+  }
+  try {
+    return await entry.value;
+  } catch (error) {
+    if (chartCache.get(cacheKey) === entry) chartCache.delete(cacheKey);
+    throw error;
+  } finally {
+    entry.expiresAt = nowMs + (config.intraday ? INTRADAY_CACHE_TTL_MS : 120_000);
+  }
+}
+
+async function loadYahooChart(symbol: string, range: TickerRange, request: typeof fetch, nowMs: number): Promise<TickerChartData> {
+  const config = RANGE_CONFIG[range];
   const url = new URL(
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`,
   );
@@ -880,6 +899,23 @@ export async function fetchTickerChart(
     }
   }
 
+  // The quote can arrive before Yahoo publishes the next historical bar.
+  const lastBar = bars.at(-1);
+  if (config.intraday && lastBar) {
+    const regularTime = (finiteOrNull(meta.regularMarketTime) ?? 0) * 1000;
+    const extendedPrice = extended?.session === "pre" ? metaPrePrice : metaPostPrice;
+    const latestExtended = extended?.time && extended.time > regularTime && extendedPrice !== null ? extended : null;
+    const time = latestExtended?.time ?? regularTime;
+    const price = latestExtended ? extendedPrice : finiteOrNull(meta.regularMarketPrice);
+    if (time > lastBar.time && time <= nowMs && price !== null && price > 0) {
+      const date = formatDateInTz(time / 1000, timezone);
+      if (date === lastBar.date) {
+        const session = latestExtended?.session ?? "regular";
+        bars.push({ time, date, open: price, high: price, low: price, close: price, volume: null, session });
+      }
+    }
+  }
+
   let periodHigh: TickerKeyPoint | null = null;
   let periodLow: TickerKeyPoint | null = null;
   for (const bar of bars) {
@@ -973,12 +1009,6 @@ export async function fetchTickerChart(
     splits,
   };
 
-  const ttlMs = config.intraday ? 15_000 : 120_000;
-  chartCache.set(cacheKey, { expiresAt: nowMs + ttlMs, value: chartData });
-  if (chartCache.size > 200) {
-    const oldestKey = chartCache.keys().next().value;
-    if (oldestKey) chartCache.delete(oldestKey);
-  }
   return chartData;
 }
 
@@ -1021,16 +1051,23 @@ export async function fetchTickerSnapshot(
 
   try {
     const chart = await fetchTickerChart(symbol, "1d", request, nowMs);
+    if (!chart.bars.length && chart.regularPrice === 0) throw new Error("No market quote is available.");
     const regularBars = chart.bars.filter((b) => b.session === "regular");
     const extendedLive = chart.marketStatus.isExtendedHours && chart.extended ? chart.extended : null;
     let sparkBars = chart.marketStatus.isOpenNow || regularBars.length < 2 ? chart.bars : regularBars;
     if (sparkBars.length < 2) {
-      const recent = await fetchTickerChart(symbol, "5d", request, nowMs);
-      const lastSession = recent.bars.findLast((bar) => bar.session === "regular")?.date;
-      sparkBars = recent.bars.filter((bar) => bar.date === lastSession && bar.session === "regular");
-      // Thinly traded listings (e.g. small LSE ETFs) can have a single print per session.
-      if (sparkBars.length < 2) sparkBars = recent.bars.filter((bar) => bar.session === "regular");
-      if (sparkBars.length < 2) sparkBars = (await fetchTickerChart(symbol, "1m", request, nowMs)).bars;
+      try {
+        const recent = await fetchTickerChart(symbol, "5d", request, nowMs);
+        const regular = recent.bars.filter((bar) => bar.session === "regular");
+        const lastSession = regular.at(-1)?.date;
+        const lastSessionBars = regular.filter((bar) => bar.date === lastSession);
+        // Thinly traded listings (e.g. small LSE ETFs) can have a single print per session.
+        if (lastSessionBars.length >= 2) sparkBars = lastSessionBars;
+        else if (regular.length >= 2) sparkBars = regular;
+        else sparkBars = (await fetchTickerChart(symbol, "1m", request, nowMs)).bars;
+      } catch {
+        // A missing sparkline should not block an available quote.
+      }
     }
     const price = extendedLive?.price ?? chart.regularPrice;
     const change = chart.previousClose !== null && chart.previousClose !== 0 ? price - chart.previousClose : null;
@@ -1055,7 +1092,7 @@ export async function fetchTickerSnapshot(
       sparkline: downsampleSparkline(sparkBars.map((bar) => bar.close)),
       regular: { price: chart.regularPrice, change: chart.regularChange, changePct: chart.regularChangePct },
     };
-    snapshotCache.set(symbol, { expiresAt: nowMs + 20_000, value: snapshot });
+    snapshotCache.set(symbol, { expiresAt: nowMs + INTRADAY_CACHE_TTL_MS, value: snapshot });
     return snapshot;
   } catch (error) {
     return {
