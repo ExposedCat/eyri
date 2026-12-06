@@ -821,3 +821,80 @@ Deno.test("BD warrant histories resolve without broker classification and persis
     db.close();
   }
 });
+
+Deno.test("Vontobel history cache serves cached bars during weekend outages and recovers cleanly", async () => {
+  const db = new Database(":memory:");
+  let now = clock();
+  let empty = false;
+  const points = [
+    point("2026-06-24", 2.03),
+    point("2026-10-05", 0.48),
+    point("2026-10-06", 0.41),
+  ];
+  const request: typeof fetch = (input, init) => {
+    const url = String(input);
+    if (empty && url.includes("charts/products/")) {
+      return Promise.resolve(Response.json({
+        isSuccess: true,
+        payload: { time: { from: 0, to: 0 }, series: [], lines: [], performances: {} },
+      }));
+    }
+    return market([], points)(input, init);
+  };
+  try {
+    const cache = new VontobelHistoryCache(db, request, () => now);
+    const fresh = await cache.get(isin, "2026-06-20");
+    equal(fresh.cached, undefined);
+    equal(fresh.bars.length, 3);
+
+    empty = true;
+    now = new Date(+now + 6 * 60_000);
+    const fallback = await cache.get(isin, "2026-06-20");
+    equal(fallback.cached, true);
+    equal(fallback.cachedAsOf, "2026-10-06");
+    deepStrictEqual(fallback.bars, fresh.bars);
+
+    empty = false;
+    points[2].bid = 0.44;
+    const recovered = await cache.get(isin, "2026-06-20");
+    equal(recovered.cached, undefined);
+    equal(recovered.bars.at(-1)!.close, 0.44);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("Vontobel 204 No Content on latest price falls back cleanly without SyntaxError", async () => {
+  const db = new Database(":memory:");
+  let outage = false;
+  const request: typeof fetch = (input) => {
+    const url = String(input);
+    if (url.includes("prices/")) {
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    return Promise.resolve(Response.json({
+      isSuccess: true,
+      payload: {
+        data: { isin, issuer: "Vontobel Financial Products GmbH", productType: 3, currency: "EUR" },
+        priceFactor: 1,
+        price: outage
+          ? { currency: "EUR", isPercentPrice: false }
+          : { currency: "EUR", isPercentPrice: false, bid: 0.41, latestTimestamp: "2026-10-06T19:00:00Z" },
+      },
+    }));
+  };
+  try {
+    const cache = new VontobelQuoteCache(db);
+    const live = await cache.get(isin, request);
+    equal(live.bid, 0.41);
+    equal(live.cached, undefined);
+
+    outage = true;
+    const cached = await cache.get(isin, request);
+    equal(cached.bid, 0.41);
+    equal(cached.cached, true);
+    await rejects(fetchVontobelQuote(isin, request), /Vontobel returned no data/);
+  } finally {
+    db.close();
+  }
+});

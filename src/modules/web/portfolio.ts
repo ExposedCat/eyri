@@ -13,6 +13,7 @@ import { fetchIntegratedIbkrStockQuotes } from "../integrations/ibkr/quotes.ts";
 import { conversionFactor } from "../integrations/usd.ts";
 import { sharedYahooHistoryCache } from "../market_data/yahoo.ts";
 import { dayAfter } from "../market_data/history.ts";
+import { formatCachedVontobelWarning } from "../market_data/vontobel.ts";
 import { hasTrading212OrderHistory } from "../integrations/trading212/adapter.ts";
 import { readTrading212Sync, Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
 import { fetchTrading212Balance } from "../integrations/trading212/ledger.ts";
@@ -582,6 +583,16 @@ export async function loadWebOverview(
   ]);
 
   const errors: string[] = [...(sharedView.fundingErrors ?? [])];
+  const cachedPositions = sharedView.positions.filter((p) =>
+    p.currentPriceCached && p.amount !== 0 &&
+    (filter === "stocks" ? isStockPosition(p) : filter === "options" ? isOptionPosition(p) : true)
+  );
+  const cachedWarning = formatCachedVontobelWarning(
+    cachedPositions.map((p) => p.ticker),
+    cachedPositions.map((p) => p.currentPriceAsOf),
+    "quotes",
+  );
+  if (cachedWarning) errors.push(cachedWarning);
   const unwrap = <T>(index: number, label: string): T | null => {
     const res = settled[index];
     if (res.status === "fulfilled") return res.value as T;

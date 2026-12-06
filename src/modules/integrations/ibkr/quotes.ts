@@ -132,6 +132,7 @@ export async function fetchIbkrStockQuotes(
         const batch = symbols.slice(offset, offset + 20);
         const ticks = new Map<number, Map<number, number>>();
         const quoteById = new Map<number, StockQuote>();
+        const deferredErrors = new Map<number, string>();
         batch.forEach((ticker, index) => {
           const requestId = offset + index + 1;
           const quote: StockQuote = {
@@ -181,10 +182,13 @@ export async function fetchIbkrStockQuotes(
         ) => {
           if (isIbkrStatusMessage(code) || code === 10167) return;
           const quote = quoteById.get(requestId);
-          if (quote) {
-            quote.error = error.message;
-            checkComplete();
+          if (!quote) return;
+          if (code === 10089) {
+            deferredErrors.set(requestId, error.message);
+            return;
           }
+          quote.error = error.message;
+          checkComplete();
         };
         let batchTimer: ReturnType<typeof setTimeout> | undefined;
         const batchReady = new Promise<void>((resolve) => {
@@ -235,8 +239,11 @@ export async function fetchIbkrStockQuotes(
           quote.price = last ?? close;
           quote.previousClose = last === undefined && close !== undefined;
           if (quote.price !== undefined) delete quote.error;
-          else {quote.error ??= connectionError?.message ??
-              "No price returned by IBKR.";}
+          else {
+            quote.error ??= deferredErrors.get(requestId) ??
+              connectionError?.message ??
+              "No price returned by IBKR.";
+          }
         }
       }
       return quotes;

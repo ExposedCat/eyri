@@ -830,8 +830,7 @@
       }
     } catch (err) {
       if (silent || !state.user || overviewLoad !== load) return;
-      $("personal-alert").textContent = err instanceof Error ? err.message : String(err);
-      $("personal-alert").classList.remove("hidden");
+      renderNoticeLines($("personal-alert"), [err instanceof Error ? err.message : String(err)], "warn");
     } finally {
       if (overviewLoad === load) overviewLoad = null;
     }
@@ -860,6 +859,35 @@
     renderTickersSidebar();
   }
 
+  function isChartWarningNote(note) {
+    return /^(Using cached |Using saved |Live valuation missing|Cash history has gaps)/.test(note) ||
+      /[Aa]ffected dates are gaps\.?$/.test(note);
+  }
+
+  function renderNoticeLines(el, lines, kind = "warn") {
+    const unique = [...new Set(lines.map((line) => String(line || "").trim()).filter(Boolean))];
+    el.className = `inline-notice ${kind}${unique.length ? "" : " hidden"}`;
+    el.innerHTML = unique.map((line) => `<div>${escapeHtml(line)}</div>`).join("");
+  }
+
+  function renderPersonalAlert() {
+    const alertEl = $("personal-alert");
+    const data = state.overview;
+    if (!data) return;
+    if (!data.hasIntegrations) {
+      renderNoticeLines(
+        alertEl,
+        ["No broker accounts connected yet. Connect one with /integrations in Telegram, or explore Markets."],
+        "warn",
+      );
+      return;
+    }
+    const chartWarnings = state.personalSection !== "positions"
+      ? (state.personalData?.notes || []).filter(isChartWarningNote)
+      : [];
+    renderNoticeLines(alertEl, [...(data.errors || []), ...chartWarnings], "warn");
+  }
+
   function applyOverview(data, silent = false) {
     state.overview = data;
     state.currency = data.currency || "USD";
@@ -885,16 +913,7 @@
       ...(data.buckets || []).map((bucket) => ({ value: bucket.name, label: bucket.name })),
     ]);
 
-    const alertEl = $("personal-alert");
-    if (!data.hasIntegrations) {
-      alertEl.textContent = "No broker accounts connected yet. Connect one with /integrations in Telegram, or explore Markets.";
-      alertEl.classList.remove("hidden");
-    } else if (data.errors?.length) {
-      alertEl.textContent = data.errors.join(" · ");
-      alertEl.classList.remove("hidden");
-    } else {
-      alertEl.classList.add("hidden");
-    }
+    renderPersonalAlert();
 
     renderOverviewViews();
     if (!silent && state.tickerData) renderTickerView();
@@ -919,10 +938,12 @@
       state.heatmapHandle?.destroy();
       state.heatmapHandle = null;
       state.personalData = null;
+      renderPersonalAlert();
       if (shouldLoad) loadPersonalChart();
     } else {
       state.personalChartHandle?.destroy();
       state.personalChartHandle = null;
+      renderPersonalAlert();
       renderPositions();
     }
   }
@@ -1507,9 +1528,11 @@
     };
     updateReadout(last, false);
 
+    renderPersonalAlert();
     const notesEl = $("personal-chart-notes");
-    notesEl.textContent = (data.notes || []).join(" · ");
-    notesEl.classList.toggle("hidden", !data.notes?.length);
+    const subtleNotes = (data.notes || []).filter((note) => !isChartWarningNote(note));
+    notesEl.textContent = subtleNotes.join(" · ");
+    notesEl.classList.toggle("hidden", !subtleNotes.length);
 
     const tooltip = $("personal-chart-tooltip");
     const config = {
@@ -1819,8 +1842,7 @@
   async function loadTickerView(symbol, opts = {}) {
     if (!symbol) {
       if (state.overview && !opts.silent) {
-        $("ticker-alert").textContent = "Search any ticker above, or star one to add it to your watchlist.";
-        $("ticker-alert").classList.remove("hidden");
+        renderNoticeLines($("ticker-alert"), ["Search any ticker above, or star one to add it to your watchlist."], "info");
       }
       return;
     }
@@ -2030,6 +2052,7 @@
   function renderTickerView() {
     const chart = state.tickerData;
     if (state.mainView !== "ticker" || !chart) return;
+    renderNoticeLines($("ticker-alert"), chart.warning ? [chart.warning] : [], "warn");
     const ctx = state.tickerContext;
     const symbolKey = chart.symbol.toUpperCase();
     $("ticker-view").classList.remove("unavailable");
@@ -2444,8 +2467,7 @@
       await refreshSnapshots();
     } catch (err) {
       if (state.mainView !== "ticker") return;
-      $("ticker-alert").textContent = err instanceof Error ? err.message : String(err);
-      $("ticker-alert").classList.remove("hidden");
+      renderNoticeLines($("ticker-alert"), [err instanceof Error ? err.message : String(err)], "error");
     }
   }
 

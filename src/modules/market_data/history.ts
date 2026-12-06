@@ -7,6 +7,8 @@ export type PriceHistory = {
   splits: StockSplit[];
   instrumentType?: string;
   priceBasis?: "BID";
+  cached?: boolean;
+  cachedAsOf?: string;
   // Explicit provider failures must stay gaps, rather than carrying a close
   // across an unavailable contract-history segment.
   missing?: Range[];

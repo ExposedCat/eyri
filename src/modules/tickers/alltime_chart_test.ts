@@ -536,7 +536,7 @@ Deno.test("failed instrument histories leave gaps while preserving live values a
     }, 1, "Daniel", cache as never);
     equal(dataset.points.find(p => p.date === "2025-01-03")!.gain, null);
     equal(dataset.points.at(-1)!.gain, 120);
-    for (const ticker of tickers.slice(1)) ok(dataset.notes!.some(note => note.startsWith(ticker + ":")));
+    for (const ticker of tickers.slice(1)) ok(dataset.notes!.some(note => new RegExp(`\\b${ticker}\\b`).test(note)));
     deepStrictEqual(fetched, ["GOOD", "BAD2", "EMPTY"]);
     equal((db.prepare("SELECT COUNT(*) AS n FROM alltime_series_cache").get() as { n: number }).n, 1);
   } finally { db.close(); }
@@ -1083,5 +1083,58 @@ Deno.test("index switches tolerate one unavailable history without mixing index 
     });
     deepStrictEqual(restored.map(data => data.benchmark), [first.benchmark, second.benchmark]);
     ok(!restored[0].notes!.some(note => note.startsWith("Index hidden:")));
+  } finally { db.close(); }
+});
+
+Deno.test("identical chart history failures collapse into one grouped note without duplicate missing-price lines", async () => {
+  const db = new Database(":memory:");
+  const warrants = ["VY4R0F", "VY8GR5", "BD1JA6", "BD0DVQ", "BD3G1A"];
+  try {
+    const dataset = await loadAllTimeDataset(db, {
+      positions: [
+        { ...holding(1, 100, 120), ticker: "GOOD" },
+        ...warrants.map((ticker) => ({ ...holding(1, 10, 12), ticker })),
+      ],
+      orders: [
+        { ...trade(1, 100, "2025-01-02"), ticker: "GOOD" },
+        ...warrants.map((ticker) => ({ ...trade(1, 10, "2025-01-02"), ticker })),
+      ],
+      transactionBuckets: new Map(),
+      bucketName: null,
+      now,
+    }, 1, "Daniel", {
+      resolve: (source: { ticker: string }) =>
+        source.ticker === "GOOD"
+          ? Promise.resolve("GOOD")
+          : Promise.reject(new Error(`Vontobel warrant history unavailable for ${source.ticker}.`)),
+      get: () => Promise.resolve(history("USD")),
+    } as never);
+    const gapNotes = dataset.notes!.filter((note) => /[Aa]ffected dates are gaps/.test(note));
+    equal(gapNotes.length, 1);
+    ok(gapNotes[0].startsWith("VY4R0F, VY8GR5, BD1JA6 +2 more: Vontobel returned no usable history."));
+  } finally { db.close(); }
+});
+
+Deno.test("cached Vontobel histories plot without gaps and emit one concise cached-history warning", async () => {
+  const db = new Database(":memory:");
+  const warrants = ["VY4R0F", "VY8GR5", "BD1JA6", "BD0DVQ"];
+  try {
+    const dataset = await loadAllTimeDataset(db, {
+      positions: warrants.map((ticker) => ({ ...holding(1, 100, 110), ticker })),
+      orders: warrants.map((ticker) => ({ ...trade(1, 100, "2025-01-02"), ticker })),
+      transactionBuckets: new Map(),
+      bucketName: null,
+      now,
+    }, 1, "Daniel", {
+      resolve: (source: { ticker: string }) => Promise.resolve(`VONTOBEL:${source.ticker}`),
+      get: (symbol: string) => Promise.resolve({
+        ...history("USD"),
+        symbol,
+        cached: true,
+        cachedAsOf: "2025-01-03",
+      }),
+    } as never);
+    equal(dataset.points.every((point) => point.gain !== null), true);
+    ok(dataset.notes!.includes("Using cached Vontobel history for 4 warrants (through 2025-01-03); issuer feed unavailable."));
   } finally { db.close(); }
 });

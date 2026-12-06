@@ -151,7 +151,7 @@ async function replyChartError(ctx: CustomContext, error: unknown) {
 
 function chartCaption(datasets: AllTimeDataset[]): string | undefined {
   const notes = datasets.flatMap(dataset => (dataset.notes ?? []).map(note => {
-    const concise = /^(Index hidden:|Award dates missing;|Currency P\/L excluded|Using saved |.*affected dates are gaps|.*Affected dates are gaps|Cash history has gaps|Foreign-currency fees excluded|Live valuation missing|.*display conversion unavailable)/.test(note) ? note
+    const concise = /^(Index hidden:|Award dates missing;|Currency P\/L excluded|Using saved |Using cached |.*affected dates are gaps|.*Affected dates are gaps|Cash history has gaps|Foreign-currency fees excluded|Live valuation missing|.*display conversion unavailable)/.test(note) ? note
       : note.startsWith("Gift receipt dates") ? "Award dates missing; shares start today. Enable Grant Activity in Flex."
       : note.startsWith("Benchmark unavailable:") ? `Index hidden: ${userErrorMessage(new Error(note))}`
       : userErrorMessage(new Error(note));

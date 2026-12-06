@@ -443,7 +443,7 @@ export function createWebHttpHandler(
           const contractSnapshots = await Promise.allSettled(
             contractSymbols.map((symbol) =>
               isWarrantSymbol(symbol)
-                ? fetchWarrantSnapshot(symbol, fetcher, now())
+                ? fetchWarrantSnapshot(symbol, fetcher, now(), db)
                 : fetchContractSnapshotViaIbkr(db, userId, symbol, now())
             ),
           );
@@ -481,7 +481,7 @@ export function createWebHttpHandler(
           const rangeParam = (url.searchParams.get("range") ?? "1d").toLowerCase();
           const range: TickerRange = isValidTickerRange(rangeParam) ? rangeParam : "1d";
           const loadChart = async () => {
-            if (isWarrantSymbol(symbol)) return await fetchWarrantChart(symbol, range, fetcher, now());
+            if (isWarrantSymbol(symbol)) return await fetchWarrantChart(symbol, range, fetcher, now(), db);
             if (symbol.startsWith("CONID:")) {
               const contractChart = await fetchTickerChartViaIbkr(db, userId, symbol, range, now());
               if (!contractChart) throw new Error("This instrument's chart needs an IBKR connection.");

@@ -98,6 +98,9 @@ function apiRequest(path: string, request: typeof fetch, enveloped = true) {
       throw new UserFacingError(httpError("Vontobel price feed", response.status, "Retry shortly.").userMessage,
         { detail: `Vontobel returned HTTP ${response.status}.` });
     }
+    if (response.status === 204) {
+      throw new Error("Vontobel returned no data.");
+    }
     const data = await response.json();
     // The dedicated latest-price route returns the price directly, whereas
     // product details and charts use an isSuccess/payload envelope.
@@ -205,6 +208,101 @@ type VontobelQuote = Awaited<ReturnType<typeof fetchVontobelQuote>> & {
   source?: string;
 };
 
+export function readCachedVontobelHistory(
+  db: Database,
+  isin: string,
+  start?: string,
+  end?: string,
+): PriceHistory | undefined {
+  const tables = db.prepare(`
+    SELECT name FROM sqlite_master WHERE type = 'table'
+      AND name IN ('vontobel_products', 'vontobel_prices', 'vontobel_recent')
+  `).all();
+  if (tables.length !== 3) return undefined;
+  const productRow = db.prepare(
+    "SELECT payload FROM vontobel_products WHERE isin = ?",
+  ).get(isin) as { payload: string } | undefined;
+  if (!productRow) return undefined;
+  const product: Product = JSON.parse(productRow.payload);
+  const rows = (start && end
+    ? db.prepare(
+      "SELECT date,close FROM vontobel_prices WHERE isin = ? AND date >= ? AND date < ? ORDER BY date",
+    ).all(isin, start, end)
+    : db.prepare(
+      "SELECT date,close FROM vontobel_prices WHERE isin = ? ORDER BY date",
+    ).all(isin)) as PriceBar[];
+  const recentRow = db.prepare(
+    "SELECT payload FROM vontobel_recent WHERE isin = ?",
+  ).get(isin) as { payload: string } | undefined;
+  const recent: PriceHistory | undefined = recentRow ? JSON.parse(recentRow.payload) : undefined;
+  const bars = new Map<string, PriceBar>();
+  const addBar = (bar: PriceBar) => {
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(bar.date) || !Number.isFinite(Date.parse(bar.date)) ||
+      typeof bar.close !== "number" || !Number.isFinite(bar.close) || bar.close < 0
+    ) return;
+    if (start && bar.date < start) return;
+    if (end && bar.date >= end) return;
+    if (!bars.has(bar.date)) bars.set(bar.date, { date: bar.date, close: bar.close });
+  };
+  for (const row of rows) addBar(row);
+  if (
+    recent?.symbol === VONTOBEL_PREFIX + isin &&
+    recent.currency === product.currency && recent.priceBasis === "BID" &&
+    recent.instrumentType === "WARRANT"
+  ) {
+    for (const bar of recent.bars) addBar(bar);
+  }
+  const sorted = [...bars.values()].sort((a, b) => a.date.localeCompare(b.date));
+  if (!sorted.length) return undefined;
+  return {
+    symbol: VONTOBEL_PREFIX + isin,
+    currency: product.currency,
+    instrumentType: "WARRANT",
+    priceBasis: "BID",
+    splits: [],
+    bars: sorted,
+    cached: true,
+    cachedAsOf: sorted.at(-1)!.date,
+  };
+}
+
+export function formatCachedVontobelWarning(
+  tickers: string[],
+  dates: (string | undefined)[],
+  kind: "quotes" | "history" = "quotes",
+): string | null {
+  const unique = [...new Set(tickers.map((ticker) => ticker.trim().toUpperCase()).filter(Boolean))];
+  if (!unique.length) return null;
+  const target = unique.length <= 3 ? unique.join(", ") : `${unique.length} warrants`;
+  const latestDate = dates
+    .map((value) => value?.slice(0, 10))
+    .filter((value): value is string => Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value)))
+    .sort()
+    .at(-1);
+  const asOf = latestDate ? (kind === "history" ? ` (through ${latestDate})` : ` (from ${latestDate})`) : "";
+  const subject = kind === "history" ? "Vontobel history" : "Vontobel prices";
+  return `Using cached ${subject} for ${target}${asOf}; issuer feed unavailable.`;
+}
+
+export function readCachedVontobelQuote(
+  db: Database,
+  isin: string,
+): { currency: string; bid: number; timestamp: string } | undefined {
+  const table = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vontobel_quotes'",
+  ).get();
+  if (!table) return undefined;
+  const row = db.prepare(
+    "SELECT currency,bid,timestamp FROM vontobel_quotes WHERE isin = ?",
+  ).get(isin) as { currency: string; bid: number; timestamp: string } | undefined;
+  if (
+    !row || typeof row.bid !== "number" || !Number.isFinite(row.bid) || row.bid < 0 ||
+    typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))
+  ) return undefined;
+  return row;
+}
+
 // Always try the issuer first. The last verified bid survives outages and
 // restarts, retaining its original timestamp rather than appearing fresh.
 export class VontobelQuoteCache {
@@ -252,36 +350,11 @@ export class VontobelQuoteCache {
     // Older deployments already saved verified daily bids for charts, but did
     // not retain live quotes. Reuse those without requiring a successful tick
     // after the cache feature was installed.
-    const tables = this.db.prepare(`
-      SELECT name FROM sqlite_master WHERE type = 'table'
-        AND name IN ('vontobel_products', 'vontobel_prices', 'vontobel_recent')
-    `).all();
-    if (tables.length !== 3) return undefined;
-    const productRow = this.db.prepare(
-      "SELECT payload FROM vontobel_products WHERE isin = ?",
-    ).get(isin) as { payload: string } | undefined;
-    if (!productRow) return undefined;
-    const product: Product = JSON.parse(productRow.payload);
-    const stored = this.db.prepare(
-      "SELECT date,close FROM vontobel_prices WHERE isin = ? ORDER BY date DESC LIMIT 1",
-    ).get(isin) as PriceBar | undefined;
-    const recentRow = this.db.prepare(
-      "SELECT payload FROM vontobel_recent WHERE isin = ?",
-    ).get(isin) as { payload: string } | undefined;
-    const recent: PriceHistory | undefined = recentRow ? JSON.parse(recentRow.payload) : undefined;
-    const bars = [
-      ...(stored ? [stored] : []),
-      ...(recent?.symbol === VONTOBEL_PREFIX + isin &&
-          recent.currency === product.currency && recent.priceBasis === "BID" &&
-          recent.instrumentType === "WARRANT" ? recent.bars : []),
-    ];
-    const latest = bars.filter((bar) =>
-      /^\d{4}-\d{2}-\d{2}$/.test(bar.date) && Number.isFinite(Date.parse(bar.date)) &&
-      Number.isFinite(bar.close) && bar.close >= 0
-    ).sort((a, b) => b.date.localeCompare(a.date))[0];
-    if (!latest) return undefined;
+    const history = readCachedVontobelHistory(this.db, isin);
+    const latest = history?.bars.at(-1);
+    if (!history || !latest) return undefined;
     return {
-      currency: product.currency,
+      currency: history.currency,
       bid: latest.close,
       timestamp: latest.date,
       cached: true,
@@ -448,32 +521,38 @@ export class VontobelHistoryCache {
       const recent = this.db.prepare(
         "SELECT fetched_at,payload FROM vontobel_recent WHERE isin = ?",
       ).get(isin) as { fetched_at: number; payload: string } | undefined;
-      tail = recent && +this.now() - recent.fetched_at < TTL
-        ? JSON.parse(recent.payload)
-        : await fetchVontobelHistory(isin, product.currency, this.request);
-      if (!recent || +this.now() - recent.fetched_at >= TTL) {
-        // The endpoint returns the entire available lifetime in one request.
-        const expired = product.lastTrade &&
-          dayAfter(product.lastTrade) <= dayAfter(today, -2);
-        const coveredEnd = expired
-          ? cacheStableEnd
-          : [cacheStableEnd, dayAfter(tail!.bars.at(-1)!.date)].sort()[0];
-        this.db.transaction(() => {
-          const insert = this.db.prepare(
-            "INSERT OR IGNORE INTO vontobel_prices(isin,date,close) VALUES (?,?,?)",
-          );
-          for (const bar of tail!.bars) {
-            if (bar.date < cacheStableEnd) {
-              insert.run(isin, bar.date, bar.close);
+      if (recent && +this.now() - recent.fetched_at < TTL) {
+        tail = JSON.parse(recent.payload);
+      } else {
+        try {
+          tail = await fetchVontobelHistory(isin, product.currency, this.request);
+          // The endpoint returns the entire available lifetime in one request.
+          const expired = product.lastTrade &&
+            dayAfter(product.lastTrade) <= dayAfter(today, -2);
+          const coveredEnd = expired
+            ? cacheStableEnd
+            : [cacheStableEnd, dayAfter(tail.bars.at(-1)!.date)].sort()[0];
+          this.db.transaction(() => {
+            const insert = this.db.prepare(
+              "INSERT OR IGNORE INTO vontobel_prices(isin,date,close) VALUES (?,?,?)",
+            );
+            for (const bar of tail!.bars) {
+              if (bar.date < cacheStableEnd) {
+                insert.run(isin, bar.date, bar.close);
+              }
             }
-          }
-          this.db.prepare(
-            "INSERT OR REPLACE INTO vontobel_coverage(isin,start,end) VALUES (?,?,?)",
-          ).run(isin, "1970-01-01", coveredEnd);
-          this.db.prepare(
-            "INSERT OR REPLACE INTO vontobel_recent(isin,fetched_at,payload) VALUES (?,?,?)",
-          ).run(isin, +this.now(), JSON.stringify(tail));
-        })();
+            this.db.prepare(
+              "INSERT OR REPLACE INTO vontobel_coverage(isin,start,end) VALUES (?,?,?)",
+            ).run(isin, "1970-01-01", coveredEnd);
+            this.db.prepare(
+              "INSERT OR REPLACE INTO vontobel_recent(isin,fetched_at,payload) VALUES (?,?,?)",
+            ).run(isin, +this.now(), JSON.stringify(tail));
+          })();
+        } catch (cause) {
+          const cached = readCachedVontobelHistory(this.db, isin, start, end);
+          if (!cached) throw cause;
+          return cached;
+        }
       }
     }
     const rows = this.db.prepare(

@@ -1,7 +1,13 @@
 import { logFetch } from "../../utils/fetch_logging.ts";
+import type { Database } from "../database/setup.ts";
 import type { IntegrationPortfolioPosition } from "../integrations/types.ts";
 import { MORGAN_STANLEY_PREFIX, morganStanleyIsin } from "../market_data/morgan_stanley.ts";
-import { VONTOBEL_PREFIX, vontobelIsin } from "../market_data/vontobel.ts";
+import {
+  readCachedVontobelHistory,
+  readCachedVontobelQuote,
+  VONTOBEL_PREFIX,
+  vontobelIsin,
+} from "../market_data/vontobel.ts";
 import { parseIbLocalDateTime } from "./ibkr_market.ts";
 import {
   computeMarketSession,
@@ -86,7 +92,9 @@ function loadPoints(issuer: Issuer, isin: string, kind: "day" | "week" | "daily"
     ? fetchVontobelPoints(isin, detail, request)
     : fetchMorganStanleyPoints(isin, kind === "daily", request))
     .then((points) => points.sort((first, second) => first.time - second.time));
-  promise.catch(() => {
+  promise.then((points) => {
+    if (!points.length && cache.get(key)?.promise === promise) cache.delete(key);
+  }, () => {
     if (cache.get(key)?.promise === promise) cache.delete(key);
   });
   cache.set(key, { expiresAt: nowMs + (kind === "daily" ? 10 * 60_000 : 20_000), promise });
@@ -108,43 +116,86 @@ function tradingStatus(nowMs: number) {
   });
 }
 
+function cachedVontobelPoints(db: Database, isin: string): { time: number; close: number; date: string }[] {
+  const history = readCachedVontobelHistory(db, isin);
+  const quote = readCachedVontobelQuote(db, isin);
+  const byDate = new Map<string, { time: number; close: number; date: string }>();
+  for (const bar of history?.bars ?? []) {
+    if (bar.close > 0) byDate.set(bar.date, { time: Date.parse(bar.date), close: bar.close, date: bar.date });
+  }
+  if (quote && quote.bid > 0) {
+    const date = quote.timestamp.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      byDate.set(date, { time: Date.parse(quote.timestamp), close: quote.bid, date });
+    }
+  }
+  return [...byDate.values()].sort((first, second) => first.date.localeCompare(second.date));
+}
+
 export async function fetchWarrantChart(
   symbol: string,
   range: TickerRange,
   request: typeof fetch = fetch,
   nowMs = Date.now(),
+  db?: Database,
 ): Promise<TickerChartData> {
   const parsed = parseWarrantSymbol(symbol);
   if (!parsed) throw new Error("Unsupported warrant symbol.");
-  const intraday = range === "1d" || range === "5d";
-  const [recent, points] = await Promise.all([
-    loadPoints(parsed.issuer, parsed.isin, "day", request, nowMs),
-    range === "1d" ? null : loadPoints(parsed.issuer, parsed.isin, intraday ? "week" : "daily", request, nowMs),
-  ]);
-  if (!recent.length) throw new Error("The issuer has no prices for this warrant.");
-
-  const withDates = (list: PricePoint[], daily: boolean) =>
-    list.map((point) => ({
-      ...point,
-      date: daily ? new Date(point.time).toISOString().slice(0, 10) : berlinDate.format(new Date(point.time)),
-    }));
-  const recentDated = withDates(recent, false);
-  const latest = recentDated.at(-1)!;
-  const dated = points === null ? recentDated : withDates(points, !intraday);
-  if (points !== null && intraday) {
-    const lastTime = dated.at(-1)?.time ?? 0;
-    for (const point of recentDated) {
-      if (point.time > lastTime) dated.push(point);
-    }
-  } else if (!intraday) {
-    if (dated.at(-1)?.date === latest.date) dated.pop();
-    if ((dated.at(-1)?.date ?? "") < latest.date) dated.push(latest);
+  const requestedIntraday = range === "1d" || range === "5d";
+  let recent: PricePoint[] = [];
+  let points: PricePoint[] | null = null;
+  let liveError: unknown;
+  try {
+    [recent, points] = await Promise.all([
+      loadPoints(parsed.issuer, parsed.isin, "day", request, nowMs),
+      range === "1d" ? null : loadPoints(parsed.issuer, parsed.isin, requestedIntraday ? "week" : "daily", request, nowMs),
+    ]);
+  } catch (error) {
+    liveError = error;
   }
+
+  let intraday = requestedIntraday;
+  let warning: string | undefined;
+  let recentDated: { time: number; close: number; date: string }[];
+  let dated: { time: number; close: number; date: string }[];
+
+  if (!recent.length) {
+    const cached = parsed.issuer === "vontobel" && db ? cachedVontobelPoints(db, parsed.isin) : [];
+    if (!cached.length) {
+      if (liveError) throw liveError;
+      throw new Error("The issuer has no prices for this warrant.");
+    }
+    intraday = false;
+    recentDated = cached;
+    dated = cached;
+    warning = `Using cached Vontobel prices (through ${cached.at(-1)!.date}); issuer feed unavailable.`;
+  } else {
+    const withDates = (list: PricePoint[], daily: boolean) =>
+      list.map((point) => ({
+        ...point,
+        date: daily ? new Date(point.time).toISOString().slice(0, 10) : berlinDate.format(new Date(point.time)),
+      }));
+    recentDated = withDates(recent, false);
+    const latestLive = recentDated.at(-1)!;
+    dated = points === null ? recentDated : withDates(points, !intraday);
+    if (points !== null && intraday) {
+      const lastTime = dated.at(-1)?.time ?? 0;
+      for (const point of recentDated) {
+        if (point.time > lastTime) dated.push(point);
+      }
+    } else if (!intraday) {
+      if (dated.at(-1)?.date === latestLive.date) dated.pop();
+      if ((dated.at(-1)?.date ?? "") < latestLive.date) dated.push(latestLive);
+    }
+  }
+  const latest = recentDated.at(-1)!;
   const dates = [...new Set(dated.map((point) => point.date))];
   let selected = dated;
   if (intraday) {
     const keep = new Set(dates.slice(range === "1d" ? -1 : -5));
     selected = dated.filter((point) => keep.has(point.date));
+  } else if (range === "1d" || range === "5d") {
+    selected = dated.slice(range === "1d" ? -2 : -5);
   } else if (range === "ytd") {
     selected = dated.filter((point) => point.date >= `${new Date(nowMs).getUTCFullYear()}-01-01`);
   } else if (DAILY_RANGE_DAYS[range]) {
@@ -210,6 +261,7 @@ export async function fetchWarrantChart(
     bars,
     dividends: [],
     splits: [],
+    ...(warning ? { warning } : {}),
   };
 }
 
@@ -217,8 +269,9 @@ export async function fetchWarrantSnapshot(
   symbol: string,
   request: typeof fetch = fetch,
   nowMs = Date.now(),
+  db?: Database,
 ): Promise<TickerSnapshot> {
-  const chart = await fetchWarrantChart(symbol, "1d", request, nowMs);
+  const chart = await fetchWarrantChart(symbol, "1d", request, nowMs, db);
   return {
     symbol,
     name: chart.name,

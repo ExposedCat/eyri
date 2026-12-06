@@ -518,7 +518,7 @@ function reqQuoteSnapshotOnce(
       if (id === reqId) delayed = dataType === 3 || dataType === 4;
     };
     const onError = (_err: Error, code: number, id: number) => {
-      if (id === reqId && !isIbkrStatusMessage(code) && code !== 10167) {
+      if (id === reqId && !isIbkrStatusMessage(code) && code !== 10167 && code !== 10089) {
         rejectedByIbkr = true;
         finish();
       }
@@ -894,7 +894,7 @@ export async function fetchTickerSnapshotsViaIbkr(
           }
         };
         const onError = (_err: Error, code: number, id: number) => {
-          if (!reqToSym.has(id) || isIbkrStatusMessage(code) || code === 10167) return;
+          if (!reqToSym.has(id) || isIbkrStatusMessage(code) || code === 10167 || code === 10089) return;
           errored.add(id);
           checkDone();
         };

@@ -165,3 +165,60 @@ Deno.test("IBKR quotes finish after every symbol answers instead of consuming th
   equal(performance.now() - started < 1_000, true);
   deepStrictEqual(api.eventNames(), []);
 });
+
+Deno.test("IBKR quotes wait for delayed ticks after code 10089 instead of aborting early", async () => {
+  class DelayedAfter10089Api extends EventEmitter {
+    timers: ReturnType<typeof setTimeout>[] = [];
+    connect() {
+      this.emit(EventName.nextValidId, 1);
+    }
+    reqMarketDataType() {}
+    reqMktData(requestId: number, contract: { symbol: string }) {
+      this.emit(
+        EventName.error,
+        new Error("Requested market data requires additional subscription for API."),
+        10089,
+        requestId,
+      );
+      if (contract.symbol === "MSFT") {
+        this.emit(EventName.marketDataType, requestId, 3);
+        this.emit(
+          EventName.error,
+          new Error("Requested market data is not subscribed. Displaying delayed market data."),
+          10167,
+          requestId,
+        );
+        // Arrives after the 150ms settle grace period that previously aborted the request.
+        this.timers.push(setTimeout(() => {
+          this.emit(EventName.tickPrice, requestId, 68, 446.49);
+        }, 220));
+      }
+    }
+    cancelMktData() {}
+    disconnect() {
+      for (const timer of this.timers) clearTimeout(timer);
+    }
+  }
+
+  const msftApi = new DelayedAfter10089Api();
+  const quotes = await fetchIbkrStockQuotes(
+    { ...integration, credentials: { ...integration.credentials, timeoutMs: 1_500 } },
+    ["MSFT"],
+    () => msftApi as unknown as IBApi,
+  );
+  equal(quotes.get("MSFT")?.price, 446.49);
+  equal(quotes.get("MSFT")?.error, undefined);
+  equal(quotes.get("MSFT")?.delayed, true);
+
+  const unavailableApi = new DelayedAfter10089Api();
+  const unavailable = await fetchIbkrStockQuotes(
+    { ...integration, credentials: { ...integration.credentials, timeoutMs: 80 } },
+    ["NOSUB"],
+    () => unavailableApi as unknown as IBApi,
+  );
+  equal(unavailable.get("NOSUB")?.price, undefined);
+  equal(
+    unavailable.get("NOSUB")?.error,
+    "Requested market data requires additional subscription for API.",
+  );
+});

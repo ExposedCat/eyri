@@ -21,7 +21,11 @@ import {
 } from "./chart_benchmark.ts";
 import { historicalQuoteMultiplier, yahooOptionContract } from "../market_data/options.ts";
 import { DATABENTO_PREFIX } from "../market_data/databento.ts";
-import { VONTOBEL_PREFIX, VontobelHistoryError } from "../market_data/vontobel.ts";
+import {
+  formatCachedVontobelWarning,
+  VONTOBEL_PREFIX,
+  VontobelHistoryError,
+} from "../market_data/vontobel.ts";
 import {
   MORGAN_STANLEY_PREFIX,
   MorganStanleyHistoryError,
@@ -567,6 +571,7 @@ export async function loadAllTimeDataset(
   const histories = new Map<string, PriceHistory>();
   const entries = [...sources];
   const failures: FailedHistory[] = [];
+  const cachedHistories: { ticker: string; asOf?: string }[] = [];
   const symbols = new Map<string, string>();
   const requestedSources = new Map<string, typeof entries[number][1]>();
   for (let i = 0; i < entries.length; i += 3) {
@@ -630,8 +635,15 @@ export async function loadAllTimeDataset(
           if (history && history.currency !== part.currency) {
             throw new Error("Historical contract currencies do not match.");
           }
+          if (part.cached) {
+            cachedHistories.push({ ticker: segmentSource.ticker, asOf: part.cachedAsOf });
+          }
           history = history
-            ? { ...history, bars: [...history.bars, ...bars] }
+            ? {
+              ...history,
+              bars: [...history.bars, ...bars],
+              ...(part.cached ? { cached: true, cachedAsOf: part.cachedAsOf ?? history.cachedAsOf } : {}),
+            }
             : {
               ...part,
               bars,
@@ -668,8 +680,28 @@ export async function loadAllTimeDataset(
       }
     }
   }
+  if (cachedHistories.length) {
+    const cachedNote = formatCachedVontobelWarning(
+      cachedHistories.map((item) => item.ticker),
+      cachedHistories.map((item) => item.asOf),
+      "history",
+    );
+    if (cachedNote) notes.push(cachedNote);
+  }
   if (failures.length) {
-    for (const failure of failures) notes.push(`${failure.ticker}: ${failure.cause ? userErrorMessage(failure.cause) : "price history missing"} Affected dates are gaps.`);
+    const failuresByReason = new Map<string, string[]>();
+    for (const failure of failures) {
+      const reason = failure.cause ? userErrorMessage(failure.cause) : "price history missing";
+      const list = failuresByReason.get(reason) ?? [];
+      if (!list.includes(failure.ticker)) list.push(failure.ticker);
+      failuresByReason.set(reason, list);
+    }
+    for (const [reason, tickers] of failuresByReason) {
+      const target = tickers.length <= 3
+        ? tickers.join(", ")
+        : `${tickers.slice(0, 3).join(", ")} +${tickers.length - 3} more`;
+      notes.push(`${target}: ${reason} Affected dates are gaps.`);
+    }
   }
   const benchmarkAccounts = args.benchmarkSource?.accountPerformances ?? args.accountPerformances ?? [];
   // This is a benchmark assumption, never a persisted broker deposit. Once a
@@ -722,6 +754,15 @@ export async function loadAllTimeDataset(
   const cached = stored ? JSON.parse(stored.payload) as { points: AllTimePoint[]; notes: string[] } : undefined;
   const points = cached?.points ?? buildHistoricalReportSeries({ ...args, ignoreFx, notes }, histories, rates, historicalRates, kind);
   if (cached) notes.push(...cached.notes);
+  if (failures.length) {
+    const failedTickers = new Set(failures.map((failure) => failure.ticker));
+    const suffix = " prices missing; affected dates are gaps.";
+    for (let i = notes.length - 1; i >= 0; i--) {
+      if (notes[i].endsWith(suffix) && failedTickers.has(notes[i].slice(0, -suffix.length))) {
+        notes.splice(i, 1);
+      }
+    }
+  }
   try {
     const snapshot = await buildReportSnapshot({ ...reportArgs, positions: args.positions, currency: "USD", request: fx.request, ignoreFx }, kind);
     points[points.length - 1] = { ...points.at(-1)!, gain: snapshot.value, percentage: snapshot.percentage };

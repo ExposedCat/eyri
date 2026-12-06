@@ -102,6 +102,7 @@ export type TickerChartData = {
   bars: TickerBar[];
   dividends: TickerDividend[];
   splits: TickerSplit[];
+  warning?: string;
 };
 
 export type TickerSearchResult = {
