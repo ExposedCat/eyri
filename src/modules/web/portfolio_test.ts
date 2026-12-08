@@ -1,11 +1,13 @@
 import { deepStrictEqual, equal } from "node:assert/strict";
 import { Database } from "@db/sqlite";
 import { IntegrationDataError } from "../../utils/user_error.ts";
+import { createBucket, moveTransactionToBucket, setBucketIncluded, transferBucketAccess } from "../database/bucket.ts";
 import { createIntegration } from "../database/integration.ts";
 import { ensureSchema } from "../database/setup.ts";
 import { fetchIntegratedIbkrStockQuotes } from "../integrations/ibkr/quotes.ts";
 import { toTrading212Order, toTrading212Position } from "../integrations/trading212/adapter.ts";
 import { Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
+import type { IntegrationOrder, IntegrationPortfolioPosition } from "../integrations/types.ts";
 import { loadAllTimeDataset } from "../tickers/alltime_chart.ts";
 import { fetchPortfolioView } from "../tickers/portfolio_view.ts";
 import { ensureWebSchema } from "./auth.ts";
@@ -48,7 +50,13 @@ Deno.test("a T212 first import serves live worth and holdings, then links London
     db.exec("INSERT INTO users(user_id) VALUES (1)");
     const account = createIntegration({ database: db, userId: 1, kind: "t212", credentials: { apiKey: "web-sync", secretKey: "test" } }).data!;
     const instrument = { ticker: "VODl_EQ", currency: "GBP" };
-    const position = toTrading212Position(account, { instrument, quantity: 2, averagePricePaid: 10, currentPrice: 12 })!;
+    const position = toTrading212Position(account, {
+      instrument,
+      quantity: 2,
+      averagePricePaid: 10,
+      currentPrice: 12,
+      createdAt: "2025-01-02T10:00:00Z",
+    })!;
     const buy = toTrading212Order(account, { order: { instrument, side: "BUY" },
       fill: { type: "TRADE", filledAt: "2025-01-02", quantity: 2, price: 10, id: 1 } })!;
     const fx = () => Promise.resolve(Response.json({ base: "USD", quote: "GBP", rate: 0.8 }));
@@ -67,6 +75,8 @@ Deno.test("a T212 first import serves live worth and holdings, then links London
     const cold = await loadWebOverview(db, 1, { runtime });
     equal(cold.importingOrders, true);
     equal(cold.holdings[0].chartSymbol, "VOD.L");
+    equal(cold.holdings[0].openedAt, "2025-01-02");
+    deepStrictEqual(cold.holdings[0].lots, []);
     equal(cold.summary?.netWorth, 50);
     equal(cold.summary?.cash, 20);
     equal(cold.summary?.allTimePnl, null);
@@ -100,4 +110,322 @@ Deno.test("a T212 first import serves live worth and holdings, then links London
     Date.now = clock;
     db.close();
   }
+});
+
+Deno.test("open lots filter by bucket, isolate accounts, skip FX, and adjust splits and renames", () => {
+  const order = (
+    overrides: Partial<Omit<IntegrationOrder, "date">> & { ticker: string; date: string; quantity: number; price: number | null },
+  ) => ({
+    integrationId: overrides.integrationId ?? 1,
+    ticker: overrides.ticker,
+    currency: overrides.currency ?? "USD",
+    assetCategory: overrides.assetCategory ?? "STK",
+    date: new Date(`${overrides.date}T15:00:00Z`),
+    quantity: overrides.quantity,
+    price: overrides.price,
+    transactionKey: overrides.transactionKey,
+  });
+  const transactionBuckets = new Map<string, string>([
+    ['["2026-06-09","SMH","USD"]', "__excluded"],
+    ["copy0:warrant", "__excluded"],
+  ]);
+  const splitsByTicker = new Map([["SNDK", [{ date: "2026-11-20", ratio: 8 }]]]);
+  const lots = openPositionLots([
+    order({ ticker: "SMH", date: "2026-06-09", quantity: 8, price: 112 }),
+    order({ ticker: "SMH", date: "2026-07-03", quantity: 4, price: 115 }),
+    order({ integrationId: 1, ticker: "MU", date: "2026-06-23", quantity: 2, price: 100 }),
+    order({ integrationId: 2, ticker: "MU", date: "2026-07-01", quantity: 3, price: 110 }),
+    order({ integrationId: 2, ticker: "MU", date: "2026-08-01", quantity: -3, price: 120 }),
+    order({ integrationId: 7, ticker: "BD0DVQ", currency: "EUR", assetCategory: "WAR", date: "2026-10-16", quantity: 73, price: 2, transactionKey: "copy0:warrant" }),
+    order({ integrationId: -1000000007, ticker: "BD0DVQ", currency: "EUR", assetCategory: "WAR", date: "2026-10-16", quantity: 42.5, price: 2, transactionKey: "copy1:warrant" }),
+    order({ ticker: "SNDK", date: "2026-10-01", quantity: 1, price: 800 }),
+    order({ ticker: "SNDK", date: "2026-11-20", quantity: 2, price: 105 }),
+    order({ ticker: "VSCO.US", date: "2026-01-10", quantity: 5, price: 20 }),
+    order({ ticker: "EUR.USD", assetCategory: "CASH", date: "2026-05-01", quantity: 1000, price: 1.1 }),
+  ], { transactionBuckets, bucketName: null, splitsByTicker, through: "2026-12-07" });
+
+  deepStrictEqual(lots.get("SMH"), [{ date: "2026-07-03", quantity: 4, price: 115 }]);
+  deepStrictEqual(lots.get("MU"), [{ date: "2026-06-23", quantity: 2, price: 100 }]);
+  deepStrictEqual(lots.get("BD0DVQ"), [{ date: "2026-10-16", quantity: 42.5, price: 2 }]);
+  deepStrictEqual(lots.get("SNDK"), [
+    { date: "2026-10-01", quantity: 8, price: 100 },
+    { date: "2026-11-20", quantity: 2, price: 105 },
+  ]);
+  deepStrictEqual(lots.get("VSXY.US"), [{ date: "2026-01-10", quantity: 5, price: 20 }]);
+  equal(lots.get("EUR.USD"), undefined);
+});
+
+Deno.test("loadWebOverview reconciles open lots across excluded buckets, multi-share included buckets, and splits", async () => {
+  const db = new Database(":memory:");
+  try {
+    ensureSchema(db);
+    ensureWebSchema(db);
+    db.exec("INSERT INTO users(user_id) VALUES (1), (2)");
+    const owner1 = createIntegration({ database: db, userId: 1, kind: "ibkr", credentials: { instanceUrl: "http://127.0.0.1:5000" } }).data!;
+    const owner2 = createIntegration({ database: db, userId: 2, kind: "ibkr", credentials: { instanceUrl: "http://127.0.0.1:5001" } }).data!;
+
+    createBucket({ database: db, userId: 1, name: "Vlad" });
+    moveTransactionToBucket({ database: db, userId: 1, transactionKey: '["2026-06-09","SMH","USD"]', bucketName: "Vlad" });
+    createBucket({ database: db, userId: 2, name: "minion" });
+    createBucket({ database: db, userId: 2, name: "CopiumFund" });
+    moveTransactionToBucket({ database: db, userId: 2, transactionKey: '["2026-10-07","VY8GR5","EUR"]', bucketName: "minion" });
+    moveTransactionToBucket({ database: db, userId: 2, transactionKey: '["2026-10-16","BD0DVQ","EUR"]', bucketName: "CopiumFund" });
+    transferBucketAccess({ database: db, userId: 2, name: "minion", recipientId: 1, share: 1 });
+    transferBucketAccess({ database: db, userId: 2, name: "CopiumFund", recipientId: 1, share: 0.5 });
+    setBucketIncluded({ database: db, userId: 1, name: "minion", included: true });
+    setBucketIncluded({ database: db, userId: 1, name: "CopiumFund", included: true });
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS yahoo_splits (symbol TEXT NOT NULL, date TEXT NOT NULL, ratio REAL NOT NULL, PRIMARY KEY(symbol,date));
+      INSERT INTO yahoo_splits (symbol, date, ratio) VALUES ('SNDK', '2026-11-20', 8);
+    `);
+
+    const makePos = (
+      integrationId: number,
+      ticker: string,
+      currency: string,
+      assetCategory: string,
+      amount: number,
+      avg: number,
+      price: number,
+      openedAt: string,
+    ): IntegrationPortfolioPosition => ({
+      integrationId,
+      integrationKind: "ibkr",
+      account: `U${integrationId}`,
+      ticker,
+      currency,
+      assetCategory,
+      amount,
+      averageUnitPrice: avg,
+      currentPrice: price,
+      totalInput: amount * avg,
+      totalNow: amount * price,
+      unrealizedPnl: amount * (price - avg),
+      realizedPnl: 0,
+      dailyPnl: 0,
+      dailyPnlPercentage: 0,
+      dailyPnlBaseline: amount * price,
+      openedAt: new Date(`${openedAt}T00:00:00Z`),
+    });
+    const makeOrder = (
+      integrationId: number,
+      ticker: string,
+      currency: string,
+      assetCategory: string,
+      date: string,
+      quantity: number,
+      price: number,
+    ): IntegrationOrder => ({
+      integrationId,
+      integrationKind: "ibkr",
+      account: `U${integrationId}`,
+      ticker,
+      currency,
+      assetCategory,
+      date: new Date(`${date}T15:00:00Z`),
+      quantity,
+      price,
+    });
+
+    const portfoliosByUser: Record<number, IntegrationPortfolioPosition[]> = {
+      1: [
+        makePos(owner1.id, "SMH", "USD", "STK", 12, 100, 110, "2026-06-09"),
+        makePos(owner1.id, "SNDK", "USD", "STK", 8, 100, 120, "2026-10-01"),
+      ],
+      2: [
+        makePos(owner2.id, "VY8GR5", "EUR", "WAR", 30, 2, 1.5, "2026-10-07"),
+        makePos(owner2.id, "BD0DVQ", "EUR", "WAR", 20, 3, 2.5, "2026-10-16"),
+      ],
+    };
+    const ordersByUser: Record<number, IntegrationOrder[]> = {
+      1: [
+        makeOrder(owner1.id, "SMH", "USD", "STK", "2026-06-09", 8, 100),
+        makeOrder(owner1.id, "SMH", "USD", "STK", "2026-07-03", 4, 100),
+        makeOrder(owner1.id, "SNDK", "USD", "STK", "2026-10-01", 1, 800),
+      ],
+      2: [
+        makeOrder(owner2.id, "VY8GR5", "EUR", "WAR", "2026-10-07", 10, 2),
+        makeOrder(owner2.id, "VY8GR5", "EUR", "WAR", "2026-11-26", 20, 2),
+        makeOrder(owner2.id, "BD0DVQ", "EUR", "WAR", "2026-10-16", 20, 3),
+      ],
+    };
+    const fx = () => Promise.resolve(Response.json({ base: "USD", quote: "EUR", rate: 1 }));
+    const view: typeof fetchPortfolioView = (database, uid, bucket, options) =>
+      fetchPortfolioView(database, uid, bucket, options, {
+        request: fx,
+        portfolio: (_db, ownerId) => Promise.resolve(portfoliosByUser[ownerId] ?? []),
+        orders: (_db, ownerId) => Promise.resolve(ordersByUser[ownerId] ?? []),
+        history: (_db, ownerId) => Promise.resolve(ordersByUser[ownerId] ?? []),
+        accounts: async () => [],
+      });
+    const runtime = { view, request: fx, chart: loadAllTimeDataset, rsuQuotes: fetchIntegratedIbkrStockQuotes };
+
+    const overview = await loadWebOverview(db, 1, { runtime });
+    const byTicker = new Map(overview.holdings.map((h) => [h.ticker, h]));
+
+    equal(byTicker.get("SMH")?.amount, 4);
+    deepStrictEqual(byTicker.get("SMH")?.lots, [{ date: "2026-07-03", quantity: 4, price: 100 }]);
+    equal(byTicker.get("SNDK")?.amount, 8);
+    deepStrictEqual(byTicker.get("SNDK")?.lots, [{ date: "2026-10-01", quantity: 8, price: 100 }]);
+    equal(byTicker.get("VY8GR5")?.amount, 10);
+    deepStrictEqual(byTicker.get("VY8GR5")?.lots, [{ date: "2026-10-07", quantity: 10, price: 2 }]);
+    equal(byTicker.get("BD0DVQ")?.amount, 10);
+    deepStrictEqual(byTicker.get("BD0DVQ")?.lots, [{ date: "2026-10-16", quantity: 10, price: 3 }]);
+    equal(byTicker.get("BD0DVQ")?.openedAt, "2026-10-16");
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("web position range helpers slice within 5Y instead of falling back to 5Y-old stock prices", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (startMarker: string, endMarker: string) => {
+    const from = source.indexOf(startMarker);
+    const to = source.indexOf(endMarker, from);
+    if (from < 0 || to < 0) throw new Error(`Missing marker: ${startMarker} -> ${endMarker}`);
+    return source.slice(from, to);
+  };
+  const helpers = new Function(
+    "state",
+    "holdingOpenSymbol",
+    "isNumber",
+    "POSITION_PERF_TTL_MS",
+    `${slice("function rangeStartDate(", "/**\n   * Re-expresses P&L")}
+     ${slice("function usableLots(", "function fetchPositionPerf(")}
+     return { usableLots, holdingOpenDate, effectiveRangeStart, positionRangePerf, rangeStartDate };`,
+  );
+
+  const positionPerf = new Map<string, { chartPct: number | null; chartStart: string | null; at: number }>();
+  const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+  const { positionRangePerf, effectiveRangeStart } = helpers(
+    { positionPerf },
+    (h: { ticker: string }) => h.ticker.toUpperCase(),
+    isNumber,
+    5 * 60_000,
+  );
+
+  // Bought inside 5Y: returns actual purchase P&L without requesting 5Y chart prices.
+  const recentHolding = {
+    ticker: "MU",
+    amount: 2.3777,
+    averagePrice: 900,
+    currentPrice: 727,
+    value: 1728.6,
+    pnl: -411.3,
+    returnPct: -19.22,
+    openedAt: "2026-10-06",
+    lots: [{ date: "2026-10-06", quantity: 1.3777, price: 1060 }, { date: "2026-11-06", quantity: 1, price: 711 }],
+  };
+  deepStrictEqual(positionRangePerf(recentHolding, "5y"), { pct: -19.22, pnl: -411.3, boughtInside: true });
+
+  // Unreconciled lots (e.g. cold import) with openedAt inside 5Y still use purchase P&L.
+  const coldHolding = {
+    ticker: "SPYL",
+    amount: 662,
+    value: 12000,
+    pnl: 700,
+    returnPct: 6.19,
+    openedAt: "2026-05-06",
+    lots: [],
+  };
+  deepStrictEqual(positionRangePerf(coldHolding, "5y"), { pct: 6.19, pnl: 700, boughtInside: true });
+
+  // Missing both lots and openedAt must never fabricate a 5Y stock chart return.
+  const unknownHolding = {
+    ticker: "GIFT",
+    amount: 1,
+    value: 100,
+    pnl: 100,
+    returnPct: null,
+    openedAt: null,
+    lots: [],
+  };
+  deepStrictEqual(positionRangePerf(unknownHolding, "5y"), { pct: null, pnl: null, missingTrades: true });
+
+  // Effective range start clamps 5Y to earliest holding open date when all holdings are newer.
+  equal(effectiveRangeStart([recentHolding, coldHolding], "2021-12-07"), "2026-05-06");
+  equal(effectiveRangeStart([recentHolding, coldHolding], "2026-06-07"), "2026-06-07");
+
+  // Mixed pre-range + in-range lots (including a $0 gift) combine start price and buy price.
+  positionPerf.set("MIXED|1y", { chartPct: 25, chartStart: "2025-12-08", at: Date.now() });
+  const mixed = {
+    ticker: "MIXED",
+    amount: 3,
+    averagePrice: 100,
+    currentPrice: 150,
+    value: 450,
+    pnl: 150,
+    returnPct: 50,
+    openedAt: "2024-01-01",
+    lots: [
+      { date: "2024-01-01", quantity: 1, price: 100 },
+      { date: "2026-02-01", quantity: 1, price: 200 },
+      { date: "2026-03-01", quantity: 1, price: 0 },
+    ],
+  };
+  const mixedPerf = positionRangePerf(mixed, "1y");
+  // Pre-range lot: 150 vs 120 (+30, basis 120); buy lot: 150 vs 200 (-50, basis 200); gift: 150 vs 0 (+150, basis 0) -> pnl +130 on basis 320.
+  equal(Math.round(mixedPerf.pnl * 100) / 100, 130);
+  equal(Math.round(mixedPerf.pct * 100) / 100, 40.63);
+  equal(mixedPerf.boughtInside, true);
+
+  // Pre-range holding with incomplete chart history starting well after range start is flagged missing.
+  positionPerf.set("SHORT|5y", { chartPct: 77.92, chartStart: "2023-10-31", at: Date.now() });
+  const shortHistory = {
+    ticker: "SHORT",
+    amount: 10,
+    value: 1000,
+    pnl: 100,
+    returnPct: 10,
+    openedAt: "2020-01-01",
+    lots: [],
+  };
+  deepStrictEqual(positionRangePerf(shortHistory, "5y"), { pct: null, pnl: null, missing: true });
+});
+
+Deno.test("ticker chart tooltip sums bar trades into total money spent per side", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (startMarker: string, endMarker: string) => {
+    const from = source.indexOf(startMarker);
+    const to = source.indexOf(endMarker, from);
+    if (from < 0 || to < 0) throw new Error(`Missing marker: ${startMarker} -> ${endMarker}`);
+    return source.slice(from, to);
+  };
+  const summarizeBarTrades = new Function(
+    "state",
+    "isNumber",
+    `${slice("function moneyFormatter(", "function formatCompactMoney(")}
+     ${slice("function summarizeBarTrades(", "async function renderTickerHoldings(")}
+     return summarizeBarTrades;`,
+  )(
+    { currency: "USD" },
+    (value: unknown): value is number => typeof value === "number" && Number.isFinite(value),
+  );
+
+  deepStrictEqual(
+    summarizeBarTrades([
+      { side: "buy", quantity: 4, price: 115.46, currency: "USD" },
+      { side: "buy", quantity: 0.3305, price: 115.46, currency: "USD" },
+    ]),
+    [{ side: "buy", value: "$500.00" }],
+  );
+  deepStrictEqual(
+    summarizeBarTrades([
+      { side: "buy", quantity: 100, price: 250, currency: "GBp" },
+      { side: "sell", quantity: 2, price: 50, currency: "EUR" },
+      { side: "sell", quantity: 1, price: 50, currency: "EUR" },
+    ]),
+    [
+      { side: "buy", value: "£250.00" },
+      { side: "sell", value: "€150.00" },
+    ],
+  );
+  deepStrictEqual(
+    summarizeBarTrades([
+      { side: "buy", quantity: 2, price: null, currency: "USD" },
+      { side: "buy", quantity: 0.5, price: 100, currency: "USD" },
+    ]),
+    [{ side: "buy", value: "2.5 sh" }],
+  );
 });

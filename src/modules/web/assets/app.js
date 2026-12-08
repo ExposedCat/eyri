@@ -973,9 +973,31 @@
   /** Open lots when they reconcile with the held amount; otherwise null (missing history, splits). */
   function usableLots(holding) {
     const lots = holding.lots || [];
-    if (!lots.length || !isNumber(holding.amount)) return null;
+    if (!lots.length || !isNumber(holding.amount) || holding.amount <= 0) return null;
     const total = lots.reduce((sum, lot) => sum + lot.quantity, 0);
-    return Math.abs(total - Math.abs(holding.amount)) <= 0.01 * Math.abs(holding.amount) + 1e-6 ? lots : null;
+    return Math.abs(total - holding.amount) <= 0.01 * holding.amount + 1e-6 ? lots : null;
+  }
+
+  function holdingOpenDate(holding) {
+    const lots = usableLots(holding);
+    if (lots) return lots[0].date;
+    return typeof holding.openedAt === "string" && holding.openedAt ? holding.openedAt : null;
+  }
+
+  function effectiveRangeStart(holdings, start) {
+    let earliest = null;
+    for (const holding of holdings) {
+      const opened = holdingOpenDate(holding);
+      if (!opened) return start;
+      if (!earliest || opened < earliest) earliest = opened;
+    }
+    return earliest && earliest > start ? earliest : start;
+  }
+
+  function daysBetween(fromIso, toIso) {
+    const from = Date.parse(`${fromIso}T00:00:00Z`);
+    const to = Date.parse(`${toIso}T00:00:00Z`);
+    return Number.isFinite(from) && Number.isFinite(to) ? (to - from) / 86_400_000 : NaN;
   }
 
   /**
@@ -989,14 +1011,21 @@
     const lots = usableLots(holding);
     const heldBefore = lots ? lots.filter((lot) => lot.date < start) : null;
     if (lots && !heldBefore.length) return { pct: holding.returnPct, pnl: holding.pnl, boughtInside: true };
+    if (!lots) {
+      if (holding.openedAt && holding.openedAt >= start) {
+        return { pct: holding.returnPct, pnl: holding.pnl, boughtInside: true };
+      }
+      if (!holding.openedAt) return { pct: null, pnl: null, missingTrades: true };
+    }
     const cached = state.positionPerf.get(`${holdingOpenSymbol(holding)}|${range}`);
     if (!cached || Date.now() - cached.at >= POSITION_PERF_TTL_MS) return { pending: true };
     if (cached.chartPct === null || cached.chartPct <= -100) return { pct: null, pnl: null, missing: true };
+    if (cached.chartStart && daysBetween(start, cached.chartStart) > 14) return { pct: null, pnl: null, missing: true };
     const startRatio = 100 / (100 + cached.chartPct);
     if (!lots) return { pct: cached.chartPct, pnl: holding.value * (1 - startRatio) };
 
     // Order prices may use other units than the report (contract multipliers); scale them to it.
-    const priced = lots.filter((lot) => isNumber(lot.price) && lot.price > 0);
+    const priced = lots.filter((lot) => isNumber(lot.price) && lot.price >= 0);
     const pricedQty = priced.reduce((sum, lot) => sum + lot.quantity, 0);
     const lotAverage = pricedQty ? priced.reduce((sum, lot) => sum + lot.quantity * lot.price, 0) / pricedQty : null;
     const scale = lotAverage && isNumber(holding.averagePrice) && holding.averagePrice > 0 ? holding.averagePrice / lotAverage : 1;
@@ -1004,7 +1033,7 @@
     let pnl = 0;
     let basis = 0;
     for (const lot of lots) {
-      const bought = lot.date >= start && isNumber(lot.price) && lot.price > 0 && isNumber(holding.currentPrice) && holding.currentPrice > 0;
+      const bought = lot.date >= start && isNumber(lot.price) && lot.price >= 0 && isNumber(holding.currentPrice) && holding.currentPrice > 0;
       const ratio = bought ? (lot.price * scale) / holding.currentPrice : startRatio;
       const share = (lot.quantity / total) * holding.value;
       pnl += share * (1 - ratio);
@@ -1024,6 +1053,7 @@
         const key = `${symbol}|${range}`;
         positionPerfInflight.add(key);
         let pct = null;
+        let chartStart = null;
         try {
           let chart = state.tickerCache.get(key);
           if (!chart) {
@@ -1031,11 +1061,12 @@
             state.tickerCache.set(key, chart);
           }
           pct = isNumber(chart?.stats?.periodChangePct) ? chart.stats.periodChangePct : null;
+          chartStart = chart?.bars?.[0]?.date ?? null;
         } catch {
           pct = null;
         }
         positionPerfInflight.delete(key);
-        state.positionPerf.set(key, { chartPct: pct, at: Date.now() });
+        state.positionPerf.set(key, { chartPct: pct, chartStart, at: Date.now() });
         if (state.personalSection === "positions" && state.positionsRange === range) renderPositions();
       }
     };
@@ -1086,12 +1117,15 @@
         pnl += perf.pnl;
         basis += Math.abs(holdings[index].value - perf.pnl);
       });
-      setHero(formatSignedMoney(pnl), formatSignedPct(basis > 0 ? (pnl / basis) * 100 : null), signClass(pnl), `Since ${formatShortDate(rangeStartDate(range))}`);
+      const since = effectiveRangeStart(holdings, rangeStartDate(range));
+      setHero(formatSignedMoney(pnl), formatSignedPct(basis > 0 ? (pnl / basis) * 100 : null), signClass(pnl), `Since ${formatShortDate(since)}`);
     }
     const missing = perfs.filter((perf) => perf.missing).length;
+    const missingTrades = perfs.filter((perf) => perf.missingTrades).length;
     const recent = perfs.filter((perf) => perf.boughtInside).length;
     note.textContent = [
       recent ? `Buys within the range count from their price (${recent})` : "",
+      missingTrades ? `${missingTrades} without trade history` : "",
       missing ? `${missing} without price history` : "",
     ].filter(Boolean).join(" · ");
 
@@ -2144,8 +2178,9 @@
           if (bar.volume !== null) lines.push(`<div class="tt-row"><span>Volume</span><strong>${formatVolume(bar.volume)}</strong></div>`);
           if (info.dividend) lines.push(`<div class="tt-row"><span style="color:var(--accent)">Dividend</span><strong>${formatPrice(info.dividend.amount)}</strong></div>`);
           if (info.split) lines.push(`<div class="tt-row"><span style="color:var(--indigo)">Split</span><strong>${escapeHtml(info.split.label)}</strong></div>`);
-          for (const trade of info.trades || []) {
-            lines.push(`<div class="tt-row"><span style="color:var(--amber)">Your ${trade.side}</span><strong>${trade.quantity} @ ${formatPrice(trade.price)}</strong></div>`);
+          for (const trade of summarizeBarTrades(info.trades)) {
+            const color = trade.side === "sell" ? "var(--red)" : "var(--amber)";
+            lines.push(`<div class="tt-row"><span style="color:${color}">Your ${trade.side}</span><strong>${escapeHtml(trade.value)}</strong></div>`);
           }
           tooltip.innerHTML = lines.join("");
           tooltip.classList.remove("hidden");
@@ -2173,6 +2208,34 @@
 
     renderPositionCard();
     renderTickerHoldings(chart);
+  }
+
+  function summarizeBarTrades(trades) {
+    const bySide = new Map();
+    for (const trade of trades || []) {
+      const side = trade.side === "sell" ? "sell" : "buy";
+      let entry = bySide.get(side);
+      if (!entry) {
+        entry = { side, totals: new Map(), quantity: 0, missingPrice: false };
+        bySide.set(side, entry);
+      }
+      entry.quantity += isNumber(trade.quantity) ? trade.quantity : 0;
+      if (isNumber(trade.quantity) && isNumber(trade.price)) {
+        const rawCurr = String(trade.currency || state.currency || "USD");
+        const isPence = rawCurr === "GBX" || rawCurr === "GBp";
+        const curr = isPence ? "GBP" : rawCurr.toUpperCase();
+        const amount = trade.quantity * trade.price * (isPence ? 0.01 : 1);
+        entry.totals.set(curr, (entry.totals.get(curr) ?? 0) + amount);
+      } else {
+        entry.missingPrice = true;
+      }
+    }
+    return [...bySide.values()].map((entry) => {
+      const value = !entry.missingPrice && entry.totals.size
+        ? [...entry.totals].map(([curr, amount]) => formatMoney(amount, curr)).join(" + ")
+        : `${entry.quantity.toLocaleString("en-US", { maximumFractionDigits: 4 })} sh`;
+      return { side: entry.side, value };
+    });
   }
 
   async function renderTickerHoldings(chart) {

@@ -18,6 +18,10 @@ import { hasTrading212OrderHistory } from "../integrations/trading212/adapter.ts
 import { readTrading212Sync, Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
 import { fetchTrading212Balance } from "../integrations/trading212/ledger.ts";
 import { isCfdAllocation } from "../tickers/cfd_history.ts";
+import {
+  adjustOrderForCorporateActions,
+  currentStockTicker,
+} from "../market_data/corporate_actions.ts";
 import { historicalQuoteMultiplier, yahooOptionContract } from "../market_data/options.ts";
 import {
   type AllTimeDataset,
@@ -35,6 +39,8 @@ import {
 import { withChartGifts } from "../tickers/chart_gifts.ts";
 import { readTickerLabelPreferences } from "../tickers/decorations.ts";
 import {
+  getOrderTransactionKey,
+  isCurrencyConversionOrder,
   isOptionPosition,
   isStockPosition,
 } from "../tickers/portfolio.ts";
@@ -686,7 +692,21 @@ export async function loadWebOverview(
 
   const nativeByTicker = new Map(sharedView.positions.map(p => [p.ticker.trim().toUpperCase(), p]));
   const market = sharedYahooHistoryCache(db);
-  const lotsByTicker = openPositionLots(sharedView.orders);
+  const splitsByTicker = new Map<string, { date: string; ratio: number }[]>();
+  const readSplits = db.prepare("SELECT date, ratio FROM yahoo_splits WHERE symbol = ? ORDER BY date");
+  for (const position of sharedView.positions) {
+    if (!isStockPosition(position)) continue;
+    const symbol = market.portfolioSymbol(position);
+    const splits = readSplits.all(symbol) as { date: string; ratio: number }[];
+    if (splits.length) {
+      splitsByTicker.set(currentStockTicker(position.ticker, position.currency).trim().toUpperCase(), splits);
+    }
+  }
+  const lotsByTicker = openPositionLots(sharedView.orders, {
+    transactionBuckets: sharedView.transactionBuckets,
+    bucketName: sharedView.bucketName,
+    splitsByTicker,
+  });
   const holdings = combinedHoldings
     .map((item) => {
       const key = item.ticker.toUpperCase();
@@ -698,6 +718,9 @@ export async function loadWebOverview(
           : null);
       const { displayTicker, optionMeta } = formatOptionDisplay(item.ticker);
       const yahooSymbol = market.portfolioSymbol(nativeInfo ?? { ticker: item.ticker, currency: "USD" });
+      const lotKey = nativeInfo
+        ? currentStockTicker(nativeInfo.ticker, nativeInfo.currency).trim().toUpperCase()
+        : key;
       return {
         ticker: item.ticker,
         displayTicker,
@@ -718,7 +741,8 @@ export async function loadWebOverview(
         dailyCached: daily?.cached ?? false,
         weightPct,
         period: item.period ?? null,
-        lots: lotsByTicker.get(key) ?? [],
+        openedAt: nativeInfo?.openedAt ? nativeInfo.openedAt.toISOString().slice(0, 10) : null,
+        lots: lotsByTicker.get(lotKey) ?? lotsByTicker.get(key) ?? [],
       };
     })
     .sort((a, b) => Math.abs(b.value ?? 0) - Math.abs(a.value ?? 0));
@@ -818,31 +842,118 @@ class EmptyChartSelection extends Error {}
 
 export type OpenLot = { date: string; quantity: number; price: number | null };
 
+export type OpenLotOrder = {
+  integrationId?: number;
+  ticker: string;
+  currency?: string;
+  assetCategory?: string | null;
+  date: Date;
+  quantity: number;
+  price: number | null;
+  transactionKey?: string;
+};
+
+export type OpenPositionLotsOptions = {
+  transactionBuckets?: ReadonlyMap<string, string>;
+  bucketName?: string | null;
+  splitsByTicker?: ReadonlyMap<string, readonly { date: string; ratio: number }[]>;
+  through?: string;
+};
+
 /** Purchases still held per ticker, oldest first, after sales consume lots first-in first-out. */
 export function openPositionLots(
-  orders: readonly { ticker: string; date: Date; quantity: number; price: number | null }[],
+  orders: readonly OpenLotOrder[],
+  options: OpenPositionLotsOptions = {},
 ): Map<string, OpenLot[]> {
-  const lots = new Map<string, OpenLot[]>();
-  for (const order of [...orders].sort((a, b) => +a.date - +b.date)) {
-    if (!Number.isFinite(order.quantity) || order.quantity === 0) continue;
-    const key = order.ticker.trim().toUpperCase();
-    const list = lots.get(key) ?? [];
+  type TrackedLot = OpenLot & { selected: boolean };
+  const through = options.through ?? new Date().toISOString().slice(0, 10);
+  const targetBucket = options.bucketName ?? null;
+  const queues = new Map<string, { ticker: string; list: TrackedLot[]; splitIndex: number }>();
+
+  const applySplitsThrough = (
+    queue: { ticker: string; list: TrackedLot[]; splitIndex: number },
+    date: string,
+  ) => {
+    const splits = options.splitsByTicker?.get(queue.ticker);
+    if (!splits) return;
+    while (queue.splitIndex < splits.length && splits[queue.splitIndex].date <= date) {
+      const ratio = splits[queue.splitIndex].ratio;
+      if (Number.isFinite(ratio) && ratio > 0) {
+        for (const lot of queue.list) {
+          lot.quantity *= ratio;
+          lot.price = lot.price === null ? null : lot.price / ratio;
+        }
+      }
+      queue.splitIndex++;
+    }
+  };
+
+  for (const rawOrder of [...orders].sort((a, b) => +a.date - +b.date)) {
+    if (!Number.isFinite(rawOrder.quantity) || rawOrder.quantity === 0) continue;
+    if (isCurrencyConversionOrder(rawOrder)) continue;
+    const order = rawOrder.currency
+      ? adjustOrderForCorporateActions({
+        ticker: rawOrder.ticker,
+        currency: rawOrder.currency,
+        date: rawOrder.date,
+        quantity: rawOrder.quantity,
+        price: rawOrder.price,
+        transactionKey: rawOrder.transactionKey,
+      }, through)
+      : rawOrder;
+    const ticker = order.ticker.trim().toUpperCase();
+    const currency = (order.currency ?? "").trim().toUpperCase();
+    const queueKey = JSON.stringify([rawOrder.integrationId ?? 0, ticker, currency]);
+    let queue = queues.get(queueKey);
+    if (!queue) {
+      queue = { ticker, list: [], splitIndex: 0 };
+      queues.set(queueKey, queue);
+    }
+    const orderDate = order.date.toISOString().slice(0, 10);
+    applySplitsThrough(queue, orderDate);
+
     if (order.quantity > 0) {
-      list.push({
-        date: order.date.toISOString().slice(0, 10),
+      const txKey = order.transactionKey ??
+        (order.currency
+          ? getOrderTransactionKey({
+            ticker: order.ticker,
+            currency: order.currency,
+            date: order.date,
+            transactionKey: order.transactionKey,
+          })
+          : undefined);
+      const orderBucket = options.transactionBuckets && txKey !== undefined
+        ? (options.transactionBuckets.get(txKey) ?? null)
+        : null;
+      queue.list.push({
+        date: orderDate,
         quantity: order.quantity,
         price: typeof order.price === "number" && Number.isFinite(order.price) ? order.price : null,
+        selected: !options.transactionBuckets || orderBucket === targetBucket,
       });
     } else {
       let remaining = -order.quantity;
-      while (remaining > 1e-9 && list.length) {
-        const used = Math.min(remaining, list[0].quantity);
-        list[0].quantity -= used;
+      while (remaining > 1e-9 && queue.list.length) {
+        const used = Math.min(remaining, queue.list[0].quantity);
+        queue.list[0].quantity -= used;
         remaining -= used;
-        if (list[0].quantity <= 1e-9) list.shift();
+        if (queue.list[0].quantity <= 1e-9) queue.list.shift();
       }
     }
-    lots.set(key, list);
+  }
+
+  const lots = new Map<string, OpenLot[]>();
+  for (const queue of queues.values()) {
+    applySplitsThrough(queue, through);
+    const list = lots.get(queue.ticker) ?? [];
+    for (const lot of queue.list) {
+      if (!lot.selected || lot.quantity <= 1e-9) continue;
+      list.push({ date: lot.date, quantity: lot.quantity, price: lot.price });
+    }
+    lots.set(queue.ticker, list);
+  }
+  for (const list of lots.values()) {
+    list.sort((a, b) => a.date.localeCompare(b.date));
   }
   return lots;
 }

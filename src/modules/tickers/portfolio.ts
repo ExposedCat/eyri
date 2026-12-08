@@ -318,7 +318,9 @@ function normalizePositionKeyPart(value: string) {
   return value.trim().toUpperCase();
 }
 
-export function getOrderTransactionKey(order: IntegrationOrder) {
+export function getOrderTransactionKey(
+  order: Pick<IntegrationOrder, "ticker" | "currency" | "date" | "transactionKey">,
+) {
   if (order.transactionKey) return order.transactionKey;
   return JSON.stringify([
     order.date.toISOString().slice(0, 10),
@@ -1447,7 +1449,9 @@ function formatUtcDate(date: Date) {
   return `${day}.${month}`;
 }
 
-function isCurrencyConversionOrder(order: IntegrationOrder) {
+export function isCurrencyConversionOrder(
+  order: { ticker: string; assetCategory?: string | null },
+) {
   const assetCategory = order.assetCategory?.toUpperCase();
   if (assetCategory === "CASH" || assetCategory === "FOREX") {
     return true;

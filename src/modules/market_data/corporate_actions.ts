@@ -46,10 +46,15 @@ function changeStrike(ticker: string, factor: number) {
 
 // Normalize fills into today's contract units while preserving the original
 // transaction key (and therefore bucket assignment). Quantity × cost is invariant.
-export function adjustOrderForCorporateActions(
-  order: IntegrationOrder,
+export function adjustOrderForCorporateActions<
+  T extends Pick<
+    IntegrationOrder,
+    "ticker" | "currency" | "date" | "quantity" | "price" | "transactionKey"
+  >,
+>(
+  order: T,
   through: string,
-): IntegrationOrder {
+): T {
   let ticker = currentStockTicker(order.ticker, order.currency), factor = 1;
   if (order.currency.trim().toUpperCase() === "USD") {
     const date = order.date.toISOString().slice(0, 10);
