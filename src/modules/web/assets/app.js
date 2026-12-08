@@ -966,7 +966,6 @@
     $("personal-hover-date").textContent = date;
   }
 
-  const POSITION_RANGE_SCALE = { "1d": 3, "5d": 6, "1m": 10, "3m": 18, "6m": 25, ytd: 30, "1y": 40, "5y": 80, max: 40 };
   const POSITION_PERF_TTL_MS = 5 * 60_000;
   const positionPerfInflight = new Set();
 
@@ -984,20 +983,36 @@
     return typeof holding.openedAt === "string" && holding.openedAt ? holding.openedAt : null;
   }
 
-  function effectiveRangeStart(holdings, start) {
+  function earliestOpenDate(holdings) {
     let earliest = null;
+    let complete = holdings.length > 0;
     for (const holding of holdings) {
       const opened = holdingOpenDate(holding);
-      if (!opened) return start;
-      if (!earliest || opened < earliest) earliest = opened;
+      if (!opened) complete = false;
+      else if (!earliest || opened < earliest) earliest = opened;
     }
-    return earliest && earliest > start ? earliest : start;
+    return { earliest, complete };
+  }
+
+  function effectiveRangeStart(holdings, start) {
+    const { earliest, complete } = earliestOpenDate(holdings);
+    return complete && earliest && earliest > start ? earliest : start;
   }
 
   function daysBetween(fromIso, toIso) {
     const from = Date.parse(`${fromIso}T00:00:00Z`);
     const to = Date.parse(`${toIso}T00:00:00Z`);
     return Number.isFinite(from) && Number.isFinite(to) ? (to - from) / 86_400_000 : NaN;
+  }
+
+  function positionRangeScale(range, holdings, today = new Date().toISOString().slice(0, 10)) {
+    if (range === "1d") return 3;
+    const since = range === "max"
+      ? earliestOpenDate(holdings).earliest
+      : effectiveRangeStart(holdings, rangeStartDate(range, today));
+    if (!since) return 40;
+    const days = Math.max(1, daysBetween(since, today));
+    return Math.max(3, 2.1 * Math.sqrt(days));
   }
 
   /**
@@ -1010,10 +1025,10 @@
     const start = rangeStartDate(range);
     const lots = usableLots(holding);
     const heldBefore = lots ? lots.filter((lot) => lot.date < start) : null;
-    if (lots && !heldBefore.length) return { pct: holding.returnPct, pnl: holding.pnl, boughtInside: true };
+    if (lots && !heldBefore.length) return { pct: holding.returnPct, pnl: holding.pnl };
     if (!lots) {
       if (holding.openedAt && holding.openedAt >= start) {
-        return { pct: holding.returnPct, pnl: holding.pnl, boughtInside: true };
+        return { pct: holding.returnPct, pnl: holding.pnl };
       }
       if (!holding.openedAt) return { pct: null, pnl: null, missingTrades: true };
     }
@@ -1039,7 +1054,7 @@
       pnl += share * (1 - ratio);
       basis += share * ratio;
     }
-    return { pct: basis ? (pnl / Math.abs(basis)) * 100 : null, pnl, boughtInside: heldBefore.length < lots.length };
+    return { pct: basis ? (pnl / Math.abs(basis)) * 100 : null, pnl };
   }
 
   function fetchPositionPerf(holdings, range) {
@@ -1122,9 +1137,7 @@
     }
     const missing = perfs.filter((perf) => perf.missing).length;
     const missingTrades = perfs.filter((perf) => perf.missingTrades).length;
-    const recent = perfs.filter((perf) => perf.boughtInside).length;
     note.textContent = [
-      recent ? `Buys within the range count from their price (${recent})` : "",
       missingTrades ? `${missingTrades} without trade history` : "",
       missing ? `${missing} without price history` : "",
     ].filter(Boolean).join(" · ");
@@ -1143,7 +1156,7 @@
     });
     const config = {
       items,
-      scale: POSITION_RANGE_SCALE[range] ?? 20,
+      scale: positionRangeScale(range, holdings),
       formatPct: formatSignedPct,
       onSelect: (key) => openTicker(holdingOpenSymbol(holdings[Number(key)])),
     };
@@ -1453,8 +1466,7 @@
     else if (range === "3m") cutoff.setUTCMonth(cutoff.getUTCMonth() - 3);
     else if (range === "6m") cutoff.setUTCMonth(cutoff.getUTCMonth() - 6);
     else if (range === "ytd") cutoff.setUTCMonth(0, 1);
-    else if (range === "1y") cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
-    else if (range === "5y") cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 5);
+    else if (/^\d+y$/.test(range)) cutoff.setUTCFullYear(cutoff.getUTCFullYear() - Number(range.slice(0, -1)));
     else return "0000-00-00";
     return cutoff.toISOString().slice(0, 10);
   }

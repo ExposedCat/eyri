@@ -293,12 +293,12 @@ Deno.test("web position range helpers slice within 5Y instead of falling back to
     "POSITION_PERF_TTL_MS",
     `${slice("function rangeStartDate(", "/**\n   * Re-expresses P&L")}
      ${slice("function usableLots(", "function fetchPositionPerf(")}
-     return { usableLots, holdingOpenDate, effectiveRangeStart, positionRangePerf, rangeStartDate };`,
+     return { usableLots, holdingOpenDate, effectiveRangeStart, positionRangeScale, positionRangePerf, rangeStartDate };`,
   );
 
   const positionPerf = new Map<string, { chartPct: number | null; chartStart: string | null; at: number }>();
   const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-  const { positionRangePerf, effectiveRangeStart } = helpers(
+  const { positionRangePerf, effectiveRangeStart, positionRangeScale } = helpers(
     { positionPerf },
     (h: { ticker: string }) => h.ticker.toUpperCase(),
     isNumber,
@@ -317,7 +317,7 @@ Deno.test("web position range helpers slice within 5Y instead of falling back to
     openedAt: "2026-10-06",
     lots: [{ date: "2026-10-06", quantity: 1.3777, price: 1060 }, { date: "2026-11-06", quantity: 1, price: 711 }],
   };
-  deepStrictEqual(positionRangePerf(recentHolding, "5y"), { pct: -19.22, pnl: -411.3, boughtInside: true });
+  deepStrictEqual(positionRangePerf(recentHolding, "5y"), { pct: -19.22, pnl: -411.3 });
 
   // Unreconciled lots (e.g. cold import) with openedAt inside 5Y still use purchase P&L.
   const coldHolding = {
@@ -329,7 +329,7 @@ Deno.test("web position range helpers slice within 5Y instead of falling back to
     openedAt: "2026-05-06",
     lots: [],
   };
-  deepStrictEqual(positionRangePerf(coldHolding, "5y"), { pct: 6.19, pnl: 700, boughtInside: true });
+  deepStrictEqual(positionRangePerf(coldHolding, "5y"), { pct: 6.19, pnl: 700 });
 
   // Missing both lots and openedAt must never fabricate a 5Y stock chart return.
   const unknownHolding = {
@@ -346,6 +346,18 @@ Deno.test("web position range helpers slice within 5Y instead of falling back to
   // Effective range start clamps 5Y to earliest holding open date when all holdings are newer.
   equal(effectiveRangeStart([recentHolding, coldHolding], "2021-12-07"), "2026-05-06");
   equal(effectiveRangeStart([recentHolding, coldHolding], "2026-06-07"), "2026-06-07");
+
+  // Color scale uses real effective span, so 5Y, 10Y, and MAX match when first purchase is ~1Y ago.
+  const yearOldHolding = { ticker: "VUAA", amount: 10, value: 1400, pnl: 100, returnPct: 7.7, openedAt: "2025-10-22", lots: [{ date: "2025-10-22", quantity: 10, price: 130 }] };
+  const today = "2026-12-08";
+  const scale5y = positionRangeScale("5y", [yearOldHolding, recentHolding], today);
+  const scale10y = positionRangeScale("10y", [yearOldHolding, recentHolding], today);
+  const scaleMax = positionRangeScale("max", [yearOldHolding, recentHolding], today);
+  equal(scale5y, scale10y);
+  equal(scale5y, scaleMax);
+  equal(positionRangeScale("1d", [yearOldHolding], today), 3);
+  const scale1m = positionRangeScale("1m", [yearOldHolding], today);
+  equal(scale1m < scale5y, true);
 
   // Mixed pre-range + in-range lots (including a $0 gift) combine start price and buy price.
   positionPerf.set("MIXED|1y", { chartPct: 25, chartStart: "2025-12-08", at: Date.now() });
@@ -368,7 +380,6 @@ Deno.test("web position range helpers slice within 5Y instead of falling back to
   // Pre-range lot: 150 vs 120 (+30, basis 120); buy lot: 150 vs 200 (-50, basis 200); gift: 150 vs 0 (+150, basis 0) -> pnl +130 on basis 320.
   equal(Math.round(mixedPerf.pnl * 100) / 100, 130);
   equal(Math.round(mixedPerf.pct * 100) / 100, 40.63);
-  equal(mixedPerf.boughtInside, true);
 
   // Pre-range holding with incomplete chart history starting well after range start is flagged missing.
   positionPerf.set("SHORT|5y", { chartPct: 77.92, chartStart: "2023-10-31", at: Date.now() });
