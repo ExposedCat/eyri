@@ -1,4 +1,4 @@
-import { accountFunding, accountWorth } from "./account_return.ts";
+import { accountFunding } from "./account_return.ts";
 import type { BoughtFilter, ReportFilter } from "./performance_command.ts";
 import { accountFxInputs, accountFxPnl, accountTopups, proportionalCurrencyReturns } from "./account_fx.ts";
 import { requireReportNumber } from "../../utils/report_value.ts";
@@ -31,7 +31,6 @@ import {
 } from "./decorations.ts";
 
 type BuildIntegratedTickerListArgs = {
-  accountPerformances?: IntegrationAccountPerformance[];
   positions: IntegrationPortfolioPosition[];
   request?: typeof fetch;
   currency?: string;
@@ -961,7 +960,6 @@ export async function buildIntegratedTickerList({
 
 export async function buildIntegratedPerformanceList({
   positions,
-  accountPerformances = [],
   request,
   currency = "USD",
   priceOverrides,
@@ -973,22 +971,19 @@ export async function buildIntegratedPerformanceList({
   numberOnly = false,
   showCurrentValue = false,
 }: BuildIntegratedTickerListArgs & { showCurrentValue?: boolean }): Promise<string> {
-  if (positions.length === 0 && (!showCurrentValue || !accountPerformances.length)) {
+  if (positions.length === 0) {
     return "";
   }
 
   const { performances, totals, currentValue } = await buildIntegratedPositionReport({
     positions, request, currency, priceOverrides,
   });
-  const worth = showCurrentValue ? await accountWorth(requireReportNumber(currentValue, "current value"),
-    new Set(positions.map(position => position.integrationId)), accountPerformances, currency, request) : null;
-  const cash = worth?.cash ?? 0;
 
   const getValue = (performance: IntegratedPositionPerformance) => {
     return showCurrentValue ? performance.currentValue : performance.totalChange;
   };
   const totalValue = showCurrentValue
-    ? worth!.value
+    ? requireReportNumber(currentValue, "current value")
     : totals.totalChange;
   const formatValue = (value: number | null) =>
     showCurrentValue
@@ -1028,7 +1023,7 @@ export async function buildIntegratedPerformanceList({
     formatValue(totalValue)
   }${periodSuffix(totals.elapsedPeriod)}`;
 
-  return [...lines, ...(cash ? [`Cash ${formatMoney(cash, currency)}`] : []), totalLine].join("\n\n");
+  return [...lines, totalLine].join("\n\n");
 }
 
 export async function buildIntegratedSoldReport({

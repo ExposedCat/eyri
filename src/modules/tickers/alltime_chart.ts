@@ -63,6 +63,7 @@ export type AllTimePoint = ChartPoint;
 type CompleteAllTimePoint = ChartPoint & { gain: number };
 export type AllTimeDataset = {
   fundingReturnVersion?: 6;
+  worthPositionsOnly?: true;
   kind?: Exclude<ReportKind, "dpnl">;
   filter?: ReportFilter;
   notes?: string[];
@@ -537,7 +538,7 @@ export async function loadAllTimeDataset(
   const giftReceipts = [...giftOrders.values()];
   const giftInstruments = new Set(giftReceipts.map(instrumentKey));
   const selected = selectedChartOrders(args);
-  if (!selected.length && !args.accountPerformances?.some(account => account.fundingHistory?.length || account.cashHistory?.length)) {
+  if (!selected.length && (kind !== "alltime" || !args.accountPerformances?.some(account => account.fundingHistory?.length || account.cashHistory?.length))) {
     if (args.positions.length) throw new HistoryMismatchError(
       "Holdings exist but purchase history is empty after refresh. Ask admin to check the import.",
       "No purchase history for held instruments");
@@ -738,7 +739,7 @@ export async function loadAllTimeDataset(
   const ignoreFx = fx.ignoreFx;
   notes.push(...(args.accountPerformances ?? []).flatMap(account => account.fxUnavailableReason ? [account.fxUnavailableReason] : []));
   const fingerprint = await hash({
-    version: 17,
+    version: 18,
     args: {
       ...args,
       transactionBuckets: [...args.transactionBuckets],
@@ -880,7 +881,7 @@ export async function loadAllTimeDataset(
     ? userErrorMessage(new Error(funding.reason))
     : "Deposit dates are missing. Wait for funding sync, then retry.")}`);
   const purchaseDates = [...new Set(selected.filter(order => !isGiftReceipt(order)).map(order => dateOf(order.date)))].sort();
-  return { fundingReturnVersion: 6, kind: args.kind, filter: args.filter, userId, label, bucketName: args.bucketName, points, purchaseDates, notes: [...new Set(notes)], benchmarkIndex: "sp500", ...(benchmark ? { benchmark } : {}), ...(benchmarkInputsReady ? { benchmarkInputsReady, benchmarkPurchases: purchases, benchmarkValuations, benchmarkFundingBasis, ...(benchmarkGifts.length ? { benchmarkGifts } : {}) } : {}) };
+  return { fundingReturnVersion: 6, ...(args.kind === "worth" ? { worthPositionsOnly: true as const } : {}), kind: args.kind, filter: args.filter, userId, label, bucketName: args.bucketName, points, purchaseDates, notes: [...new Set(notes)], benchmarkIndex: "sp500", ...(benchmark ? { benchmark } : {}), ...(benchmarkInputsReady ? { benchmarkInputsReady, benchmarkPurchases: purchases, benchmarkValuations, benchmarkFundingBasis, ...(benchmarkGifts.length ? { benchmarkGifts } : {}) } : {}) };
 }
 
 export const hasChartBenchmarkInputs = (dataset: AllTimeDataset) =>

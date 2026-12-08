@@ -1087,11 +1087,7 @@ tickersComposer.command(["perf", "dpnl", "alltime", "number", "allnumber", "wort
         formatTicker,
       });
     } else {
-      const worthView = showCurrentValue && args.filter === null
-        ? await fetchPortfolioView(ctx.db, ctx.dbEntities.user.userId, bucketName, {
-          history: true, accountPerformance: true, gatewayRecovery: ctx.ibkrReportRecovery,
-        }) : null;
-      const positions = (worthView?.positions ?? await fetchBucketedPositions(ctx, bucketName, args.filter, isDaily)).filter(matchesFilter);
+      const positions = (await fetchBucketedPositions(ctx, bucketName, args.filter, isDaily)).filter(matchesFilter);
       performanceList = isDaily
         ? await buildIntegratedDailyPerformanceList({ currency, positions, numberOnly, ...preferences, formatTicker })
         : await buildIntegratedPerformanceList({
@@ -1099,7 +1095,6 @@ tickersComposer.command(["perf", "dpnl", "alltime", "number", "allnumber", "wort
           positions,
           numberOnly,
           showCurrentValue,
-          accountPerformances: worthView?.accountPerformances,
           ...preferences,
           formatTicker,
         });

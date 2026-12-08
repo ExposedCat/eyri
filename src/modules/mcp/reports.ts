@@ -35,7 +35,7 @@ export const reportDescriptions = {
   alltime:
     "Lifetime profit/loss and return on contributed capital, excluding redeposits that repay earlier withdrawals. Ticker returns and unallocated bucket returns are unavailable, like /alltime.",
   worth:
-    "Current holdings plus cash and portfolio value, like /worth. Filtered views exclude unallocated account cash.",
+    "Current holdings and portfolio value, like /worth.",
   worthnumber: "Total current portfolio value and tickers, like /worthnumber.",
   stocks:
     "Stock/CFD positions, prices, quantities, costs, values and monthly returns.",
@@ -187,9 +187,9 @@ export async function runReport(
   }
   const rawView = await runtime.view(db, user.userId, bucketName, {
     positions: name !== "history" && name !== "sold",
-    history: ["alltime", "allnumber", "worth", "worthnumber", "sold", "chart"].includes(name),
+    history: ["alltime", "allnumber", "sold", "chart"].includes(name),
     displayHistory: name === "history",
-    accountPerformance: name === "chart" || !args.filter && ["alltime", "allnumber", "worth", "worthnumber"].includes(name),
+    accountPerformance: name === "chart" || !args.filter && ["alltime", "allnumber"].includes(name),
     warrantQuotes: name !== "stocks" && name !== "portfolio" && args.filter !== "stocks",
     dailyPnl: name === "dpnl" || compactKind === "dpnl",
   });
@@ -360,16 +360,18 @@ export async function runReport(
     name === "dpnl",
   );
   const { performances, totals } = report;
-  const worth = name === "worth" || name === "worthnumber" ? await buildReportSnapshot({ ...input, positions }, "worth") : null;
+  const worthValue = (name === "worth" || name === "worthnumber") && positions.length
+    ? requireReportNumber(report.currentValue, "current value")
+    : null;
   if (name === "number" || name === "worthnumber") {
     return {
       ...context,
       tickers: [...new Set(performances.map((p) => p.position.ticker))],
-      total: !positions.length && !worth
+      total: !positions.length
         ? null
         : name === "number"
           ? totals.totalChange
-          : worth!.value,
+          : worthValue,
     };
   }
   if (name === "dpnl") {
@@ -395,7 +397,6 @@ export async function runReport(
   const detailed = ["stocks", "options", "when"].includes(name);
   return {
     ...context,
-    ...(worth ? { cash: worth.cash } : {}),
     positions: performances.map((p) => ({
       ticker: p.position.ticker,
       [name === "worth" ? "value" : "pnl"]:
@@ -422,11 +423,11 @@ export async function runReport(
           }
         : {}),
     })),
-    total: !positions.length && !worth
+    total: !positions.length
       ? null
       : {
           [name === "worth" ? "value" : "pnl"]:
-            name === "worth" ? worth!.value : totals.totalChange,
+            name === "worth" ? worthValue : totals.totalChange,
           returnPct: totals.totalPercentageChange,
           period:
             totals.elapsedPeriod.days === null

@@ -331,6 +331,10 @@ Deno.test("MCP alltime keeps unrecycled contributions and propagates missing quo
     const allnumber = await call(h, "allnumber");
     deepStrictEqual(allnumber.tickers, ["AAPL"]);
     equal(allnumber.total, 320);
+    const worth = await call(h, "worth");
+    equal(worth.total.value, 720);
+    equal("cash" in worth, false);
+    equal((await call(h, "worthnumber")).total, 720);
     h.runtime.view = async () => { throw new Error("Broker quote request failed"); };
     const result = await h.client.callTool({ name: "alltime", arguments: { userId: 1 } });
     equal(result.isError, true);

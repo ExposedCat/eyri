@@ -64,10 +64,10 @@ Deno.test("NVS Flex purchases and Gateway sales share FIFO history across report
     };
     for (const kind of ["perf", "alltime", "worth"] as const) {
       const points = buildHistoricalReportSeries(args, histories, rates, new Map(), kind);
-      near(points.find(point => point.date === "2026-11-11")!.gain, kind === "worth" ? 1048 : 48);
-      near(points.at(-1)!.gain, kind === "worth" ? 1115 : kind === "alltime" ? 115 : 0);
+      near(points.find(point => point.date === "2026-11-11")!.gain, kind === "worth" ? 150 : 48);
+      near(points.at(-1)!.gain, kind === "alltime" ? 115 : 0);
       const dataset = await loadAllTimeDataset(db, { ...args, kind }, 1, "Test", cache as never);
-      near(dataset.points.at(-1)!.gain, kind === "worth" ? 1115 : kind === "alltime" ? 115 : 0);
+      near(dataset.points.at(-1)!.gain, kind === "alltime" ? 115 : 0);
     }
     // Other integrations retain their own lots even with identical symbols.
     equal(buildIntegratedSoldPerformances([orders[0], { ...orders[1], integrationId: 8 }]).length, 0);

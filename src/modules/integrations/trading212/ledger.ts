@@ -220,11 +220,6 @@ function trading212Balance(summary: Trading212AccountSummary) {
   return { currency, cash, totalValue: summary.totalValue };
 }
 
-export async function fetchTrading212Balance(integration: Integration) {
-  const client = getTrading212Client(parseTrading212Credentials(integration.credentials));
-  return trading212Balance(await client.get<Trading212AccountSummary>("/api/v0/equity/account/summary"));
-}
-
 export function reconcileTrading212Account(
   integrationId: number,
   rows: Row[],

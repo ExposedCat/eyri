@@ -45,7 +45,7 @@ import { fetchWarrantChart, fetchWarrantSnapshot, isWarrantSymbol } from "./warr
 import {
   addWatchlistSymbol,
   isPresetBenchmark,
-  listWatchlist,
+  listLabeledWatchlist,
   loadUserTickerContext,
   loadWebOverview,
   loadWebPersonalChart,
@@ -74,11 +74,11 @@ const ASSETS = {
 
 const CSP_HEADER = [
   "default-src 'self'",
-  "script-src 'self' https://telegram.org",
+  "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' https: data:",
   "connect-src 'self'",
-  "frame-src https://oauth.telegram.org",
+  "frame-src 'none'",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
@@ -169,6 +169,7 @@ export function createWebHttpHandler(
 ) {
   ensureWebSchema(db);
   const botToken = options.botToken ?? Deno.env.get("TOKEN") ?? "";
+  const botId = /^(\d+):/.exec(botToken)?.[1] ?? null;
   const botUsername = (options.botUsername ?? Deno.env.get("EYRI_WEB_BOT_USERNAME") ?? "")
     .replace(/^@/, "")
     .trim() || null;
@@ -304,12 +305,14 @@ export function createWebHttpHandler(
           authenticated: false,
           forced: false,
           botUsername,
+          botId,
         });
       }
       return jsonResponse({
         authenticated: true,
         forced: Boolean(resolved.user.forced),
         botUsername,
+        botId,
         user: {
           userId: resolved.user.userId,
           firstName: resolved.user.firstName,
@@ -333,7 +336,7 @@ export function createWebHttpHandler(
         return jsonResponse({ error: result.error }, { status: result.status });
       }
       return jsonResponse(
-        { authenticated: true, forced: false, user: result.user },
+        { authenticated: true, forced: false, botUsername, botId, user: result.user },
         { headers: { "Set-Cookie": result.cookie } },
       );
     }
@@ -583,21 +586,21 @@ export function createWebHttpHandler(
         }
 
         if (method === "GET" && pathname === "/api/watchlist") {
-          return jsonResponse({ watchlist: listWatchlist(db, userId) });
+          return jsonResponse({ watchlist: await listLabeledWatchlist(db, userId) });
         }
 
         if (method === "POST" && pathname === "/api/watchlist") {
           const body = await readJsonBody(request);
           const symbol = typeof body?.symbol === "string" ? body.symbol : "";
           const added = addWatchlistSymbol(db, userId, symbol, now());
-          return jsonResponse({ added, watchlist: listWatchlist(db, userId) }, { status: 201 });
+          return jsonResponse({ added, watchlist: await listLabeledWatchlist(db, userId) }, { status: 201 });
         }
 
         const watchDeleteMatch = pathname.match(/^\/api\/watchlist\/([^/]+)$/);
         if (method === "DELETE" && watchDeleteMatch) {
           const symbol = decodeURIComponent(watchDeleteMatch[1]);
           removeWatchlistSymbol(db, userId, symbol);
-          return jsonResponse({ watchlist: listWatchlist(db, userId) });
+          return jsonResponse({ watchlist: await listLabeledWatchlist(db, userId) });
         }
 
         return jsonResponse({ error: "API route not found." }, { status: 404 });

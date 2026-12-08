@@ -118,7 +118,7 @@ Deno.test("all chart kinds keep live endpoints when funding statements and recen
         order.date > live.historyThrough ? { ...order, commission: undefined } : order),
         transactionBuckets: new Map(), bucketName: null, now: new Date("2025-01-04"), accountPerformances: [live], kind },
         1, "Test", cache as never);
-      equal(dataset.points.at(-1)!.gain, kind === "worth" ? 600 : kind === "alltime" ? 425 : 25);
+      equal(dataset.points.at(-1)!.gain, kind === "worth" ? 525 : kind === "alltime" ? 425 : 25);
       ok(dataset.benchmark);
       deepStrictEqual(dataset.notes, []);
     }
@@ -145,7 +145,7 @@ Deno.test("unclassified cash changes neither report profit nor the chart endpoin
       equal(report!.performances.reduce((sum, p) => sum + p.change!, 0) + report!.accountAdjustment, 425);
       for (const kind of ["alltime", "perf", "worth"] as const) {
         const dataset = await loadAllTimeDataset(db, { ...args, kind }, 1, "Test", cache as never);
-        equal(dataset.points.at(-1)!.gain, kind === "worth" ? 525 + cash : kind === "alltime" ? 425 : 25);
+        equal(dataset.points.at(-1)!.gain, kind === "worth" ? 525 : kind === "alltime" ? 425 : 25);
         equal(dataset.benchmarkPurchases!.reduce((sum, flow) => sum + flow.amountUsd, 0), 100 + cash);
         deepStrictEqual(dataset.notes, []);
       }

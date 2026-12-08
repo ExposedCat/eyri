@@ -139,7 +139,7 @@ Deno.test("Freedom24 dated commissions, margin interest and rebates reconcile hi
   const lifetime = buildHistoricalReportSeries(args, histories, rates, new Map(), "alltime");
   const worth = buildHistoricalReportSeries(args, histories, rates, new Map(), "worth");
   equal(lifetime.at(-1)?.gain, 0);
-  equal(worth.at(-1)?.gain, 97.8);
+  equal(worth.at(-1)?.gain, 80);
   equal(orders[0].commission, undefined);
 });
 

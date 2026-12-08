@@ -76,7 +76,7 @@ async function datasetFor(ctx: CustomContext, bucketName: string | null,
   const view = await fetchPortfolioView(ctx.db, userId, bucketName, {
     refreshHistory, recentHistory: true, retryHistory: false,
     history: true, accountPerformance: true, warrantQuotes: selection.filter !== "stocks",
-    accountPerformanceOptions: selection.kind !== "worth" ? { purpose: "benchmark" } : undefined,
+    accountPerformanceOptions: { purpose: "benchmark" },
     gatewayRecovery: ctx.ibkrReportRecovery,
   });
   const matches = selection.filter === "stocks" ? isStockPosition : selection.filter === "options" ? isOptionPosition : () => true;

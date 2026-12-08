@@ -289,10 +289,9 @@ reporting rates. Holding a deposited currency earns no FX gain merely because th
 broker uses a different base currency. Execution commissions are excluded from FX
 principal; provisional, unclassified funding produces no FX gain.
 Account value, idle cash, account income and valuation residuals do not enter this
-performance total. Cash and account value belong to `/worth`.
+performance total.
 Routine statement-lag and provisional-funding paragraphs are omitted from text
-reports and chart notes. Historical cash validation uses the completed
-statement's balances while it lags the live account. Missing sections,
+reports and chart notes. Missing sections,
 truncated history, unsupported asset transfers and failed broker requests are errors.
 
 Gifted shares enter both the real portfolio and the index comparison as the same
@@ -627,12 +626,10 @@ The default is `perf`. `/allnumber` and `/worthnumber` remain aliases for
 `/number alltime` and `/number worth`. Icons are deduplicated; missing icons do
 not exclude a ticker from the total. Options includes warrants.
 
-Use `/worth` for current holding values plus a separate Cash line and their total
-in the selected currency. Per-holding percentages retain `/perf`'s open-position
-meaning. Complete-account totals use broker equity, matching `/alltime`'s account
-valuation, including any broker accruals. Asset-filtered worth reports contain only the selected holdings, without
-assigning account cash to stocks or options. Included buckets retain their cash
-from sold positions. `/number worth` and `/worthnumber` use exactly the same total.
+Use `/worth` for current holding values and their total in the selected currency,
+excluding uninvested cash. Per-holding percentages retain `/perf`'s open-position
+meaning. Asset-filtered worth reports contain only the selected holdings.
+`/number worth` and `/worthnumber` use exactly the same total.
 
 ## Portfolio chart
 
@@ -733,10 +730,9 @@ If funding alone fails, `/chart` still draws available
 investment P/L and shows the specific index failure in the photo caption.
 Without dated funding, earlier lifetime percentages and currency P/L are omitted;
 the live percentage can use known broker deposit totals when there are no withdrawals;
-otherwise dated funding is required to identify redeposits. Worth needs the
-cash ledger to reconstruct account value. Photo captions also show award-date
-assumptions. Errors name the observed failure and the next action; quantity and
-cash mismatches include both measured totals. Unexpected failures show a code
+otherwise dated funding is required to identify redeposits. Photo captions also show award-date
+assumptions. Errors name the observed failure and the next action; quantity
+mismatches include both measured totals. Unexpected failures show a code
 for the administrator, with credential-redacted details in the bot logs.
 Existing chart sessions made with purchase-cost returns, the account-value performance numerator,
 the previous funding FX calculation, or gross-deposit percentages

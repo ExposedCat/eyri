@@ -139,7 +139,7 @@ Deno.test("received stock enters both portfolios on its receipt date and remains
       equal(dataset.benchmarkGifts!.find(point => point.date === "2025-01-02")!.valueUsd, 20);
       equal(dataset.benchmarkGifts!.at(-1)!.valueUsd, 30);
       near(dataset.benchmark.points.at(-1)!.gain, kind === "worth" ? 150 : 50);
-      near(dataset.points.at(-1)!.gain, kind === "worth" ? 130 : kind === "perf" ? 15 : 30);
+      near(dataset.points.at(-1)!.gain, kind === "worth" ? 115 : kind === "perf" ? 15 : 30);
       // Persisted sessions retain the same gifted stock even after the actual
       // portfolio sold half of it. Index changes fetch only the new ETF.
       const calls: string[] = [];

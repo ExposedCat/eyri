@@ -38,6 +38,7 @@
     user: null,
     forced: false,
     botUsername: null,
+    botId: null,
     currency: "USD",
     mainView: "personal",
     routing: false,
@@ -479,11 +480,46 @@
     showLogin();
   }
 
+  function telegramAuthUrl() {
+    if (!state.botId) return null;
+    const origin = location.origin;
+    const returnTo = `${origin}${location.pathname}${location.search}`;
+    const params = new URLSearchParams({
+      bot_id: state.botId,
+      origin,
+      request_access: "write",
+      return_to: returnTo,
+    });
+    return `https://oauth.telegram.org/auth?${params.toString()}`;
+  }
+
+  function consumeTelegramAuthHash() {
+    const match = location.hash.match(/[#&?]tgAuthResult=([A-Za-z0-9\-_=]+)/);
+    if (!match) return null;
+    const cleanedHash = location.hash
+      .replace(/([#&?])tgAuthResult=[A-Za-z0-9\-_=]+(&?)/, (_, sep, trail) => (sep === "#" && trail ? "#" : ""))
+      .replace(/^#$/, "");
+    history.replaceState(null, "", `${location.pathname}${location.search}${cleanedHash}`);
+    try {
+      let base64 = match[1].replaceAll("-", "+").replaceAll("_", "/");
+      const pad = base64.length % 4;
+      if (pad > 1) base64 += "=".repeat(4 - pad);
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { payload: parsed } : { invalid: true };
+    } catch {
+      return { invalid: true };
+    }
+  }
+
   function showLogin(errorMsg = null) {
     state.user = null;
     $("splash").classList.add("hidden");
     $("workspace").classList.add("hidden");
     $("login-view").classList.remove("hidden");
+    $("login-status").classList.add("hidden");
     if (state.countdownTimer) clearInterval(state.countdownTimer);
     if (state.refreshTimer) clearInterval(state.refreshTimer);
     if (state.portfolioRefreshTimer) clearInterval(state.portfolioRefreshTimer);
@@ -495,17 +531,14 @@
 
     const slot = $("telegram-widget-container");
     slot.innerHTML = "";
-    if (state.botUsername) {
+    const authUrl = telegramAuthUrl();
+    if (authUrl) {
       $("telegram-setup-hint").classList.add("hidden");
-      const script = document.createElement("script");
-      script.async = true;
-      script.src = "https://telegram.org/js/telegram-widget.js?22";
-      script.setAttribute("data-telegram-login", state.botUsername);
-      script.setAttribute("data-size", "large");
-      script.setAttribute("data-radius", "8");
-      script.setAttribute("data-auth-url", "/auth/telegram/callback");
-      script.setAttribute("data-request-access", "write");
-      slot.appendChild(script);
+      const link = document.createElement("a");
+      link.className = "tg-login-btn";
+      link.href = authUrl;
+      link.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.665 3.717l-17.73 6.837c-1.21.486-1.203 1.161-.222 1.462l4.552 1.42 10.532-6.645c.498-.303.953-.14.579.192l-8.533 7.701-.314 4.692c.46 0 .663-.211.921-.46l2.211-2.15 4.599 3.397c.848.467 1.457.227 1.668-.785l3.019-14.228c.309-1.239-.473-1.8-1.282-1.434z"/></svg><span>Log in with Telegram</span>`;
+      slot.appendChild(link);
     } else {
       $("telegram-setup-hint").classList.remove("hidden");
     }
@@ -514,11 +547,53 @@
   async function boot() {
     initTheme();
     const params = new URLSearchParams(location.search);
-    const loginError = params.get("login_error");
-    if (loginError !== null) history.replaceState(null, "", location.pathname + location.hash);
+    let loginError = params.get("login_error");
+    if (loginError !== null) {
+      params.delete("login_error");
+      const nextSearch = params.toString();
+      history.replaceState(null, "", `${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`);
+    }
+
+    const hashAuth = consumeTelegramAuthHash();
+    if (hashAuth) {
+      if (hashAuth.invalid) {
+        loginError = "Invalid Telegram sign-in response. Please try again.";
+      } else {
+        $("splash").classList.add("hidden");
+        $("login-view").classList.remove("hidden");
+        $("login-error").classList.add("hidden");
+        const statusEl = $("login-status");
+        statusEl.textContent = "Signing in with Telegram…";
+        statusEl.classList.remove("hidden");
+        try {
+          const res = await fetch("/api/auth/telegram", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-Requested-With": "EyriWeb" },
+            body: JSON.stringify(hashAuth.payload),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.authenticated && data.user) {
+            state.botUsername = data.botUsername || null;
+            state.botId = data.botId || null;
+            state.user = data.user;
+            state.forced = false;
+            statusEl.classList.add("hidden");
+            enterWorkspace();
+            return;
+          }
+          loginError = data.error || "Telegram sign-in failed.";
+        } catch {
+          loginError = "Unable to reach Eyri server.";
+        }
+        statusEl.classList.add("hidden");
+      }
+    }
+
     try {
       const data = await fetch("/api/auth/session", { credentials: "same-origin" }).then((res) => res.json());
       state.botUsername = data.botUsername || null;
+      state.botId = data.botId || null;
       state.forced = Boolean(data.forced);
       if (data.authenticated && data.user) {
         state.user = data.user;
@@ -1270,7 +1345,6 @@
         offset += length;
         return segment;
       }).join("");
-      const cash = data.summary?.cash;
       body.innerHTML = `
         <div class="alloc-grid">
           <div class="alloc-donut-wrap">
@@ -1278,7 +1352,6 @@
             <div class="alloc-center">
               <strong>${formatCompactMoney(total)}</strong>
               <span>${alloc.length} positions</span>
-              ${isNumber(cash) ? `<span>+ ${formatCompactMoney(cash)} cash</span>` : ""}
             </div>
           </div>
           <div class="alloc-list">
@@ -1552,7 +1625,7 @@
           formatMoney(point.value, data.currency),
           `${formatSignedMoney(diff, data.currency)} (${formatSignedPct(diffPct)})`,
           signClass(diff),
-          !hover && isNumber(summary?.cash) ? `Cash ${formatMoney(summary.cash, data.currency)}` : "",
+          "",
           date,
         );
       } else {
@@ -1747,17 +1820,18 @@
       const owned = ownedStocks.get(symbol);
       const snap = state.snapshots.get(symbol);
       const name = snap?.name && snap.name !== symbol ? snap.name : null;
+      const label = watch.label || owned?.label || null;
       return {
         key: `watch:${symbol}`,
         openSymbol: symbol,
-        title: watch.label || symbol,
+        title: label || symbol,
         sub: owned ? positionSub(owned, snap?.changePct ?? owned.dailyPct) : [{ text: prettyName(name) }],
         price: snap?.price ?? null,
         changePct: snap?.changePct ?? null,
         marketState: snap?.marketStatus?.state || "UNKNOWN",
         sparkline: snap?.sparkline || [],
         value: owned?.value ?? 0,
-        words: searchWords(symbol, watch.label, name),
+        words: searchWords(symbol, label, owned?.ticker, name),
         watched: watched.has(symbol),
       };
     });
@@ -2536,7 +2610,10 @@
       const res = watchedSymbols().includes(sym)
         ? await api(`/api/watchlist/${encodeURIComponent(sym)}`, { method: "DELETE" })
         : await api("/api/watchlist", { method: "POST", body: JSON.stringify({ symbol: sym }) });
-      state.watchlistItems = (res.watchlist || []).map((item) => ({ ...labels.get(item.symbol), ...item }));
+      state.watchlistItems = (res.watchlist || []).map((item) => {
+        const prev = labels.get(item.symbol);
+        return { ...prev, ...item, label: item.label ?? prev?.label ?? null };
+      });
       renderTickerView();
       renderTickersSidebar();
       await refreshSnapshots();

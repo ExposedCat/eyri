@@ -1,21 +1,9 @@
 import type { IntegrationAccountPerformance } from "../integrations/types.ts";
 import { conversionFactor } from "../integrations/usd.ts";
 import { requireReportNumber } from "../../utils/report_value.ts";
-import { fetchConversionRates } from "../../utils/exchange_rates.ts";
 import { accountTopups, nativeFundingFlows } from "./account_fx.ts";
 import { contributedCapital } from "./contributed_capital.ts";
 import { UserFacingError } from "../../utils/user_error.ts";
-
-export async function accountWorth(holdings: number, selectedIds: Set<number>, accounts: IntegrationAccountPerformance[], currency: string, request: typeof fetch = fetch) {
-  const rates = await fetchConversionRates(accounts.map(account => account.currency), currency, request);
-  const ids = new Set(accounts.map(account => account.integrationId));
-  if (ids.size !== accounts.length) throw new Error("Duplicate account valuation");
-  const cash = accounts.reduce((sum, account) => sum + account.cash * conversionFactor(account.currency, rates), 0);
-  const complete = accounts.length > 0 && [...selectedIds].every(id => ids.has(id));
-  const value = complete ? accounts.reduce((sum, account) => sum + requireReportNumber(account.totalValue, "account value") * conversionFactor(account.currency, rates), 0)
-    : holdings + cash;
-  return { cash, value };
-}
 
 export function accountFunding(
   accounts: Parameters<typeof accountTopups>[0],

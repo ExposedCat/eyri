@@ -9,9 +9,17 @@ import { toTrading212Order, toTrading212Position } from "../integrations/trading
 import { Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
 import type { IntegrationOrder, IntegrationPortfolioPosition } from "../integrations/types.ts";
 import { loadAllTimeDataset } from "../tickers/alltime_chart.ts";
+import { readTickerLabelPreferences } from "../tickers/decorations.ts";
 import { fetchPortfolioView } from "../tickers/portfolio_view.ts";
 import { ensureWebSchema } from "./auth.ts";
-import { loadUserTickerContext, loadWebOverview, loadWebPersonalChart, openPositionLots } from "./portfolio.ts";
+import {
+  addWatchlistSymbol,
+  listLabeledWatchlist,
+  loadUserTickerContext,
+  loadWebOverview,
+  loadWebPersonalChart,
+  openPositionLots,
+} from "./portfolio.ts";
 
 Deno.test("open lots drop sold shares first-in first-out", () => {
   const order = (ticker: string, date: string, quantity: number, price: number | null = 10) => ({
@@ -61,9 +69,7 @@ Deno.test("a T212 first import serves live worth and holdings, then links London
       fill: { type: "TRADE", filledAt: "2025-01-02", quantity: 2, price: 10, id: 1 } })!;
     const fx = () => Promise.resolve(Response.json({ base: "USD", quote: "GBP", rate: 0.8 }));
     globalThis.fetch = input => {
-      equal(new URL(String(input)).pathname, "/api/v0/equity/account/summary");
-      return Promise.resolve(Response.json({ currency: "GBP", totalValue: 40, investments: { currentValue: 24 },
-        cash: { availableToTrade: 16, reservedForOrders: 0, inPies: 0 } }));
+      throw new Error(`Unexpected broker fetch: ${input}`);
     };
     const accountError = new IntegrationDataError([{ label: "Trading 212", error: new Trading212ExportPending() }]);
     const loadOrders = async () => { await releaseOrders.promise; return [buy]; };
@@ -77,8 +83,8 @@ Deno.test("a T212 first import serves live worth and holdings, then links London
     equal(cold.holdings[0].chartSymbol, "VOD.L");
     equal(cold.holdings[0].openedAt, "2025-01-02");
     deepStrictEqual(cold.holdings[0].lots, []);
-    equal(cold.summary?.netWorth, 50);
-    equal(cold.summary?.cash, 20);
+    equal(cold.summary?.netWorth, 30);
+    equal("cash" in (cold.summary ?? {}), false);
     equal(cold.summary?.allTimePnl, null);
 
     db.prepare("INSERT INTO trading212_history_sync VALUES (?, ?)").run(account.id, Date.now());
@@ -439,4 +445,51 @@ Deno.test("ticker chart tooltip sums bar trades into total money spent per side"
     ]),
     [{ side: "buy", value: "2.5 sh" }],
   );
+});
+
+Deno.test("watchlist labels resolve Trading 212 exchange tickers, owned aliases, and explicit hides", async () => {
+  const db = new Database(":memory:");
+  try {
+    ensureSchema(db);
+    ensureWebSchema(db);
+    db.exec("INSERT INTO users(user_id) VALUES (1)");
+    await readTickerLabelPreferences(1, db);
+    const insertDefault = db.prepare(
+      "INSERT INTO ticker_display_defaults (ticker, preference, value) VALUES (?, 'label', ?)",
+    );
+    insertDefault.run("SOIP_EQ", "Soitec");
+    insertDefault.run("IQEL_EQ", "IQE");
+    insertDefault.run("2DGD_EQ", "Sivers");
+    insertDefault.run("SMSNL_EQ", "Samsung");
+    insertDefault.run("SPYL", "S&P 500");
+    insertDefault.run("SPYL.UK", "SP500");
+    insertDefault.run("UKONLY.UK", "UK Only");
+    insertDefault.run("HIDE", "Should Stay Hidden");
+    db.prepare(
+      "INSERT INTO ticker_label_preferences (user_id, ticker, label) VALUES ('1', 'HIDEP_EQ', 'false')",
+    ).run();
+
+    for (const sym of ["SOI.PA", "IQE.L", "2DG.F", "2DG.DE", "SMSN.IL", "SPYL.L", "UKONLY.L", "HIDE.PA"]) {
+      addWatchlistSymbol(db, 1, sym);
+    }
+
+    const watchlist = await listLabeledWatchlist(db, 1);
+    const bySymbol = new Map(watchlist.map((item) => [item.symbol, item.label]));
+    equal(bySymbol.get("SOI.PA"), "Soitec");
+    equal(bySymbol.get("IQE.L"), "IQE");
+    equal(bySymbol.get("2DG.F"), "Sivers");
+    equal(bySymbol.get("2DG.DE"), "Sivers");
+    equal(bySymbol.get("SMSN.IL"), "Samsung");
+    equal(bySymbol.get("SPYL.L"), "S&P 500");
+    equal(bySymbol.get("UKONLY.L"), "UK Only");
+    equal(bySymbol.get("HIDE.PA"), null);
+
+    // Custom broker ticker alias from an owned holding wins even without a suffix rule.
+    insertDefault.run("CUSTOM_ALIAS", "Custom Co");
+    addWatchlistSymbol(db, 1, "XYZ.MI");
+    const withOwnedAlias = await listLabeledWatchlist(db, 1, new Map([["XYZ.MI", ["CUSTOM_ALIAS"]]]));
+    equal(withOwnedAlias.find((item) => item.symbol === "XYZ.MI")?.label, "Custom Co");
+  } finally {
+    db.close();
+  }
 });

@@ -16,8 +16,6 @@ import { dayAfter } from "../market_data/history.ts";
 import { formatCachedVontobelWarning } from "../market_data/vontobel.ts";
 import { hasTrading212OrderHistory } from "../integrations/trading212/adapter.ts";
 import { readTrading212Sync, Trading212ExportPending } from "../integrations/trading212/sync_status.ts";
-import { fetchTrading212Balance } from "../integrations/trading212/ledger.ts";
-import { isCfdAllocation } from "../tickers/cfd_history.ts";
 import {
   adjustOrderForCorporateActions,
   currentStockTicker,
@@ -172,7 +170,7 @@ function readPersistentChartCache(
   if (!row) return null;
   try {
     const dataset = JSON.parse(row.dataset_json) as AllTimeDataset;
-    if (!dataset || dataset.fundingReturnVersion !== 6 || !Array.isArray(dataset.points)) {
+    if (!dataset || dataset.fundingReturnVersion !== 6 || (dataset.kind === "worth" && !dataset.worthPositionsOnly) || !Array.isArray(dataset.points)) {
       return null;
     }
     const ts = Date.parse(row.updated_at);
@@ -230,6 +228,7 @@ function readTelegramSavedChartDataset(
       const match = parsed.find((d) =>
         d &&
         d.fundingReturnVersion === 6 &&
+        (d.kind !== "worth" || d.worthPositionsOnly === true) &&
         d.userId === userId &&
         (d.bucketName ?? null) === bucketName &&
         (d.kind ?? "alltime") === kind &&
@@ -409,16 +408,55 @@ function seedWatchlist(db: Database, userId: number, rawSymbols: string[]) {
   }
 }
 
+const YAHOO_TO_T212_SUFFIX: Record<string, string> = {
+  PA: "P_EQ",
+  DE: "D_EQ",
+  F: "D_EQ",
+  L: "L_EQ",
+  IL: "L_EQ",
+};
+
+function watchlistLabelCandidates(symbol: string, aliases: readonly string[] = []): string[] {
+  const normalized = symbol.trim().toUpperCase();
+  const candidates = [normalized, ...aliases];
+  const dot = normalized.lastIndexOf(".");
+  if (dot === -1) {
+    candidates.push(`${normalized}.US`, `${normalized}_US_EQ`);
+    return candidates;
+  }
+  const base = normalized.slice(0, dot);
+  const ext = normalized.slice(dot + 1);
+  const t212Suffix = YAHOO_TO_T212_SUFFIX[ext];
+  if (t212Suffix) candidates.push(`${base}${t212Suffix}`);
+  candidates.push(base);
+  if (ext === "L") candidates.push(`${base}.UK`);
+  return candidates;
+}
+
 async function readTickerLabels(db: Database, userId: number) {
   const labels = await readTickerLabelPreferences(userId, db);
   return (...candidates: string[]) => {
     for (const candidate of candidates) {
       const label = labels[candidate.trim().toUpperCase()];
+      if (label === false) return null;
       const text = typeof label === "string" ? label.replace(EMOJI_PATTERN, "").replace(/\s+/g, " ").trim() : "";
       if (text) return text;
     }
     return null;
   };
+}
+
+export async function listLabeledWatchlist(
+  db: Database,
+  userId: number,
+  aliasesBySymbol?: ReadonlyMap<string, readonly string[]>,
+  labelOf?: (...candidates: string[]) => string | null,
+) {
+  const resolveLabel = labelOf ?? await readTickerLabels(db, userId);
+  return listWatchlist(db, userId).map((item) => ({
+    ...item,
+    label: resolveLabel(...watchlistLabelCandidates(item.symbol, aliasesBySymbol?.get(item.symbol.toUpperCase()))),
+  }));
 }
 
 export function removeWatchlistSymbol(db: Database, userId: number, rawSymbol: string): boolean {
@@ -498,11 +536,8 @@ export async function loadWebOverview(
     description: describeIntegration(integration),
   }));
   const labelOf = await readTickerLabels(db, userId);
-  const labeledWatchlist = () =>
-    listWatchlist(db, userId).map((item) => ({
-      ...item,
-      label: labelOf(item.symbol, `${item.symbol}.US`, item.symbol.split(".")[0]),
-    }));
+  const labeledWatchlist = (aliasesBySymbol?: ReadonlyMap<string, readonly string[]>) =>
+    listLabeledWatchlist(db, userId, aliasesBySymbol, labelOf);
 
   if (bucketName !== null && !getUserBucket(db, userId, bucketName)) {
     throw new Error(`Bucket not found: ${bucketName}`);
@@ -516,7 +551,7 @@ export async function loadWebOverview(
       hasIntegrations: false,
       buckets,
       integrations,
-      watchlist: labeledWatchlist(),
+      watchlist: await labeledWatchlist(),
       summary: null,
       holdings: [],
       allocation: [],
@@ -567,16 +602,8 @@ export async function loadWebOverview(
 
   const pending = importing || Boolean(sharedView.exportPending);
   const historyUnavailable = pending || Boolean(sharedView.fundingErrors?.length);
-  // Whole-account balances come directly from T212 while its historical ledger is preparing.
-  const liveWorth = async () => {
-    if (!wholeTrading212 || sharedView.positions.some(isCfdAllocation)) return null;
-    const balances = await Promise.all(accounts.map(fetchTrading212Balance));
-    const rates = await fetchConversionRates(balances.map(b => b.currency), currency, cachedFetch);
-    const total = (key: "cash" | "totalValue") => balances.reduce((sum, b) => sum + b[key] * conversionFactor(b.currency, rates), 0);
-    return { cash: total("cash"), total: { value: total("totalValue") } };
-  };
   const settled = await Promise.allSettled([
-    historyUnavailable && !filter ? liveWorth() : runReport(db, "worth", reportArgs, fastRuntime),
+    runReport(db, "worth", reportArgs, fastRuntime),
     runReport(db, "dpnl", reportArgs, fastRuntime),
     runReport(db, "perf", reportArgs, fastRuntime),
     (importing || historyUnavailable && !filter) ? null : runReport(db, "alltime", reportArgs, fastRuntime),
@@ -608,7 +635,6 @@ export async function loadWebOverview(
   };
 
   type WorthReport = {
-    cash?: number;
     positions?: { ticker: string; value: number | null; returnPct: number | null; period: string | null }[];
     total?: { value: number | null; returnPct: number | null; period: string | null } | null;
   };
@@ -724,7 +750,7 @@ export async function loadWebOverview(
       return {
         ticker: item.ticker,
         displayTicker,
-        label: labelOf(item.ticker),
+        label: labelOf(item.ticker, yahooSymbol),
         optionMeta,
         yahooSymbol,
         chartSymbol: (nativeInfo && positionChartSymbol(nativeInfo)) ?? optionMeta?.occSymbol ?? yahooSymbol,
@@ -755,6 +781,15 @@ export async function loadWebOverview(
       .map((holding) => holding.optionMeta?.underlying ?? holding.yahooSymbol),
   );
 
+  const holdingTickersBySymbol = new Map<string, string[]>();
+  for (const holding of holdings) {
+    if (holding.assetType !== "stock") continue;
+    const key = holding.yahooSymbol.toUpperCase();
+    const list = holdingTickersBySymbol.get(key) ?? [];
+    list.push(holding.ticker);
+    holdingTickersBySymbol.set(key, list);
+  }
+
   return {
     currency,
     bucketName,
@@ -764,10 +799,9 @@ export async function loadWebOverview(
     importingOrders: importing,
     buckets,
     integrations,
-    watchlist: labeledWatchlist(),
+    watchlist: await labeledWatchlist(holdingTickersBySymbol),
     summary: {
       netWorth: worth?.total?.value ?? null,
-      cash: typeof worth?.cash === "number" ? worth.cash : null,
       dailyPnl: dpnl?.total?.pnl ?? null,
       dailyPct: dpnl?.total?.returnPct ?? null,
       dailyIncomplete: dpnl?.total?.incomplete ?? false,
@@ -1031,7 +1065,7 @@ export async function loadWebPersonalChart(
       orders: rawView.orders.filter(matches),
       ...(filter ? { accountPerformances: [] } : {}),
     };
-    if (!view.positions.length && !view.orders.length && (filter || !view.accountPerformances.length)) {
+    if (!view.positions.length && !view.orders.length && (filter || kind !== "alltime" || !view.accountPerformances.length)) {
       throw new EmptyChartSelection();
     }
     const built = await datasetLoader(

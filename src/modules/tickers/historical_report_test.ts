@@ -46,7 +46,7 @@ Deno.test("missing optional FX conversion does not punch holes in a USD position
   near(points.at(-1)!.percentage, 10);
 });
 
-Deno.test("historical alltime adds stock P/L and FX while worth replays all cash movements", async () => {
+Deno.test("historical alltime adds stock P/L and FX while worth tracks open positions", async () => {
   const foreign = account({ currency: "CZK", deposits: 50000, netContributions: 50000, totalValue: 66299, pnl: 16299,
     cash: 299, ledgerCash: { CZK: -1, USD: 5 }, positionValue: 66000, investmentValue: 66000,
     fundingHistory: [{ date: "2025-01-01", amount: 50000 }],
@@ -67,7 +67,7 @@ Deno.test("historical alltime adds stock P/L and FX while worth replays all cash
     near(points.at(-1)!.gain, report.value);
     if (kind === "alltime") { near(points[1].gain, -2); near(points.at(-1)!.gain, 98 + 1000 - 50000 / 60); }
     if (kind === "perf") near(points.at(-1)!.gain, 98);
-    if (kind === "worth") near(points.at(-1)!.gain, 66299 / 60);
+    if (kind === "worth") near(points.at(-1)!.gain, 1100);
   }
 });
 
@@ -90,19 +90,21 @@ Deno.test("excluded buckets remove their fresh capital and retained sale cash in
       cashHistory: [{ date: "2025-01-01", currency: "USD", amount: 2000, type: "Deposit" }],
       cash: 498, ledgerCash: { USD: 498 }, sourceCashBalances: { USD: 1095 }, positionValue: 1200 })], now };
   near(buildHistoricalReportSeries(args, histories("A", 10, 12), usd, new Map(), "alltime").at(-1)!.gain, 198);
-  near(buildHistoricalReportSeries(args, histories("A", 10, 12), usd, new Map(), "worth").at(-1)!.gain, 1698);
+  near(buildHistoricalReportSeries(args, histories("A", 10, 12), usd, new Map(), "worth").at(-1)!.gain, 1200);
 });
 
-Deno.test("cash-funded shared buckets retain sold proceeds without using the owner's account cash", () => {
+Deno.test("cash-funded shared buckets keep alltime realized gains while worth reflects open positions only", () => {
   const args = { positions: [], orders: [trade("A", 50, 10, "2025-01-01", 1), trade("A", -50, 12, "2025-01-02", 2)],
     transactionBuckets: new Map<string, string>(), bucketName: null,
     accountPerformances: [account({ fundingSource: "bucket_cash", deposits: 500, netContributions: 500, totalValue: 597, pnl: 97,
       fundingHistory: [{ date: "2025-01-01", amount: 500 }], cash: 597, ledgerCash: { USD: 597 }, cashHistory: undefined, positionValue: 0 })], now };
   near(buildHistoricalReportSeries(args, histories("A", 10, 12), usd, new Map(), "alltime").at(-1)!.gain, 97);
-  near(buildHistoricalReportSeries(args, histories("A", 10, 12), usd, new Map(), "worth").at(-1)!.gain, 597);
+  const worth = buildHistoricalReportSeries(args, histories("A", 10, 12), usd, new Map(), "worth");
+  near(worth[1].gain, 500);
+  near(worth.at(-1)!.gain, 0);
 });
 
-Deno.test("trade-inclusive CSV cash is not charged twice, and incomplete ledgers are rejected", () => {
+Deno.test("worth ignores broker cash ledgers and executionCash stays consistent", () => {
   const a = account({ cashHistoryIncludesTrades: true, cashHistory: [
     { date: "2025-01-01", currency: "USD", amount: 1000, type: "Deposit" },
     { date: "2025-01-01", currency: "USD", amount: -1000, type: "Buy" },
@@ -110,23 +112,22 @@ Deno.test("trade-inclusive CSV cash is not charged twice, and incomplete ledgers
   const args = { positions: [position("A", 100, 1000, 11)], orders: [trade("A", 100, 10)],
     transactionBuckets: new Map<string, string>(), bucketName: null, accountPerformances: [a], now };
   equal(buildHistoricalReportSeries(args, histories(), usd, new Map(), "alltime").at(-1)!.gain, 100);
-  throws(() => buildHistoricalReportSeries({ ...args, accountPerformances: [{ ...a, cashHistory: undefined }] }, histories(), usd, new Map(), "worth"), /Complete broker cash history/);
-  throws(() => buildHistoricalReportSeries({ ...args, accountPerformances: [{ ...a, ledgerCash: { USD: 10 } }] }, histories(), usd, new Map(), "worth"), /cash does not reconcile/);
+  equal(buildHistoricalReportSeries({ ...args, accountPerformances: [{ ...a, cashHistory: undefined }] }, histories(), usd, new Map(), "worth").at(-1)!.gain, 1100);
+  equal(buildHistoricalReportSeries({ ...args, accountPerformances: [{ ...a, ledgerCash: { USD: 10 } }] }, histories(), usd, new Map(), "worth").at(-1)!.gain, 1100);
   deepStrictEqual(executionCash(trade("A", 2, 10, "2025-01-01", 1)), [{ currency: "USD", amount: -20 }, { currency: "USD", amount: -1 }]);
 });
 
-Deno.test("worth uses account valuation while alltime uses stock performance", async () => {
+Deno.test("worth uses open position value excluding cash while alltime uses stock performance", async () => {
   const a = account({ totalValue: 1105, pnl: 105, cash: 10, ledgerCash: { USD: 10 }, positionValue: 1095 });
   const args = { positions: [position("A", 100, 1000, 11)], orders: [trade("A", 100, 10)], accountPerformances: [a] };
   const worth = await buildReportSnapshot(args, "worth");
   const lifetime = await buildReportSnapshot(args, "alltime");
-  equal(worth.value, 1105);
-  equal(worth.cash, 10);
+  equal(worth.value, 1100);
   equal(lifetime.value, 100);
   equal((await buildReportSnapshot({ ...args, accountPerformances: [] }, "worth")).value, 1100);
 });
 
-Deno.test("lagging statements allow live cash changes across report kinds while still validating completed history", async () => {
+Deno.test("live cash changes do not affect portfolio worth or stock performance", async () => {
   for (const liveCash of [0, 75, -25]) {
     const a = account({
       fundingProvisional: true, statementCash: { USD: 500 }, historyThrough: new Date("2025-01-01"),
@@ -139,10 +140,8 @@ Deno.test("lagging statements allow live cash changes across report kinds while 
       const points = buildHistoricalReportSeries(args, histories(), usd, new Map(), kind);
       ok(points.length > 0);
       const report = await buildReportSnapshot(args, kind);
-      equal(report.value, kind === "worth" ? 1100 + liveCash : 100);
+      equal(report.value, kind === "worth" ? 1100 : 100);
     }
-    throws(() => buildHistoricalReportSeries({ ...args, accountPerformances: [{ ...a, statementCash: { USD: 501 } }] },
-      histories(), usd, new Map(), "worth"), /cash does not reconcile/);
   }
 });
 
@@ -153,28 +152,31 @@ Deno.test("recent Gateway fees can remain unknown without blocking charts or wea
     transactionBuckets: new Map<string, string>(), bucketName: null, accountPerformances: [a], now };
   for (const kind of ["alltime", "worth"] as const) {
     ok(buildHistoricalReportSeries(args, histories(), usd, new Map(), kind).length > 0);
-    throws(() => buildHistoricalReportSeries({ ...args, orders: [{ ...args.orders[0], commission: undefined }, recent] },
-      histories(), usd, new Map(), kind), /Commission in the Flex/);
-    if (kind === "worth") throws(() => buildHistoricalReportSeries({ ...args, accountPerformances: [{ ...a, statementCash: { USD: 501 } }] },
-      histories(), usd, new Map(), kind), /cash does not reconcile/);
+    if (kind === "alltime") {
+      throws(() => buildHistoricalReportSeries({ ...args, orders: [{ ...args.orders[0], commission: undefined }, recent] },
+        histories(), usd, new Map(), kind), /Commission in the Flex/);
+    } else {
+      equal(buildHistoricalReportSeries({ ...args, orders: [{ ...args.orders[0], commission: undefined }, recent] },
+        histories(), usd, new Map(), kind).at(-1)!.gain, 1100);
+    }
   }
   equal(recent.commission, undefined);
 });
 
-Deno.test("offsetting recent executions with pending fees validate the unchanged completed cash balance", () => {
+Deno.test("offsetting recent executions with pending fees still chart worth and alltime", () => {
   const a = account({ cash: 0, ledgerCash: { USD: 0 }, historyThrough: new Date("2025-01-01") });
   const args = { positions: [position("A", 100, 1000, 11)],
     orders: [trade("A", 100, 10), { ...trade("A", 10, 11, "2025-01-02"), commission: undefined },
       { ...trade("A", -10, 11, "2025-01-02"), commission: undefined }],
     transactionBuckets: new Map<string, string>(), bucketName: null, accountPerformances: [a], now };
-  ok(buildHistoricalReportSeries(args, histories(), usd, new Map(), "worth").length > 0);
+  equal(buildHistoricalReportSeries(args, histories(), usd, new Map(), "worth").at(-1)!.gain, 1100);
 });
 
-Deno.test("cash-only accounts chart their ledger without inventing a position", async () => {
+Deno.test("cash-only accounts chart zero alltime and have no positions worth", async () => {
   const a = account({ deposits: 100, netContributions: 100, totalValue: 110, pnl: 10, cash: 110, ledgerCash: { USD: 110 }, positionValue: 0, investmentValue: 0,
     fundingHistory: [{ date: "2025-01-01", amount: 100 }], cashHistory: [{ date: "2025-01-01", currency: "USD", amount: 100, type: "Deposit" }, { date: "2025-01-02", currency: "USD", amount: 10, type: "Interest" }], reportedComponents: [] });
   const args = { positions: [], orders: [], accountPerformances: [a], transactionBuckets: new Map<string, string>(), bucketName: null, now };
-  equal(buildHistoricalReportSeries(args, new Map(), usd, new Map(), "worth").at(-1)!.gain, 110);
-  equal((await buildReportSnapshot(args, "worth")).value, 110);
+  throws(() => buildHistoricalReportSeries(args, new Map(), usd, new Map(), "worth"), /No dated portfolio history/);
+  equal((await buildReportSnapshot(args, "worth")).value, 0);
   equal(buildHistoricalReportSeries(args, new Map(), usd, new Map(), "alltime").at(-1)!.gain, 0);
 });

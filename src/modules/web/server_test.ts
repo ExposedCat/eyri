@@ -101,7 +101,16 @@ Deno.test("Web HTTP server enforces Telegram OAuth, security headers, watchlist 
   assertEquals(indexRes.status, 200);
   assertEquals(indexRes.headers.get("x-frame-options"), "DENY");
   assertEquals(indexRes.headers.get("x-content-type-options"), "nosniff");
-  assert(indexRes.headers.get("content-security-policy")?.includes("https://telegram.org"));
+  const csp = indexRes.headers.get("content-security-policy") ?? "";
+  assert(csp.includes("script-src 'self'"));
+  assert(csp.includes("frame-src 'none'"));
+
+  const unauthSessRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/api/auth/session"));
+  assertEquals(unauthSessRes.status, 200);
+  const unauthSessJson = await unauthSessRes.json();
+  assertEquals(unauthSessJson.authenticated, false);
+  assertEquals(unauthSessJson.botId, "999999");
+  assertEquals(unauthSessJson.botUsername, "EyriTestBot");
 
   // 2. Magic-link endpoint does not exist (removed)
   const magicRes = await handler(
@@ -133,6 +142,9 @@ Deno.test("Web HTTP server enforces Telegram OAuth, security headers, watchlist 
     }),
   );
   assertEquals(loginRes.status, 200);
+  const loginJson = await loginRes.json();
+  assertEquals(loginJson.botId, "999999");
+  assertEquals(loginJson.botUsername, "EyriTestBot");
   const setCookie = loginRes.headers.get("set-cookie") ?? "";
   assert(setCookie.includes("eyri_session="));
   assert(setCookie.includes("HttpOnly"));
@@ -194,6 +206,7 @@ Deno.test("Web HTTP server enforces Telegram OAuth, security headers, watchlist 
   const sessJson = await sessRes.json();
   assertEquals(sessJson.authenticated, true);
   assertEquals(sessJson.forced, false);
+  assertEquals(sessJson.botId, "999999");
   assertEquals(sessJson.user.userId, 5001);
 
   // 6. Watchlist CRUD works and rejects cross-origin CSRF
@@ -224,6 +237,28 @@ Deno.test("Web HTTP server enforces Telegram OAuth, security headers, watchlist 
   assertEquals(addRes.status, 201);
   const addJson = await addRes.json();
   assertEquals(addJson.watchlist.map((w: { symbol: string }) => w.symbol), ["AAPL"]);
+
+  // Watchlist POST also returns resolved broker-ticker labels (e.g. SOIP_EQ -> SOI.PA)
+  db.prepare(
+    "INSERT INTO ticker_display_defaults (ticker, preference, value) VALUES ('SOIP_EQ', 'label', 'Soitec')",
+  ).run();
+  const addSoiRes = await handler(
+    new Request("https://eyri.mercat-pumpkinseed.ts.net/api/watchlist", {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://eyri.mercat-pumpkinseed.ts.net",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ symbol: "SOI.PA" }),
+    }),
+  );
+  assertEquals(addSoiRes.status, 201);
+  const addSoiJson = await addSoiRes.json();
+  assertEquals(
+    addSoiJson.watchlist.find((w: { symbol: string; label: string | null }) => w.symbol === "SOI.PA")?.label,
+    "Soitec",
+  );
 
   // 7. Ticker search & rich chart endpoints
   const searchRes = await handler(
@@ -379,6 +414,122 @@ Deno.test("Persistent SQLite personal chart cache returns immediately and avoids
   assertEquals(json.points.length, 2);
   assertEquals(json.points[1].value, 250);
   assert(elapsedMs < 500, `Expected instant cached chart response, took ${elapsedMs}ms`);
+
+  db.prepare(
+    "INSERT INTO web_personal_chart_cache (cache_key, user_id, dataset_json, updated_at) VALUES (?, ?, ?, ?)",
+  ).run(
+    "88888::worth:all",
+    88888,
+    JSON.stringify({
+      fundingReturnVersion: 6,
+      worthPositionsOnly: true,
+      kind: "worth",
+      userId: 88888,
+      label: "Test",
+      bucketName: null,
+      benchmarkIndex: "sp500",
+      points: [{ date: "2026-01-02", gain: 720, percentage: null }],
+      purchaseDates: ["2026-01-02"],
+      notes: [],
+    }),
+    new Date().toISOString(),
+  );
+  const worthRes = await handler(new Request("http://127.0.0.1:3000/api/portfolio/chart?kind=worth"));
+  assertEquals(worthRes.status, 200);
+  const worthJson = await worthRes.json();
+  assertEquals(worthJson.cached, true);
+  assertEquals(worthJson.points[0].value, 720);
+
+  db.close();
+});
+
+Deno.test("Direct Telegram OAuth redirect builds first-party URL and decodes UTF-8 #tgAuthResult payloads", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const from = source.indexOf("function telegramAuthUrl(");
+  const to = source.indexOf("function showLogin(", from);
+  assert(from > 0 && to > from);
+  const buildHelpers = new Function(
+    "state",
+    "location",
+    "history",
+    `${source.slice(from, to)}\nreturn { telegramAuthUrl, consumeTelegramAuthHash };`,
+  );
+
+  let replacedUrl: string | null = null;
+  const mockHistory = {
+    replaceState: (_data: unknown, _unused: string, url: string) => {
+      replacedUrl = url;
+    },
+  };
+  const { telegramAuthUrl } = buildHelpers(
+    { botId: "999999" },
+    { origin: "https://eyri.mercat-pumpkinseed.ts.net", pathname: "/", search: "?ticker=NVDA", hash: "#old" },
+    mockHistory,
+  );
+  const authUrl = new URL(telegramAuthUrl());
+  assertEquals(authUrl.origin, "https://oauth.telegram.org");
+  assertEquals(authUrl.pathname, "/auth");
+  assertEquals(authUrl.searchParams.get("bot_id"), "999999");
+  assertEquals(authUrl.searchParams.get("origin"), "https://eyri.mercat-pumpkinseed.ts.net");
+  assertEquals(authUrl.searchParams.get("request_access"), "write");
+  assertEquals(authUrl.searchParams.get("return_to"), "https://eyri.mercat-pumpkinseed.ts.net/?ticker=NVDA");
+
+  const db = new Database(":memory:");
+  ensureSchema(db);
+  ensureWebSchema(db);
+  await findOrCreateUser(db, 6001);
+  const botToken = "999999:WEB_TEST_TOKEN";
+  const nowMs = Date.UTC(2026, 11, 8, 23, 5, 0);
+  const signed = await signTelegram(
+    { id: 6001, first_name: "Андрей", username: "Chelokot", auth_date: Math.floor(nowMs / 1000) - 2 },
+    botToken,
+  );
+  const encodedBytes = new TextEncoder().encode(JSON.stringify(signed));
+  const base64Url = btoa(String.fromCharCode(...encodedBytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
+
+  const { consumeTelegramAuthHash } = buildHelpers(
+    { botId: "999999" },
+    { origin: "https://eyri.mercat-pumpkinseed.ts.net", pathname: "/", search: "", hash: `#tgAuthResult=${base64Url}` },
+    mockHistory,
+  );
+  const decoded = consumeTelegramAuthHash();
+  assertEquals(decoded, { payload: signed });
+  assertEquals(replacedUrl, "/");
+
+  const handler = createWebHttpHandler(db, {
+    botToken,
+    botUsername: "EyriTestBot",
+    publicUrl: "https://eyri.mercat-pumpkinseed.ts.net",
+    forcedUserId: null,
+    now: () => nowMs,
+  });
+  const loginRes = await handler(
+    new Request("https://eyri.mercat-pumpkinseed.ts.net/api/auth/telegram", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://eyri.mercat-pumpkinseed.ts.net",
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: JSON.stringify(decoded.payload),
+    }),
+  );
+  assertEquals(loginRes.status, 200);
+  const loginJson = await loginRes.json();
+  assertEquals(loginJson.authenticated, true);
+  assertEquals(loginJson.user.firstName, "Андрей");
+  assert((loginRes.headers.get("set-cookie") ?? "").includes("eyri_session="));
+
+  const { consumeTelegramAuthHash: consumeBad } = buildHelpers(
+    { botId: "999999" },
+    { origin: "https://eyri.mercat-pumpkinseed.ts.net", pathname: "/", search: "", hash: "#tgAuthResult=bm90LWpzb24" },
+    mockHistory,
+  );
+  assertEquals(consumeBad(), { invalid: true });
+  assertEquals(replacedUrl, "/");
 
   db.close();
 });
