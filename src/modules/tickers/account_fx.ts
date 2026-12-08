@@ -92,6 +92,62 @@ export function proportionalCurrencyReturns(
   });
 }
 
+export function tradeFxConversions(order: IntegrationOrder) {
+  const wallet = order.walletImpact;
+  if (!wallet) return [];
+  const instrumentCurrency = order.currency.trim().toUpperCase();
+  const walletCurrency = wallet.currency.trim().toUpperCase();
+  if (instrumentCurrency === walletCurrency) return [];
+  const price = requireReportNumber(order.price, `${order.ticker} execution price`);
+  const fxRate = requireReportNumber(wallet.fxRate, `${order.ticker} FX execution rate`);
+  if (price < 0 || fxRate <= 0 || !Number.isFinite(order.quantity) || order.quantity === 0) {
+    throw new Error(`Invalid FX execution rate for ${order.ticker}`);
+  }
+  const grossInstrument = Math.abs(order.quantity) * price;
+  if (grossInstrument === 0) return [];
+  const grossWallet = grossInstrument / fxRate;
+  const date = order.date.toISOString().slice(0, 10);
+  const buy = order.quantity > 0;
+  return [
+    { date, currency: walletCurrency, amount: buy ? -grossWallet : grossWallet },
+    { date, currency: instrumentCurrency, amount: buy ? grossInstrument : -grossInstrument },
+  ];
+}
+
+export function walletTradeFeeInInstrumentCurrency(order: IntegrationOrder) {
+  const wallet = order.walletImpact;
+  if (!wallet) return 0;
+  const instrumentCurrency = order.currency.trim().toUpperCase();
+  const walletCurrency = wallet.currency.trim().toUpperCase();
+  let total = 0;
+  for (const tax of wallet.taxes) {
+    const currency = tax.currency.trim().toUpperCase();
+    if (currency === instrumentCurrency) total += tax.quantity;
+    else if (currency === walletCurrency) total += tax.quantity * wallet.fxRate;
+    else throw new Error(`Unsupported Trading 212 tax currency ${tax.currency} on ${order.ticker}`);
+  }
+  return total;
+}
+
+export function separateWalletFxIntegrationIds(
+  accounts: FxAccount[],
+  orders: IntegrationOrder[],
+  fxInputs: ReturnType<typeof accountFxInputs>,
+) {
+  const activeIds = new Set(fxInputs.map(input => input.integrationId));
+  const ids = new Set<number>();
+  for (const order of orders) {
+    if (order.walletImpact && activeIds.has(order.integrationId)) ids.add(order.integrationId);
+  }
+  for (const account of accounts) {
+    if (activeIds.has(account.integrationId) && account.cashHistoryIncludesTrades &&
+      account.cashHistory?.some(event => event.kind === "fx")) {
+      ids.add(account.integrationId);
+    }
+  }
+  return ids;
+}
+
 export function accountFxInputs(accounts: FxAccount[], fxOrders: IntegrationOrder[]) {
   return accounts.filter(account => account.fundingSource !== "bucket_cash").flatMap(account => {
     if (!account.cashHistory || !account.fundingHistory) return [];
@@ -111,9 +167,13 @@ export function accountFxInputs(accounts: FxAccount[], fxOrders: IntegrationOrde
     if (funding.every(event => event.currency === account.currency) &&
       Math.abs(funding.reduce((sum, event) => sum + event.amount, 0) - basis) > .02) return [];
     const conversions = account.cashHistoryIncludesTrades
-      ? account.cashHistory.filter(event => event.kind === "fx")
-        .map(event => ({ date: event.date, currency: event.currency, amount: event.amount }))
-      : fxOrders.filter(order => order.integrationId === account.integrationId).flatMap(order => {
+      ? [
+        ...account.cashHistory.filter(event => event.kind === "fx")
+          .map(event => ({ date: event.date, currency: event.currency, amount: event.amount })),
+        ...fxOrders.filter(order => order.integrationId === account.integrationId && order.walletImpact)
+          .flatMap(tradeFxConversions),
+      ]
+      : fxOrders.filter(order => order.integrationId === account.integrationId && !order.walletImpact).flatMap(order => {
         const [base, quote] = order.ticker.toUpperCase().split(/[./]/);
         if (!/^[A-Z]{3}$/.test(base) || !/^[A-Z]{3}$/.test(quote)) {
           throw new Error(`Unsupported currency conversion ${order.ticker}`);

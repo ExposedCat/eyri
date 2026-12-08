@@ -1,6 +1,13 @@
 import { accountFunding } from "./account_return.ts";
 import type { BoughtFilter, ReportFilter } from "./performance_command.ts";
-import { accountFxInputs, accountFxPnl, accountTopups, proportionalCurrencyReturns } from "./account_fx.ts";
+import {
+  accountFxInputs,
+  accountFxPnl,
+  accountTopups,
+  proportionalCurrencyReturns,
+  separateWalletFxIntegrationIds,
+  walletTradeFeeInInstrumentCurrency,
+} from "./account_fx.ts";
 import { requireReportNumber } from "../../utils/report_value.ts";
 import { userErrorMessage } from "../../utils/user_error.ts";
 import { HistoryMismatchError } from "./history_reconciliation.ts";
@@ -67,6 +74,7 @@ type BuildIntegratedSoldPerformanceArgs = BuildIntegratedHistoryArgs & {
 
 type BuildIntegratedAllTimePerformanceArgs = BuildIntegratedTickerListArgs & {
   ignoreFx?: boolean;
+  separateFxIntegrationIds?: ReadonlySet<number>;
   accountPerformances?: IntegrationAccountPerformance[];
   orders: IntegrationOrder[];
   transactionBuckets?: Map<string, string>;
@@ -619,6 +627,7 @@ export function buildIntegratedSoldPerformances(
   orders: IntegrationOrder[],
   transactionBuckets?: Map<string, string>,
   bucketName: string | null = null,
+  separateFxIntegrationIds?: ReadonlySet<number>,
 ) {
   const lotsByKey = new Map<
     string,
@@ -640,13 +649,17 @@ export function buildIntegratedSoldPerformances(
   for (const order of sortedOrders) {
     const orderKey = getOrderPositionKey(order);
     const lots = lotsByKey.get(orderKey) ?? [];
+    const separateWalletFx = Boolean(order.walletImpact && separateFxIntegrationIds?.has(order.integrationId));
 
     if (order.quantity > 0) {
+      const buyFee = separateWalletFx
+        ? walletTradeFeeInInstrumentCurrency(order)
+        : order.commission?.currency === order.currency ? order.commission.amount : 0;
       lots.push({
         ticker: order.ticker,
         currency: order.currency,
         quantity: order.quantity,
-        price: (order.price ?? 0) - (order.commission?.currency === order.currency ? order.commission.amount / order.quantity : 0),
+        price: (order.price ?? 0) - buyFee / order.quantity,
         date: order.date,
         bucketName: transactionBuckets?.get(getOrderTransactionKey(order)) ??
           null,
@@ -667,13 +680,16 @@ export function buildIntegratedSoldPerformances(
         }
         continue;
       }
-      const wallet = order.walletImpact;
+      const wallet = separateWalletFx ? undefined : order.walletImpact;
       const fraction = quantity / Math.abs(order.quantity);
+      const sellFee = separateWalletFx
+        ? walletTradeFeeInInstrumentCurrency(order)
+        : order.commission?.currency === order.currency ? order.commission.amount : 0;
       const charges = wallet?.taxes.filter((tax) => tax.currency === wallet.currency)
         .reduce((sum, tax) => sum + tax.quantity, 0) ?? 0;
       const proceeds = wallet
         ? (wallet.netValue - charges) * fraction
-        : quantity * (order.price ?? 0) + (order.commission?.currency === order.currency ? order.commission.amount * fraction : 0);
+        : quantity * (order.price ?? 0) + sellFee * fraction;
       const realizedPnl = wallet ? wallet.realisedProfitLoss! * fraction
         : proceeds - quantity * lot.price;
       const cost = wallet ? proceeds - realizedPnl : quantity * lot.price;
@@ -1123,6 +1139,7 @@ export async function buildIntegratedAllTimeReport({
   bucketName = null,
   accountPerformances = [],
   ignoreFx = false,
+  separateFxIntegrationIds,
 }: BuildIntegratedAllTimePerformanceArgs) {
   const now = new Date();
   const through = now.toISOString().slice(0, 10);
@@ -1133,16 +1150,21 @@ export async function buildIntegratedAllTimeReport({
     ...position,
     ticker: currentStockTicker(position.ticker, position.currency),
   }));
+  ignoreFx ||= accountPerformances.some(account => account.fxUnavailableReason);
+  let fxInputs: ReturnType<typeof accountFxInputs> = [];
+  let fxNote = accountPerformances.find(account => account.fxUnavailableReason)?.fxUnavailableReason;
+  if (!ignoreFx) try { fxInputs = accountFxInputs(accountPerformances, fxConversionOrders(orders)); }
+  catch (error) { fxNote = `Currency P/L excluded: ${userErrorMessage(error)}`; }
+  const nativeFxIds = new Set([
+    ...(ignoreFx || fxNote ? [] : separateWalletFxIntegrationIds(accountPerformances, orders, fxInputs)),
+    ...(separateFxIntegrationIds ?? []),
+  ]);
   const nativeSold = buildIntegratedSoldPerformances(
     orders,
     transactionBuckets,
     bucketName,
+    nativeFxIds,
   );
-  ignoreFx ||= accountPerformances.some(account => account.fxUnavailableReason);
-  let fxInputs: ReturnType<typeof accountFxInputs> = [];
-  let fxNote = accountPerformances.find(account => account.fxUnavailableReason)?.fxUnavailableReason;
-  if (!ignoreFx) try { fxInputs = accountFxInputs(accountPerformances, orders.filter(order => !isDisplayableOrder(order))); }
-  catch (error) { fxNote = `Currency P/L excluded: ${userErrorMessage(error)}`; }
   const fundingAccounts = ignoreFx || fxNote ? accountPerformances.map(account => ({ ...account, cashHistory: undefined })) : accountPerformances;
   const topups = accountTopups(fundingAccounts);
   const rates = await fetchConversionRates(
@@ -1199,8 +1221,11 @@ export async function buildIntegratedAllTimeReport({
   };
 
   for (const position of positions) {
+    const reportPosition = position.brokerValuations && nativeFxIds.has(position.integrationId)
+      ? { ...position, brokerValuations: undefined }
+      : position;
     const performance = positionPerformanceInCurrency(
-      position,
+      reportPosition,
       now,
       rates,
       priceOverrides,
@@ -1464,6 +1489,10 @@ export function isDisplayableOrder(
   if (isCurrencyConversionOrder(order)) return false;
   requireReportNumber(order.price, `${order.ticker} execution price`);
   return true;
+}
+
+export function fxConversionOrders(orders: IntegrationOrder[]) {
+  return orders.filter((order) => !isDisplayableOrder(order) || Boolean(order.walletImpact));
 }
 
 export function filterHistoryOrdersByBucket(

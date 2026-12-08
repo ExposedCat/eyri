@@ -2,11 +2,18 @@ import type { IntegrationAccountPerformance, IntegrationOrder, IntegrationPortfo
 import { dayAfter, type PriceHistory } from "../market_data/history.ts";
 import { historicalQuoteMultiplier } from "../market_data/options.ts";
 import { historicalUsdFactor } from "../../utils/exchange_rates.ts";
-import { getOrderTransactionKey, isDisplayableOrder } from "./portfolio.ts";
+import { fxConversionOrders, getOrderTransactionKey, isDisplayableOrder } from "./portfolio.ts";
 import { isCfdAllocation } from "./cfd_history.ts";
 import type { ReportKind } from "./performance_command.ts";
 import { accountFunding } from "./account_return.ts";
-import { accountFxInputs, accountFxPnlAtDate, accountTopups, datedFxAccounts } from "./account_fx.ts";
+import {
+  accountFxInputs,
+  accountFxPnlAtDate,
+  accountTopups,
+  datedFxAccounts,
+  separateWalletFxIntegrationIds,
+  walletTradeFeeInInstrumentCurrency,
+} from "./account_fx.ts";
 import { userErrorMessage, UserFacingError } from "../../utils/user_error.ts";
 import type { ChartPoint } from "./chart_points.ts";
 import { HistoryMismatchError } from "./history_reconciliation.ts";
@@ -19,6 +26,7 @@ export type HistoricalReportArgs = {
   accountPerformances?: IntegrationAccountPerformance[];
   now?: Date;
   ignoreFx?: boolean;
+  separateFxIntegrationIds?: ReadonlySet<number>;
   notes?: string[];
 };
 type Cash = Map<string, number>;
@@ -77,15 +85,22 @@ export function buildHistoricalReportSeries(
     fundingReason = "Funding conversion is missing.";
   }
   if (missingFundingDates) fundingReason = "Deposit dates are missing.";
-  const fxOrders = orders.filter(order => !isDisplayableOrder(order));
+  const fxOrders = fxConversionOrders(orders);
   let fxInputs: ReturnType<typeof accountFxInputs> = [];
   if (kind === "alltime" && !ignoreFx) try { fxInputs = accountFxInputs(accounts, fxOrders); }
   catch (error) { ignoreFx = true; note(`Currency P/L excluded: ${userErrorMessage(error)}`); }
+  const nativeFxIds = kind === "alltime"
+    ? new Set([
+      ...(ignoreFx ? [] : separateWalletFxIntegrationIds(accounts, orders, fxInputs)),
+      ...(args.separateFxIntegrationIds ?? []),
+    ])
+    : new Set<number>();
   const fxCurrencies = new Set([...accounts.map(account => account.currency),
     ...accountTopups(fundingAccounts).map(topup => topup.currency),
     ...fxInputs.flatMap(input =>
       [...input.funding, ...input.conversions].map(event => event.currency)),
-    ...(ignoreFx ? [] : fxOrders.flatMap(order => order.ticker.split(/[./]/).filter(currency => /^[A-Z]{3}$/.test(currency))))]);
+    ...(ignoreFx ? [] : fxOrders.flatMap(order => !isDisplayableOrder(order)
+      ? order.ticker.split(/[./]/).filter(currency => /^[A-Z]{3}$/.test(currency)) : []))]);
   const dates = [...purchases.map(order => dateOf(order.date)),
     ...(kind === "alltime" ? accounts.flatMap(account => [
       ...(account.fundingHistory?.map(flow => flow.date) ?? []), ...(account.cashHistory?.map(flow => flow.date) ?? []),
@@ -130,26 +145,37 @@ export function buildHistoricalReportSeries(
       const instrument = key(order), id = lotKey(order), list = lots.get(id) ?? [];
       if (order.quantity > 0) {
         const included = selected(order);
+        const separateWalletFx = Boolean(order.walletImpact && nativeFxIds.has(order.integrationId));
         let fee = 0;
-        try { fee = order.commission ? order.commission.currency === order.currency ? order.commission.amount
-          : order.commission.amount * factor(order.commission.currency, date) / factor(order.currency, date) : 0; }
+        try {
+          fee = separateWalletFx
+            ? walletTradeFeeInInstrumentCurrency(order)
+            : order.commission ? order.commission.currency === order.currency ? order.commission.amount
+            : order.commission.amount * factor(order.commission.currency, date) / factor(order.currency, date) : 0;
+        }
         catch (error) {
           if (!(error instanceof UserFacingError) || error.code !== "chart_rate") throw error;
           note("Foreign-currency fees excluded: conversion rate missing.");
         }
         list.push({ instrument, integrationId: order.integrationId, quantity: order.quantity,
-          unitCost: order.walletImpact ? order.walletImpact.netValue / order.quantity : order.price - fee / order.quantity,
-          currency: order.walletImpact?.currency ?? order.currency, selected: included,
+          unitCost: order.walletImpact && !separateWalletFx ? order.walletImpact.netValue / order.quantity : order.price - fee / order.quantity,
+          currency: separateWalletFx ? order.currency : order.walletImpact?.currency ?? order.currency, selected: included,
           multiplier: historicalQuoteMultiplier(args.positions.find(position => key(position) === instrument) ?? order), atCost: isCfdAllocation(order) });
       } else {
         let left = -order.quantity;
+        const separateWalletFx = Boolean(order.walletImpact && nativeFxIds.has(order.integrationId));
+        const sellFee = separateWalletFx
+          ? walletTradeFeeInInstrumentCurrency(order)
+          : order.commission?.currency === order.currency ? order.commission.amount : 0;
         while (left > 1e-7 && list.length) {
           const lot = list[0], quantity = Math.min(left, lot.quantity), fraction = quantity / -order.quantity;
           if (lot.selected) {
-            const proceeds = order.walletImpact ? order.walletImpact.netValue * fraction
-              : quantity * order.price + (order.commission?.currency === order.currency ? order.commission.amount * fraction : 0);
-            add(realized, lot.currency, order.walletImpact?.realisedProfitLoss !== undefined
-              ? order.walletImpact.realisedProfitLoss * fraction : proceeds - quantity * lot.unitCost);
+            const wallet = separateWalletFx ? undefined : order.walletImpact;
+            const proceeds = wallet ? wallet.netValue * fraction
+              : quantity * order.price + sellFee * fraction;
+            const realizedCurrency = wallet?.realisedProfitLoss !== undefined ? wallet.currency : lot.currency;
+            add(realized, realizedCurrency, wallet?.realisedProfitLoss !== undefined
+              ? wallet.realisedProfitLoss * fraction : proceeds - quantity * lot.unitCost);
           }
           lot.quantity -= quantity; left -= quantity;
           if (lot.quantity < 1e-7) list.shift();

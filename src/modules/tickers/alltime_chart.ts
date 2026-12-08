@@ -1,9 +1,16 @@
-import { accountFxPnlAtDate, accountTopups, datedFxAccounts, nativeFundingFlows } from "./account_fx.ts";
+import {
+  accountFxInputs,
+  accountFxPnlAtDate,
+  accountTopups,
+  datedFxAccounts,
+  nativeFundingFlows,
+  separateWalletFxIntegrationIds,
+  walletTradeFeeInInstrumentCurrency,
+} from "./account_fx.ts";
 import { accountFunding } from "./account_return.ts";
 import { UserFacingError, userErrorMessage } from "../../utils/user_error.ts";
 import type { ChartPoint } from "./chart_points.ts";
 import { loadChartFx } from "./chart_fx.ts";
-import { accountFxInputs } from "./account_fx.ts";
 import { buildHistoricalReportSeries, executionCash } from "./historical_report.ts";
 import { buildReportSnapshot } from "./report.ts";
 import type { ReportKind, ReportFilter } from "./performance_command.ts";
@@ -55,6 +62,7 @@ import {
 } from "../market_data/yahoo.ts";
 import {
   buildIntegratedSoldPerformances,
+  fxConversionOrders,
   getOrderTransactionKey,
   isDisplayableOrder,
 } from "./portfolio.ts";
@@ -90,6 +98,7 @@ type Args = {
   benchmarkSource?: BenchmarkSource;
   kind?: Exclude<ReportKind, "dpnl">;
   filter?: ReportFilter;
+  separateFxIntegrationIds?: ReadonlySet<number>;
   positions: IntegrationPortfolioPosition[];
   orders: IntegrationOrder[];
   transactionBuckets: Map<string, string>;
@@ -258,6 +267,12 @@ export function buildAllTimeSeries(
     totals.set(key, { cost: current.cost + cost, gain: current.gain + gain });
   };
   const accounts = args.accountPerformances ?? [];
+  const fxOrders = fxConversionOrders(args.orders);
+  const fxInputs = accountFxInputs(accounts, fxOrders);
+  const nativeFxIds = new Set([
+    ...separateWalletFxIntegrationIds(accounts, args.orders, fxInputs),
+    ...(args.separateFxIntegrationIds ?? []),
+  ]);
   const cashFunded = accounts.length > 0 && accounts.every(account => account.fundingSource === "bucket_cash");
   const pointInUsd = (date: string, totals: Map<string, Totals>): CompleteAllTimePoint => {
     let gain = 0;
@@ -265,7 +280,7 @@ export function buildAllTimeSeries(
       const factor = usdFactor(currency, rates);
       gain += native.gain * factor;
     }
-    gain += accountFxPnlAtDate(accounts, args.orders.filter(order => !isDisplayableOrder(order)), rates, date)
+    gain += accountFxPnlAtDate(accounts, fxOrders, rates, date)
       .reduce((sum, account) => sum + account.pnl, 0);
     const deposits = cashFunded ? accounts.reduce((sum, account) =>
       sum + (account.fundingHistory ?? []).filter(flow => flow.date <= date)
@@ -321,10 +336,14 @@ export function buildAllTimeSeries(
       const accountKey = lotKey(order);
       const accountLots = lots.get(accountKey) ?? [];
       if (order.quantity > 0) {
+        const separateWalletFx = Boolean(order.walletImpact && nativeFxIds.has(order.integrationId));
+        const buyFee = separateWalletFx
+          ? walletTradeFeeInInstrumentCurrency(order)
+          : order.commission?.currency === order.currency ? order.commission.amount : 0;
         accountLots.push({
           key,
           quantity: order.quantity,
-          price: order.price - (order.commission?.currency === order.currency ? order.commission.amount / order.quantity : 0),
+          price: order.price - buyFee / order.quantity,
           selected:
             (args.transactionBuckets.get(getOrderTransactionKey(order)) ??
               null) === args.bucketName,
@@ -339,19 +358,23 @@ export function buildAllTimeSeries(
         });
       } else {
         let remaining = -order.quantity;
+        const separateWalletFx = Boolean(order.walletImpact && nativeFxIds.has(order.integrationId));
+        const sellFee = separateWalletFx
+          ? walletTradeFeeInInstrumentCurrency(order)
+          : order.commission?.currency === order.currency ? order.commission.amount : 0;
         while (remaining > EPSILON && accountLots.length) {
           const lot = accountLots[0];
           const quantity = Math.min(remaining, lot.quantity);
           if (lot.selected) {
             const gain = quantity * (order.price - lot.price) +
-              (order.commission?.currency === order.currency ? order.commission.amount * quantity / -order.quantity : 0);
+              sellFee * quantity / -order.quantity;
             addTotals(
               realized,
               lot.currency,
               quantity * lot.price,
               gain,
             );
-            if (order.walletImpact) addTotals(nativeWalletRealized, lot.currency,
+            if (order.walletImpact && !separateWalletFx) addTotals(nativeWalletRealized, lot.currency,
               quantity * lot.price, gain);
           }
           remaining -= quantity;
@@ -428,7 +451,7 @@ export function buildAllTimeSeries(
   // Use exactly /alltime's current + FIFO-sold cost/P&L for the live endpoint.
   const totals = new Map<string, Totals>();
   for (const p of args.positions) {
-    if (p.brokerValuations) {
+    if (p.brokerValuations && !nativeFxIds.has(p.integrationId)) {
       for (const valuation of portfolioValuations(p)) {
         if (valuation.totalInput === null || valuation.unrealizedPnl === null) {
           throw new Error(`Current price or book cost unavailable for ${p.ticker}.`);
@@ -463,7 +486,7 @@ export function buildAllTimeSeries(
     // splits. Replace only those fills, retaining split-aware native results
     // for other brokers.
     for (const [currency, native] of nativeWalletRealized) addTotals(totals, currency, -native.cost, -native.gain);
-    for (const p of buildIntegratedSoldPerformances(args.orders.filter(o => o.quantity > 0 || o.walletImpact), args.transactionBuckets, args.bucketName)) {
+    for (const p of buildIntegratedSoldPerformances(args.orders.filter(o => o.quantity > 0 || (o.walletImpact && !nativeFxIds.has(o.integrationId))), args.transactionBuckets, args.bucketName)) {
       addTotals(totals, p.currency, p.cost, p.realizedPnl);
     }
   } else {
@@ -472,6 +495,7 @@ export function buildAllTimeSeries(
         args.orders,
         args.transactionBuckets,
         args.bucketName,
+        nativeFxIds,
       )
     ) {
       addTotals(totals, p.currency, p.cost, p.realizedPnl);
@@ -718,7 +742,7 @@ export async function loadAllTimeDataset(
       [...histories.values()].map((h) => h.currency),
       (args.accountPerformances ?? []).flatMap(a => [a.currency, ...(a.reportedComponents?.map(c => c.currency) ?? [])]),
       (args.accountPerformances ?? []).flatMap(a => a.cashHistory?.map(event => event.currency) ?? []),
-      args.orders.flatMap(order => [order.currency, ...(order.commission ? [order.commission.currency] : []),
+      args.orders.flatMap(order => [order.currency, ...(order.walletImpact ? [order.walletImpact.currency] : []), ...(order.commission ? [order.commission.currency] : []),
         ...(!isDisplayableOrder(order) ? order.ticker.split(/[./]/).filter(code => /^[A-Z]{3}$/.test(code)) : [])]),
       benchmarkAccounts.map(account => account.currency),
       benchmarkAccounts.flatMap(account => nativeFundingFlows(account).map(flow => flow.nativeCurrency)),
@@ -731,7 +755,7 @@ export async function loadAllTimeDataset(
     ]), ...benchmarkAccounts.flatMap(account => account.fundingHistory?.map(flow => flow.date) ?? [])].sort()[0];
   let forceIgnoreFx = (args.accountPerformances ?? []).some(account => !!account.fxUnavailableReason) ||
     kind === "alltime" && !!args.benchmarkSource?.unavailableReason;
-  if (!forceIgnoreFx) try { accountFxInputs(args.accountPerformances ?? [], args.orders.filter(order => !isDisplayableOrder(order))); }
+  if (!forceIgnoreFx) try { accountFxInputs(args.accountPerformances ?? [], fxConversionOrders(args.orders)); }
   catch (error) { forceIgnoreFx = true; notes.push(`Currency P/L excluded: ${userErrorMessage(error)}`); }
   const fx = await loadChartFx(db, currencies, historyStart, through, request, forceIgnoreFx);
   const { rates, historical: historicalRates } = fx;
@@ -739,9 +763,10 @@ export async function loadAllTimeDataset(
   const ignoreFx = fx.ignoreFx;
   notes.push(...(args.accountPerformances ?? []).flatMap(account => account.fxUnavailableReason ? [account.fxUnavailableReason] : []));
   const fingerprint = await hash({
-    version: 18,
+    version: 19,
     args: {
       ...args,
+      separateFxIntegrationIds: [...(args.separateFxIntegrationIds ?? [])].sort((a, b) => a - b),
       transactionBuckets: [...args.transactionBuckets],
       now: dateOf(args.now ?? new Date()),
     },

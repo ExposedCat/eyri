@@ -36,7 +36,9 @@ import {
 } from "../tickers/chart_benchmark.ts";
 import { withChartGifts } from "../tickers/chart_gifts.ts";
 import { readTickerLabelPreferences } from "../tickers/decorations.ts";
+import { accountFxInputs, separateWalletFxIntegrationIds } from "../tickers/account_fx.ts";
 import {
+  fxConversionOrders,
   getOrderTransactionKey,
   isCurrencyConversionOrder,
   isOptionPosition,
@@ -1068,9 +1070,18 @@ export async function loadWebPersonalChart(
     if (!view.positions.length && !view.orders.length && (filter || kind !== "alltime" || !view.accountPerformances.length)) {
       throw new EmptyChartSelection();
     }
+    let separateFxIntegrationIds: ReadonlySet<number> | undefined;
+    if (kind === "alltime" && filter && !rawView.accountPerformances.some((a) => a.fxUnavailableReason)) {
+      try {
+        const fxInputs = accountFxInputs(rawView.accountPerformances, fxConversionOrders(rawView.orders));
+        const ids = separateWalletFxIntegrationIds(rawView.accountPerformances, rawView.orders, fxInputs);
+        if (ids.size) separateFxIntegrationIds = ids;
+      } catch {
+      }
+    }
     const built = await datasetLoader(
       db,
-      { ...view, benchmarkSource: rawView, kind, filter },
+      { ...view, benchmarkSource: rawView, kind, filter, ...(separateFxIntegrationIds ? { separateFxIntegrationIds } : {}) },
       userId,
       String(userId),
       undefined,

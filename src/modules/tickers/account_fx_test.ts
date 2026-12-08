@@ -5,6 +5,8 @@ import { buildIntegratedAllTimeReport, buildIntegratedAllTimePerformanceList } f
 import { buildTrading212Ledger } from "../integrations/trading212/ledger.ts";
 import { buildHistoricalReportSeries } from "./historical_report.ts";
 import { buildReportSnapshot } from "./report.ts";
+import { buildAllTimeSeries } from "./alltime_chart.ts";
+import { toTrading212Order, toTrading212Position } from "../integrations/trading212/adapter.ts";
 
 const rates = new Map([["USD", 1], ["CZK", .05], ["EUR", 1.25]]);
 const account: IntegrationAccountPerformance = {
@@ -196,4 +198,217 @@ Deno.test("alltime sums stock performance and FX independently of account cash a
   const independent = { ...args, accountPerformances: [noBalances] };
   deepStrictEqual(buildHistoricalReportSeries(independent, history, rates, historicalRates, "alltime"), points);
   near((await buildReportSnapshot({ ...independent, request }, "alltime")).value, -150);
+});
+
+Deno.test("Trading 212 cross-currency sales cancel explicit conversions and never double-count open FX", async () => {
+  const t212 = { id: 6, kind: "t212", userId: 1, credentials: {}, createdAt: new Date(), updatedAt: new Date() } as const;
+  const ledger = buildTrading212Ledger([
+    { Action: "Deposit", ID: "d1", "Time (UTC)": "2026-05-01 10:00:00", "Gross Total": "1000", "Currency (Gross Total)": "EUR" },
+    { Action: "Currency conversion", ID: "fx1", "Time (UTC)": "2026-05-02 10:00:00",
+      "Currency conversion from amount": "1000", "Currency (Currency conversion from amount)": "EUR",
+      "Currency conversion to amount": "1150", "Currency (Currency conversion to amount)": "USD" },
+    { Action: "Market buy", ID: "EOF1", "Time (UTC)": "2026-05-02 10:05:00", ISIN: "US1", "No. of shares": "1",
+      "Gross Total": "1150", "Currency (Gross Total)": "USD" },
+    { Action: "Market sell", ID: "EOF2", "Time (UTC)": "2026-05-02 10:10:00", ISIN: "US1", "No. of shares": "1",
+      "Gross Total": "1000", "Currency (Gross Total)": "EUR" },
+    { Action: "Currency conversion", ID: "fx2", "Time (UTC)": "2026-05-02 10:15:00",
+      "Currency conversion from amount": "1000", "Currency (Currency conversion from amount)": "EUR",
+      "Currency conversion to amount": "1150", "Currency (Currency conversion to amount)": "USD" },
+    { Action: "Market buy", ID: "EOF3", "Time (UTC)": "2026-05-02 10:20:00", ISIN: "US2", "No. of shares": "1",
+      "Gross Total": "1150", "Currency (Gross Total)": "USD" },
+  ], new Set());
+  const orders = [
+    toTrading212Order(t212, {
+      order: { side: "BUY", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+      fill: { id: 1, filledAt: "2026-05-02T10:05:00Z", type: "TRADE", quantity: 1, price: 1150,
+        walletImpact: { currency: "USD", netValue: 1150, fxRate: 1, taxes: [] } },
+    })!,
+    toTrading212Order(t212, {
+      order: { side: "SELL", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+      fill: { id: 2, filledAt: "2026-05-02T10:10:00Z", type: "TRADE", quantity: -1, price: 1150,
+        walletImpact: { currency: "EUR", netValue: 1000, fxRate: 1.15, realisedProfitLoss: 0, taxes: [] } },
+    })!,
+    toTrading212Order(t212, {
+      order: { side: "BUY", instrument: { ticker: "STX_US_EQ", currency: "USD", isin: "US2" } },
+      fill: { id: 3, filledAt: "2026-05-02T10:20:00Z", type: "TRADE", quantity: 1, price: 1150,
+        walletImpact: { currency: "USD", netValue: 1150, fxRate: 1, taxes: [] } },
+    })!,
+  ];
+  // Today EUR/USD dropped from 1.15 to 1.00; STX stayed flat at $1,150.
+  // T212 live walletImpact reports STX in EUR with +150 EUR FX impact already baked in.
+  const positions = [toTrading212Position(t212, {
+    instrument: { ticker: "STX_US_EQ", currency: "USD", isin: "US2" },
+    quantity: 1, averagePricePaid: 1150, currentPrice: 1150,
+    walletImpact: { currency: "EUR", totalCost: 1000, currentValue: 1150, unrealizedProfitLoss: 150, fxImpact: 150 },
+  })!];
+  const t212Account: IntegrationAccountPerformance = {
+    ...account, integrationId: 6, currency: "EUR", deposits: 1000, withdrawals: 0, netContributions: 1000,
+    totalValue: 1150, positionValue: 1150, investmentValue: 1150, cash: 0, ledgerCash: { EUR: 0, USD: 0 }, pnl: 150,
+    cashHistoryIncludesTrades: true, cashHistory: ledger.cashHistory,
+    fundingHistory: ledger.fundingHistory.map(({ date, amount }) => ({ date, amount })),
+  };
+  const request: typeof fetch = () => Promise.resolve(Response.json({ base: "USD", quote: "EUR", rate: 1 }));
+  const report = (await buildIntegratedAllTimeReport({
+    positions, orders, accountPerformances: [t212Account], currency: "EUR", request,
+  }))!;
+  // First EUR->USD conversion was unwound by selling MU into EUR; only the second $1,150 remains exposed.
+  near(report.fx[0].pnl, 150);
+  near(report.total.change!, 150);
+  near(report.totalReturnPercentage!, 15);
+
+  const histories = new Map([
+    [JSON.stringify(["MU", "USD"]), { symbol: "MU", currency: "USD", splits: [], bars: [
+      { date: "2026-05-02", close: 1150 }, { date: "2026-05-03", close: 1150 },
+    ] }],
+    [JSON.stringify(["STX", "USD"]), { symbol: "STX", currency: "USD", splits: [], bars: [
+      { date: "2026-05-02", close: 1150 }, { date: "2026-05-03", close: 1150 },
+    ] }],
+  ]);
+  const eurRates = new Map([["USD", 1], ["EUR", 1]]);
+  const historicalRates = new Map([["EUR", [{ date: "2026-05-01", factor: 1.15 }, { date: "2026-05-03", factor: 1 }]]]);
+  const chartArgs = {
+    positions, orders, transactionBuckets: new Map<string, string>(), bucketName: null,
+    accountPerformances: [t212Account], now: new Date("2026-05-03"),
+  };
+  const series = buildHistoricalReportSeries(chartArgs, histories, eurRates, historicalRates, "alltime");
+  near(series.at(-1)!.gain, 150);
+  near(series.at(-1)!.fx!, 150);
+  const allTimeSeries = buildAllTimeSeries(chartArgs, histories, eurRates);
+  near(allTimeSeries.at(-1)!.gain, 150);
+});
+
+Deno.test("bucket-only cross-currency wallet sales record realized P/L in the sell wallet currency", () => {
+  const t212 = { id: 6, kind: "t212", userId: 1, credentials: {}, createdAt: new Date(), updatedAt: new Date() } as const;
+  const orders = [
+    toTrading212Order(t212, {
+      order: { side: "BUY", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+      fill: { id: 1, filledAt: "2026-05-02T10:05:00Z", type: "TRADE", quantity: 1, price: 100,
+        walletImpact: { currency: "USD", netValue: 100, fxRate: 1, taxes: [] } },
+    })!,
+    toTrading212Order(t212, {
+      order: { side: "SELL", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+      fill: { id: 2, filledAt: "2026-05-02T10:10:00Z", type: "TRADE", quantity: -1, price: 87.5,
+        walletImpact: { currency: "EUR", netValue: 70, fxRate: 1.25, realisedProfitLoss: -10, taxes: [] } },
+    })!,
+  ];
+  const histories = new Map([[JSON.stringify(["MU", "USD"]), { symbol: "MU", currency: "USD", splits: [], bars: [
+    { date: "2026-05-02", close: 87.5 },
+  ] }]]);
+  const series = buildHistoricalReportSeries(
+    { positions: [], orders, transactionBuckets: new Map(), bucketName: null, now: new Date("2026-05-02") },
+    histories,
+    new Map([["USD", 1], ["EUR", 1.25]]),
+    new Map([["EUR", [{ date: "2026-05-01", factor: 1.25 }]]]),
+    "alltime",
+  );
+  near(series.at(-1)!.gain, -12.5);
+});
+
+Deno.test("conservation of money holds across arbitrary multi-currency Trading 212 trade and FX sequences", async () => {
+  const t212 = { id: 6, kind: "t212", userId: 1, credentials: {}, createdAt: new Date(), updatedAt: new Date() } as const;
+  let seed = 42;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  for (let trial = 0; trial < 20; trial++) {
+    const csvRows: Record<string, string>[] = [
+      { Action: "Deposit", ID: "d0", "Time (UTC)": "2026-01-01 09:00:00", "Gross Total": "10000", "Currency (Gross Total)": "EUR" },
+    ];
+    const orders: IntegrationOrder[] = [];
+    let eurCash = 10000, usdCash = 0, fillId = 1;
+    const fifoLots: { qty: number; price: number }[] = [];
+    const openShares = () => fifoLots.reduce((sum, lot) => sum + lot.qty, 0);
+    const openCostUsd = () => fifoLots.reduce((sum, lot) => sum + lot.qty * lot.price, 0);
+    let price = 100, rate = 1.15;
+    const priceBars: { date: string; close: number }[] = [];
+    const rateRows: { date: string; factor: number }[] = [{ date: "2026-01-01", factor: rate }];
+    for (let day = 2; day <= 12; day++) {
+      const date = `2026-01-${String(day).padStart(2, "0")}`;
+      price = Math.round((price * (0.9 + rand() * 0.2)) * 100) / 100;
+      rate = Math.round((rate * (0.95 + rand() * 0.1)) * 10000) / 10000;
+      priceBars.push({ date, close: price });
+      rateRows.push({ date, factor: rate });
+      const op = Math.floor(rand() * 5);
+      if (op === 0 && eurCash >= 500) {
+        const eur = 500, usd = eur * rate;
+        eurCash -= eur; usdCash += usd;
+        csvRows.push({ Action: "Currency conversion", ID: `fx-${day}`, "Time (UTC)": `${date} 10:00:00`,
+          "Currency conversion from amount": String(eur), "Currency (Currency conversion from amount)": "EUR",
+          "Currency conversion to amount": String(usd), "Currency (Currency conversion to amount)": "USD" });
+      } else if (op === 1 && usdCash >= 500) {
+        const usd = 500, eur = usd / rate;
+        usdCash -= usd; eurCash += eur;
+        csvRows.push({ Action: "Currency conversion", ID: `fx-${day}`, "Time (UTC)": `${date} 10:00:00`,
+          "Currency conversion from amount": String(usd), "Currency (Currency conversion from amount)": "USD",
+          "Currency conversion to amount": String(eur), "Currency (Currency conversion to amount)": "EUR" });
+      } else if (op === 2 && eurCash >= 400) {
+        const buyEur = 400, buyUsd = buyEur * rate, qty = buyUsd / price;
+        eurCash -= buyEur; fifoLots.push({ qty, price });
+        csvRows.push({ Action: "Market buy", ID: `EOF${fillId}`, "Time (UTC)": `${date} 11:00:00`, ISIN: "US1",
+          "No. of shares": String(qty), "Gross Total": String(buyEur), "Currency (Gross Total)": "EUR" });
+        orders.push(toTrading212Order(t212, {
+          order: { side: "BUY", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+          fill: { id: fillId++, filledAt: `${date}T11:00:00Z`, type: "TRADE", quantity: qty, price,
+            walletImpact: { currency: "EUR", netValue: buyEur, fxRate: rate, taxes: [] } },
+        })!);
+      } else if (op === 3 && usdCash >= 400) {
+        const buyUsd = 400, qty = buyUsd / price;
+        usdCash -= buyUsd; fifoLots.push({ qty, price });
+        csvRows.push({ Action: "Market buy", ID: `EOF${fillId}`, "Time (UTC)": `${date} 11:00:00`, ISIN: "US1",
+          "No. of shares": String(qty), "Gross Total": String(buyUsd), "Currency (Gross Total)": "USD" });
+        orders.push(toTrading212Order(t212, {
+          order: { side: "BUY", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+          fill: { id: fillId++, filledAt: `${date}T11:00:00Z`, type: "TRADE", quantity: qty, price,
+            walletImpact: { currency: "USD", netValue: buyUsd, fxRate: 1, taxes: [] } },
+        })!);
+      } else if (op === 4 && openShares() > 0.5) {
+        const qty = openShares() / 2, sellUsd = qty * price, inEur = rand() < 0.5;
+        const walletCurrency = inEur ? "EUR" : "USD";
+        const netValue = inEur ? sellUsd / rate : sellUsd;
+        let left = qty;
+        while (left > 1e-12 && fifoLots.length) {
+          const take = Math.min(left, fifoLots[0].qty);
+          fifoLots[0].qty -= take; left -= take;
+          if (fifoLots[0].qty <= 1e-12) fifoLots.shift();
+        }
+        if (inEur) eurCash += netValue; else usdCash += netValue;
+        csvRows.push({ Action: "Market sell", ID: `EOF${fillId}`, "Time (UTC)": `${date} 12:00:00`, ISIN: "US1",
+          "No. of shares": String(qty), "Gross Total": String(netValue), "Currency (Gross Total)": walletCurrency });
+        orders.push(toTrading212Order(t212, {
+          order: { side: "SELL", instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" } },
+          fill: { id: fillId++, filledAt: `${date}T12:00:00Z`, type: "TRADE", quantity: -qty, price,
+            walletImpact: { currency: walletCurrency, netValue, fxRate: inEur ? rate : 1, realisedProfitLoss: 0, taxes: [] } },
+        })!);
+      }
+    }
+    if (!orders.length) continue;
+    const ledger = buildTrading212Ledger(csvRows, new Set());
+    const shares = openShares();
+    const avgPrice = shares > 0 ? openCostUsd() / shares : 0;
+    const positions = shares > 1e-7 ? [toTrading212Position(t212, {
+      instrument: { ticker: "MU_US_EQ", currency: "USD", isin: "US1" },
+      quantity: shares, averagePricePaid: avgPrice, currentPrice: price,
+      walletImpact: { currency: "EUR", totalCost: 99999, currentValue: shares * price / rate, unrealizedProfitLoss: -55555, fxImpact: 1234 },
+    })!] : [];
+    const t212Account: IntegrationAccountPerformance = {
+      ...account, integrationId: 6, currency: "EUR", deposits: 10000, withdrawals: 0, netContributions: 10000,
+      totalValue: eurCash + (usdCash + shares * price) / rate, positionValue: shares * price / rate,
+      investmentValue: shares * price / rate, cash: eurCash + usdCash / rate,
+      ledgerCash: { EUR: eurCash, USD: usdCash }, pnl: 0, cashHistoryIncludesTrades: true,
+      cashHistory: ledger.cashHistory, fundingHistory: ledger.fundingHistory.map(({ date, amount }) => ({ date, amount })),
+    };
+    const expectedPnlUsd = eurCash * rate + usdCash + shares * price - 10000 * rate;
+    const request: typeof fetch = () => Promise.resolve(Response.json({ base: "USD", quote: "EUR", rate: 1 / rate }));
+    const report = (await buildIntegratedAllTimeReport({
+      positions, orders, accountPerformances: [t212Account], currency: "USD", request,
+    }))!;
+    ok(Math.abs(report.total.change! - expectedPnlUsd) < 1e-6, `trial ${trial} live: ${report.total.change} != ${expectedPnlUsd}`);
+    const histories = new Map([[JSON.stringify(["MU", "USD"]), { symbol: "MU", currency: "USD", splits: [], bars: priceBars }]]);
+    const series = buildHistoricalReportSeries(
+      { positions, orders, transactionBuckets: new Map(), bucketName: null, accountPerformances: [t212Account], now: new Date("2026-01-12") },
+      histories, new Map([["USD", 1], ["EUR", rate]]), new Map([["EUR", rateRows]]), "alltime",
+    );
+    ok(Math.abs(series.at(-1)!.gain! - expectedPnlUsd) < 1e-6, `trial ${trial} hist: ${series.at(-1)!.gain} != ${expectedPnlUsd}`);
+  }
 });
