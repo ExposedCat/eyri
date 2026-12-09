@@ -205,13 +205,13 @@ export function renderAllTimeDatasets(
         afterDatasetsDraw(chart) {
           const { ctx } = chart;
           ctx.save();
+          ctx.fillStyle = colors.background;
+          ctx.lineWidth = 3.5;
+          ctx.setLineDash([]);
           datasets.filter(dataset => dataset.benchmark).forEach((dataset, benchmarkIndex) => {
             const participantIndex = datasets.indexOf(dataset);
             const points = chart.getDatasetMeta(datasets.length + benchmarkIndex).data;
             ctx.strokeStyle = single ? "#E7C678" : palette[participantIndex % palette.length];
-            ctx.fillStyle = colors.background;
-            ctx.lineWidth = 3.5;
-            ctx.setLineDash([]);
             for (const index of [points.length - 1]) {
               if (!points[index] || !Number.isFinite(points[index].x) || !Number.isFinite(points[index].y)) continue;
               ctx.beginPath();
@@ -222,14 +222,30 @@ export function renderAllTimeDatasets(
           });
           datasets.forEach((dataset, participantIndex) => {
             const points = chart.getDatasetMeta(participantIndex).data;
-            ctx.strokeStyle = palette[participantIndex % palette.length];
-            for (const index of purchaseMarkerIndices(dataset.points, dataset.purchaseDates)) {
+            const buyColor = palette[participantIndex % palette.length];
+            const buyIndices = new Set(purchaseMarkerIndices(dataset.points, dataset.purchaseDates));
+            const sellIndices = new Set(purchaseMarkerIndices(dataset.points, dataset.saleDates));
+            for (const index of new Set([...buyIndices, ...sellIndices])) {
               if (chartPointValue(dataset.points[index], percentagesAvailable, displayRate) === null ||
                 !Number.isFinite(points[index]?.x) || !Number.isFinite(points[index]?.y)) continue;
+              const isBuy = buyIndices.has(index);
+              const isSell = sellIndices.has(index);
               ctx.beginPath();
               ctx.arc(points[index].x, points[index].y, 9, 0, 2 * Math.PI);
               ctx.fill();
-              ctx.stroke();
+              if (isBuy && isSell) {
+                ctx.strokeStyle = buyColor;
+                ctx.beginPath();
+                ctx.arc(points[index].x, points[index].y, 9, Math.PI / 2, Math.PI * 1.5);
+                ctx.stroke();
+                ctx.strokeStyle = colors.red;
+                ctx.beginPath();
+                ctx.arc(points[index].x, points[index].y, 9, -Math.PI / 2, Math.PI / 2);
+                ctx.stroke();
+              } else {
+                ctx.strokeStyle = isBuy ? buyColor : colors.red;
+                ctx.stroke();
+              }
             }
           });
           ctx.restore();

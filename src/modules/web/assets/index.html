@@ -110,6 +110,16 @@
                 <div id="personal-benchmark"></div>
                 <div id="personal-filter"></div>
                 <div id="personal-bucket" class="hidden"></div>
+                <button id="personal-compare-btn" class="compare-btn hidden" type="button" title="Add portfolio to comparison" aria-label="Compare portfolio" aria-pressed="false">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 16v5"/>
+                    <path d="M16 14.639V21"/>
+                    <path d="M20 10.656V21"/>
+                    <path d="m22 3-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15"/>
+                    <path d="M4 18.463V21"/>
+                    <path d="M8 14.656V21"/>
+                  </svg>
+                </button>
               </div>
             </div>
 
@@ -148,6 +158,7 @@
               <div class="chart-toggles">
                 <button class="text-toggle active" id="personal-toggle-kp" type="button">Key points</button>
                 <button class="text-toggle active" id="personal-toggle-buys" type="button">Buys</button>
+                <button class="text-toggle active" id="personal-toggle-sells" type="button">Sells</button>
               </div>
             </div>
 
@@ -268,6 +279,7 @@
               <div id="comparison-toggles" class="chart-toggles hidden">
                 <button class="text-toggle" id="comparison-align" type="button" aria-pressed="false">Align start</button>
                 <button class="text-toggle" id="comparison-fill" type="button" aria-pressed="false">Fill</button>
+                <button class="text-toggle hidden" id="comparison-portfolio" type="button" aria-pressed="false">My portfolio</button>
               </div>
             </div>
           </div>
@@ -283,6 +295,7 @@
           </section>
 
           <section id="ticker-position-card" class="position-section hidden"></section>
+          <section id="ticker-realized-card" class="position-section hidden"></section>
           <div id="comparison-positions" class="canvas-flow hidden"></div>
 
           <section id="ticker-holdings-card" class="fund-holdings-section hidden" aria-labelledby="ticker-holdings-title">

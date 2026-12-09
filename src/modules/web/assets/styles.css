@@ -738,7 +738,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .star-btn:hover, .star-btn.active { color: var(--amber); }
 .star-btn.active svg { fill: currentColor; }
-.compare-btn { color: var(--text-2); }
+.compare-btn { color: var(--text-2); flex: none; }
 .compare-btn:hover, .compare-btn[aria-pressed="true"] { color: var(--accent); }
 #comparison-title { max-width: 100%; }
 #comparison-badges { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -908,7 +908,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .range-bar-ends { display: flex; justify-content: space-between; font-size: var(--font-size-13); color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 #ticker-view.unavailable :is(.hero-figure-row, .market-pulse, .session-ribbon-section) { display: none; }
-#ticker-view.comparison :is(.ticker-title-bar, .hero-figure-row, .chart-toggles:not(#comparison-toggles), #ticker-range-52w, .session-ribbon-section, #ticker-position-card, #ticker-holdings-card),
+#ticker-view.comparison :is(.ticker-title-bar, .hero-figure-row, .chart-toggles:not(#comparison-toggles), #ticker-range-52w, .session-ribbon-section, #ticker-position-card, #ticker-realized-card, #ticker-holdings-card),
 #comparison-positions:empty { display: none; }
 #comparison-positions { margin: 0; }
 .session-ribbon-section, .position-section, .fund-holdings-section { padding: 20px 22px 22px; border-radius: 16px; background: var(--bg-rail); }

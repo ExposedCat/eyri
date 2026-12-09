@@ -63,11 +63,13 @@
     personalBucket: "",
     personalShowKp: true,
     personalShowBuys: true,
+    personalShowSells: true,
     personalData: null,
     personalCache: new Map(),
     overviewCache: new Map(),
     tickerCache: new Map(),
     contextCache: new Map(),
+    comparisonPortfolioCache: new Map(),
     personalChartHandle: null,
     heatmapHandle: null,
     subViews: { alltime: "sold", positions: "holdings", worth: "allocation" },
@@ -474,6 +476,7 @@
     state.personalData = null;
     state.tickerData = null;
     state.comparison.clear();
+    state.comparisonPortfolioCache.clear();
     state.comparisonName = "";
     state.comparisonAlign = false;
     state.comparisonFill = false;
@@ -775,13 +778,16 @@
 
   async function refreshAll(force = false) {
     $("refresh-btn").classList.add("spinning");
-    if (force) state.positionPerf.clear();
+    if (force) {
+      state.positionPerf.clear();
+      state.comparisonPortfolioCache.clear();
+    }
     try {
       const overviewAndSnaps = loadOverview(force).then(() => refreshSnapshots());
       const mainTask = state.mainView === "ticker"
         ? loadTickerView(state.activeSymbol)
         : state.mainView === "comparison"
-        ? loadComparisonView()
+        ? loadComparisonView({ force })
         : state.personalSection === "positions"
         ? Promise.resolve()
         : loadPersonalChart(force);
@@ -989,9 +995,13 @@
     ]);
 
     renderPersonalAlert();
+    renderComparisonSummary();
 
     renderOverviewViews();
     if (!silent && state.tickerData) renderTickerView();
+    if (state.mainView === "comparison" && [...state.comparison.entries()].some(([symbol, entry]) => isPortfolioComparison(symbol, entry))) {
+      renderComparisonChart(state.tickerRange);
+    }
   }
 
   function setPersonalSection(section, shouldLoad = true) {
@@ -1659,8 +1669,10 @@
       mode,
       kind: worth ? "worth" : "alltime",
       purchaseDates: data.purchaseDates || [],
+      saleDates: data.saleDates || [],
       showKeyPoints: state.personalShowKp,
       showBuys: state.personalShowBuys,
+      showSells: state.personalShowSells,
       formatY: (value) => mode === "pct" ? `${value >= 0 ? "+" : ""}${value.toFixed(1)}%` : formatCompactMoney(value, data.currency),
       onHover: (info) => {
         if (!info) {
@@ -1670,8 +1682,12 @@
         }
         updateReadout(info.point, true);
         const point = info.point;
+        const tradeBadges = [
+          info.isBuyDate ? '<span style="color:var(--amber)">Buy day</span>' : "",
+          info.isSellDate ? '<span style="color:var(--red)">Sell day</span>' : "",
+        ].filter(Boolean).join(" · ");
         const rows = [
-          `<div class="tt-date"><span>${escapeHtml(point.date)}</span>${info.isBuyDate ? '<span style="color:var(--amber)">Buy day</span>' : ""}</div>`,
+          `<div class="tt-date"><span>${escapeHtml(point.date)}</span>${tradeBadges ? `<span>${tradeBadges}</span>` : ""}</div>`,
           `<div class="tt-row"><span>${worth ? "Net worth" : "P&amp;L"}</span><strong class="${worth ? "" : signClass(point.value)}">${money(point.value)}</strong></div>`,
         ];
         if (!worth && point.returnPct !== null) {
@@ -2048,6 +2064,7 @@
     $("ticker-chart-empty").classList.remove("hidden");
     $("ticker-range-52w").classList.add("hidden");
     $("ticker-position-card").classList.add("hidden");
+    $("ticker-realized-card").classList.add("hidden");
     $("ticker-holdings-card").classList.add("hidden");
   }
 
@@ -2264,9 +2281,13 @@
           if (bar.volume !== null) lines.push(`<div class="tt-row"><span>Volume</span><strong>${formatVolume(bar.volume)}</strong></div>`);
           if (info.dividend) lines.push(`<div class="tt-row"><span style="color:var(--accent)">Dividend</span><strong>${formatPrice(info.dividend.amount)}</strong></div>`);
           if (info.split) lines.push(`<div class="tt-row"><span style="color:var(--indigo)">Split</span><strong>${escapeHtml(info.split.label)}</strong></div>`);
-          for (const trade of summarizeBarTrades(info.trades)) {
+          const tradeCurrency = ctx?.currency ?? state.currency;
+          for (const trade of summarizeBarTrades(info.trades, tradeCurrency)) {
             const color = trade.side === "sell" ? "var(--red)" : "var(--amber)";
-            lines.push(`<div class="tt-row"><span style="color:${color}">Your ${trade.side}</span><strong>${escapeHtml(trade.value)}</strong></div>`);
+            const outcome = isNumber(trade.pnl)
+              ? ` <span class="${signClass(trade.pnl)}">${escapeHtml(formatSignedMoney(trade.pnl, tradeCurrency))}${isNumber(trade.returnPct) ? ` (${escapeHtml(formatSignedPct(trade.returnPct))})` : ""}</span>`
+              : "";
+            lines.push(`<div class="tt-row"><span style="color:${color}">Your ${trade.side}</span><strong>${escapeHtml(trade.value)}${outcome}</strong></div>`);
           }
           tooltip.innerHTML = lines.join("");
           tooltip.classList.remove("hidden");
@@ -2296,17 +2317,20 @@
     renderTickerHoldings(chart);
   }
 
-  function summarizeBarTrades(trades) {
+  function summarizeBarTrades(trades, reportingCurrency = state.currency) {
     const bySide = new Map();
     for (const trade of trades || []) {
       const side = trade.side === "sell" ? "sell" : "buy";
       let entry = bySide.get(side);
       if (!entry) {
-        entry = { side, totals: new Map(), quantity: 0, missingPrice: false };
+        entry = { side, totals: new Map(), quantity: 0, missingPrice: false, pnl: 0, cost: 0, hasPnl: false, missingPnl: false };
         bySide.set(side, entry);
       }
       entry.quantity += isNumber(trade.quantity) ? trade.quantity : 0;
-      if (isNumber(trade.quantity) && isNumber(trade.price)) {
+      if (isNumber(trade.total)) {
+        const curr = String(reportingCurrency || state.currency || "USD").toUpperCase();
+        entry.totals.set(curr, (entry.totals.get(curr) ?? 0) + trade.total);
+      } else if (isNumber(trade.quantity) && isNumber(trade.price)) {
         const rawCurr = String(trade.currency || state.currency || "USD");
         const isPence = rawCurr === "GBX" || rawCurr === "GBp";
         const curr = isPence ? "GBP" : rawCurr.toUpperCase();
@@ -2315,12 +2339,25 @@
       } else {
         entry.missingPrice = true;
       }
+      if (isNumber(trade.pnl)) {
+        entry.hasPnl = true;
+        entry.pnl += trade.pnl;
+        if (isNumber(trade.total)) {
+          entry.cost += side === "buy" ? trade.total : trade.total - trade.pnl;
+        } else if (isNumber(trade.returnPct) && trade.returnPct !== 0) {
+          entry.cost += (trade.pnl * 100) / trade.returnPct;
+        }
+      } else if (trade.pnl === null || "pnl" in trade) {
+        entry.missingPnl = true;
+      }
     }
     return [...bySide.values()].map((entry) => {
       const value = !entry.missingPrice && entry.totals.size
         ? [...entry.totals].map(([curr, amount]) => formatMoney(amount, curr)).join(" + ")
         : `${entry.quantity.toLocaleString("en-US", { maximumFractionDigits: 4 })} sh`;
-      return { side: entry.side, value };
+      if (!entry.hasPnl || entry.missingPnl) return { side: entry.side, value };
+      const returnPct = entry.cost > 0 ? (entry.pnl / entry.cost) * 100 : entry.pnl === 0 ? 0 : null;
+      return { side: entry.side, value, pnl: entry.pnl, returnPct };
     });
   }
 
@@ -2397,6 +2434,31 @@
     const show = Boolean(ctx?.position || state.contextPending);
     posCard.classList.toggle("hidden", !show);
     if (show) posCard.innerHTML = positionCardContents("Your position", ctx);
+    const realizedCard = $("ticker-realized-card");
+    const showRealized = Boolean(ctx?.realized);
+    realizedCard.classList.toggle("hidden", !showRealized);
+    if (showRealized) realizedCard.innerHTML = realizedCardContents("Realized position", ctx);
+  }
+
+  function realizedCardContents(title, { realized, currency }) {
+    const cell = (name, value, cls = "") => `<div class="position-cell"><span>${name}</span><strong class="${cls}">${value}</strong></div>`;
+    const cells = [
+      cell("Shares sold", realized.shares.toLocaleString("en-US", { maximumFractionDigits: 4 })),
+      cell("Average buy", formatMoney(realized.averageBuyPrice, currency)),
+      cell("Average sell", formatMoney(realized.averageSellPrice, currency)),
+      cell("Cost basis", formatMoney(realized.cost, currency)),
+      cell("Proceeds", formatMoney(realized.proceeds, currency)),
+      cell(
+        "Realized P&amp;L",
+        `${formatSignedMoney(realized.pnl, currency)} <small>${formatSignedPct(realized.returnPct)}</small>`,
+        signClass(realized.pnl),
+      ),
+    ].join("");
+    return `<div class="section-bar">
+      <h2>${escapeHtml(title)}</h2>
+      <span class="section-meta">${realized.period ? `Held ${escapeHtml(realized.period)}` : ""}</span>
+    </div>
+    <div class="position-grid">${cells}</div>`;
   }
 
   function positionCardContents(title, ctx) {
@@ -2437,10 +2499,41 @@
       ?? COMPARISON_PALETTE[state.comparison.size % COMPARISON_PALETTE.length];
   }
 
+  function portfolioComparisonKey(bucket = state.personalBucket, filter = state.personalFilter) {
+    return `PORTFOLIO:${bucket || ""}:${filter || "all"}`;
+  }
+
+  function isPortfolioComparison(symbol, entry) {
+    return entry?.kind === "portfolio" || symbol.startsWith("PORTFOLIO:");
+  }
+
+  function portfolioComparisonEntry(bucket = state.personalBucket, filter = state.personalFilter) {
+    const filterLabel = filter === "stocks" ? "Stocks" : filter === "options" ? "Options" : "";
+    const label = joinParts(bucket || "Portfolio", filterLabel);
+    return {
+      key: portfolioComparisonKey(bucket, filter),
+      entry: {
+        kind: "portfolio",
+        bucket: bucket || "",
+        filter: filter || "all",
+        ticker: label,
+        name: label,
+      },
+    };
+  }
+
   function toggleComparison(symbol, ticker, name) {
     if (!symbol || !ticker) return;
     if (!state.comparison.delete(symbol)) {
       state.comparison.set(symbol, { ticker, name: name?.trim() || ticker, color: nextComparisonColor() });
+    }
+    updateComparison();
+  }
+
+  function togglePortfolioComparison(bucket = state.personalBucket, filter = state.personalFilter) {
+    const { key, entry } = portfolioComparisonEntry(bucket, filter);
+    if (!state.comparison.delete(key)) {
+      state.comparison.set(key, { ...entry, color: nextComparisonColor() });
     }
     updateComparison();
   }
@@ -2507,71 +2600,254 @@
       $(id).setAttribute("aria-pressed", String(enabled));
     }
     renderCompareButton();
+    const hasPortfolio = Boolean(state.overview?.hasIntegrations);
+    const personalCompareBtn = $("personal-compare-btn");
+    personalCompareBtn.classList.toggle("hidden", !hasPortfolio);
+    renderCompareButton(personalCompareBtn, portfolioComparisonKey());
+    const defaultPortfolioKey = portfolioComparisonKey("", "all");
+    const portfolioInComp = state.comparison.has(defaultPortfolioKey);
+    const compPortfolioBtn = $("comparison-portfolio");
+    compPortfolioBtn.classList.toggle("hidden", !hasPortfolio);
+    compPortfolioBtn.classList.toggle("active", portfolioInComp);
+    compPortfolioBtn.setAttribute("aria-pressed", String(portfolioInComp));
     $("ticker-holdings-list").querySelectorAll("[data-compare-holding]").forEach((button) =>
       renderCompareButton(button, button.dataset.compareHolding));
   }
 
   function renderComparisonPositions() {
-    $("comparison-positions").innerHTML = [...state.comparison].map(([symbol, { ticker }]) => {
+    $("comparison-positions").innerHTML = [...state.comparison].flatMap(([symbol, entry]) => {
+      if (isPortfolioComparison(symbol, entry)) return [];
       const ctx = state.contextCache.get(symbol);
-      if (!ctx?.position) return "";
-      return `<section class="position-section">${positionCardContents(`$${ticker} · Your position`, ctx)}</section>`;
+      const cards = [];
+      if (ctx?.position) cards.push(`<section class="position-section">${positionCardContents(`$${entry.ticker} · Your position`, ctx)}</section>`);
+      if (ctx?.realized) cards.push(`<section class="position-section">${realizedCardContents(`$${entry.ticker} · Realized position`, ctx)}</section>`);
+      return cards;
     }).join("");
   }
 
-  async function loadComparisonView({ silent = false, positions = true } = {}) {
+  const pendingComparisonPortfolios = new Map();
+  async function fetchComparisonPortfolioChart(entry, force = false) {
+    const bucket = entry.bucket || "";
+    const filter = entry.filter || "all";
+    const buildQuery = (kind) => {
+      const query = new URLSearchParams({ kind, benchmark: "none" });
+      if (filter !== "all") query.set("filter", filter);
+      if (bucket) query.set("bucket", bucket);
+      return query.toString();
+    };
+    const loadKind = async (kind) => {
+      const query = buildQuery(kind);
+      if (!force) {
+        const cached = state.personalCache.get(query);
+        if (cached) return cached;
+      }
+      if (pendingComparisonPortfolios.has(query)) return pendingComparisonPortfolios.get(query);
+      const url = `/api/portfolio/chart?${query}${force ? "&refresh=1" : ""}`;
+      const request = api(url)
+        .then((data) => {
+          state.personalCache.set(query, data);
+          return data;
+        })
+        .finally(() => pendingComparisonPortfolios.delete(query));
+      pendingComparisonPortfolios.set(query, request);
+      return request;
+    };
+    const cachedAlltime = !force
+      ? [...state.personalCache.entries()].find(([key, data]) =>
+        key.startsWith("kind=alltime&") &&
+        (data.bucketName ?? "") === bucket &&
+        (data.filter ?? "all") === filter &&
+        data.points?.some((point) => isNumber(point.returnPct))
+      )?.[1]
+      : null;
+    const alltime = cachedAlltime ?? await loadKind("alltime");
+    if (alltime?.points?.some((point) => isNumber(point.returnPct))) return alltime;
+    return loadKind("perf");
+  }
+
+  function buildPortfolioComparisonPoints(data, entry, range, tickerDatasets, alignStart, liveDailyPct) {
+    const rawPoints = (data?.points ?? []).filter((point) => isNumber(point.value) || isNumber(point.returnPct));
+    if (!rawPoints.length) return [];
+    const intraday = (range === "1d" || range === "5d") && tickerDatasets.length > 0;
+    const rebaseSlice = (slice) => {
+      if (data.kind === "alltime" && slice.some((point) => isNumber(point.capital))) {
+        return rebasePersonalPoints(slice);
+      }
+      const base = slice.find((point) => isNumber(point.returnPct));
+      if (!base) return [];
+      return slice.map((point) => ({
+        ...point,
+        returnPct: isNumber(point.returnPct) ? point.returnPct - base.returnPct : null,
+      }));
+    };
+
+    if (intraday) {
+      const allBars = tickerDatasets.flatMap((dataset) => dataset.prices);
+      if (!allBars.length) return [];
+      const minTime = alignStart ?? Math.min(...allBars.map((bar) => bar.time));
+      const maxTime = Math.max(...allBars.map((bar) => bar.time));
+      if (range === "1d") {
+        const rebased = rebaseSlice(filterPersonalPointsByRange(rawPoints, "1d"));
+        const pct = !entry.bucket && (entry.filter || "all") === "all" && isNumber(liveDailyPct)
+          ? liveDailyPct
+          : rebased.at(-1)?.returnPct;
+        if (!isNumber(pct)) return [];
+        return minTime < maxTime ? [{ time: minTime, value: 0 }, { time: maxTime, value: pct }] : [{ time: maxTime, value: pct }];
+      }
+      const lastTimeByDate = new Map();
+      for (const bar of allBars) {
+        if (bar.time < minTime) continue;
+        const prev = lastTimeByDate.get(bar.date);
+        if (prev === undefined || bar.time > prev) lastTimeByDate.set(bar.date, bar.time);
+      }
+      const dates = [...lastTimeByDate.keys()].sort();
+      if (!dates.length) return [];
+      const firstDate = dates[0];
+      let baseIdx = rawPoints.findLastIndex((point) => point.date < firstDate);
+      if (baseIdx < 0) baseIdx = rawPoints.findIndex((point) => point.date >= firstDate);
+      if (baseIdx < 0) return [];
+      const rebased = rebaseSlice(rawPoints.slice(baseIdx));
+      const byDate = new Map(rebased.filter((point) => isNumber(point.returnPct)).map((point) => [point.date, point.returnPct]));
+      const out = [{ time: minTime, value: 0 }];
+      let lastVal = 0;
+      for (const date of dates) {
+        const val = byDate.get(date);
+        if (isNumber(val)) lastVal = val;
+        const time = lastTimeByDate.get(date);
+        if (time > minTime) out.push({ time, value: lastVal });
+      }
+      return out;
+    }
+
+    const windowed = filterPersonalPointsByRange(rawPoints, range);
+    let sliced = windowed;
+    if (alignStart !== null) {
+      const startDate = new Date(alignStart).toISOString().slice(0, 10);
+      const baseIdx = windowed.findLastIndex((point) => point.date <= startDate);
+      if (baseIdx >= 0) sliced = windowed.slice(baseIdx);
+    }
+    const points = range === "max" && alignStart === null ? sliced : rebaseSlice(sliced);
+    const tickerHasWeekends = tickerDatasets.some((dataset) =>
+      dataset.prices.some((bar) => {
+        const day = new Date(bar.time).getUTCDay();
+        return day === 0 || day === 6;
+      })
+    );
+    const dropWeekends = tickerDatasets.length > 0 && !tickerHasWeekends;
+    const result = [];
+    for (const point of points) {
+      if (!isNumber(point.returnPct)) continue;
+      let time = Date.parse(point.date);
+      if (!isNumber(time)) continue;
+      if (alignStart !== null && time < alignStart) time = alignStart;
+      const day = new Date(time).getUTCDay();
+      if (dropWeekends && (day === 0 || day === 6) && time !== alignStart) continue;
+      if (result.length && result.at(-1).time === time) result[result.length - 1] = { time, value: point.returnPct };
+      else result.push({ time, value: point.returnPct });
+    }
+    return result;
+  }
+
+  async function loadComparisonView({ silent = false, positions = true, force = false } = {}) {
     const range = state.tickerRange;
-    const symbols = [...state.comparison.keys()];
+    const entries = [...state.comparison.entries()];
+    const tickerSymbols = entries.filter(([symbol, entry]) => !isPortfolioComparison(symbol, entry)).map(([symbol]) => symbol);
+    const portfolioEntries = entries.filter(([symbol, entry]) => isPortfolioComparison(symbol, entry));
     const load = {};
     state.comparisonLoad = load;
-    if (!silent && symbols.some((symbol) => state.tickerCache.get(`${symbol}|${range}`)?.bars.length)) {
+    const hasCached = tickerSymbols.some((symbol) => state.tickerCache.get(`${symbol}|${range}`)?.bars.length) ||
+      portfolioEntries.some(([symbol]) => state.comparisonPortfolioCache.get(symbol)?.points?.length);
+    if (!silent && hasCached) {
       renderComparisonChart(range);
     } else if (!silent) {
       showTickerLoading(false);
     }
 
-    const refreshPositions = positions && Promise.all(symbols.map(async (symbol) => {
+    const refreshPositions = positions && Promise.all(tickerSymbols.map(async (symbol) => {
       await fetchTickerContext(symbol).catch(() => {});
       if (state.mainView === "comparison") renderComparisonPositions();
     }));
     if (positions) renderComparisonPositions();
     const current = () => state.user && state.mainView === "comparison" && state.comparisonLoad === load;
-    const loaded = await Promise.all(symbols.map(async (symbol) => {
-      const chart = await fetchTickerChart(symbol, range).catch(() => null);
-      if (chart && current()) renderComparisonChart(range);
-      return chart;
-    }));
+    const loaded = await Promise.all([
+      ...tickerSymbols.map(async (symbol) => {
+        const chart = await fetchTickerChart(symbol, range).catch(() => null);
+        if (chart && current()) renderComparisonChart(range);
+        return chart;
+      }),
+      ...portfolioEntries.map(async ([symbol, entry]) => {
+        const data = await fetchComparisonPortfolioChart(entry, force).catch(() => null);
+        if (data) {
+          state.comparisonPortfolioCache.set(symbol, data);
+          if (current()) renderComparisonChart(range);
+        }
+        return data;
+      }),
+    ]);
     if (!silent && !loaded.some(Boolean) && current()) renderComparisonChart(range);
     await refreshPositions;
   }
 
   function renderComparisonChart(range) {
-    const intraday = range === "1d" || range === "5d";
-    const datasets = [...state.comparison].flatMap(([symbol, entry]) => {
+    const tickerDatasets = [];
+    const portfolioDatasets = [];
+    for (const [symbol, entry] of state.comparison) {
+      if (isPortfolioComparison(symbol, entry)) {
+        const data = state.comparisonPortfolioCache.get(symbol);
+        if (data?.points?.length) portfolioDatasets.push({ entry, data });
+        continue;
+      }
       const chart = state.tickerCache.get(`${symbol}|${range}`);
       const bars = chart?.bars ?? [];
       const base = (range === "1d" ? chart?.previousClose : null) || bars[0]?.open;
+      const intradayRange = range === "1d" || range === "5d";
       const prices = bars.map((bar) => ({
-        time: intraday ? bar.time : Date.parse(bar.date),
+        time: intradayRange ? bar.time : Date.parse(bar.date),
+        date: bar.date,
         close: bar.close,
       })).filter(({ time, close }) => isNumber(time) && isNumber(close));
-      return prices.length ? [{ ...entry, base, prices }] : [];
-    });
+      if (prices.length) tickerDatasets.push({ ...entry, base, prices });
+    }
 
-    const start = state.comparisonAlign && datasets.length
-      ? Math.max(...datasets.map(({ prices }) => prices[0].time))
+    const intraday = (range === "1d" || range === "5d") && tickerDatasets.length > 0;
+    const datasetSpans = [
+      ...tickerDatasets.map(({ prices }) => ({ first: prices[0].time, last: prices.at(-1).time })),
+      ...(!intraday ? portfolioDatasets.flatMap(({ data }) => {
+        const windowed = filterPersonalPointsByRange(
+          data.points.filter((point) => isNumber(point.value) || isNumber(point.returnPct)),
+          range,
+        );
+        if (!windowed.length) return [];
+        return [{ first: Date.parse(windowed[0].date), last: Date.parse(windowed.at(-1).date) }];
+      }) : []),
+    ];
+    const start = state.comparisonAlign && datasetSpans.length
+      ? Math.max(...datasetSpans.map(({ first }) => first))
       : null;
-    const noOverlap = start !== null && datasets.some(({ prices }) => prices.at(-1).time < start);
-    const series = noOverlap ? [] : datasets.flatMap(({ ticker, color, base, prices }) => {
-      if (start !== null) {
-        base = prices.findLast(({ time }) => time <= start)?.close;
-        prices = [{ time: start, close: base }, ...prices.filter(({ time }) => time > start)];
-      }
-      if (!base) return [];
-      const points = prices.map(({ time, close }) => ({ time, value: ((close - base) / base) * 100 }))
-        .filter(({ value }) => isNumber(value));
-      return points.length ? [{ ticker, color, points }] : [];
-    });
+    const noOverlap = start !== null && datasetSpans.some(({ last }) => last < start);
+    const series = noOverlap ? [] : [
+      ...tickerDatasets.flatMap(({ ticker, color, base, prices }) => {
+        if (start !== null) {
+          base = prices.findLast(({ time }) => time <= start)?.close;
+          prices = [{ time: start, close: base }, ...prices.filter(({ time }) => time > start)];
+        }
+        if (!base) return [];
+        const points = prices.map(({ time, close }) => ({ time, value: ((close - base) / base) * 100 }))
+          .filter(({ value }) => isNumber(value));
+        return points.length ? [{ ticker, color, points }] : [];
+      }),
+      ...portfolioDatasets.flatMap(({ entry, data }) => {
+        const points = buildPortfolioComparisonPoints(
+          data,
+          entry,
+          range,
+          tickerDatasets,
+          start,
+          state.overview?.summary?.dailyPct,
+        );
+        return points.length ? [{ ticker: entry.ticker, color: entry.color, points }] : [];
+      }),
+    ];
 
     const empty = $("ticker-chart-empty");
     empty.textContent = noOverlap ? "No shared trading period for this range." : "No price bars available for this range.";
@@ -2873,6 +3149,14 @@
     };
     bindToggle("comparison-align", "comparisonAlign", applyComparisonSettings);
     bindToggle("comparison-fill", "comparisonFill", applyComparisonSettings);
+    $("comparison-portfolio").addEventListener("click", () => {
+      togglePortfolioComparison("", "all");
+      if (state.comparison.size) loadComparisonView({ positions: false });
+      else switchMainView("personal");
+    });
+    $("personal-compare-btn").addEventListener("click", () => {
+      togglePortfolioComparison();
+    });
     $("broker-status").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("broker-status-mobile").addEventListener("click", (event) => openPopover("broker-popover", event.currentTarget, renderBrokerPopover));
     $("account-btn").addEventListener("click", (event) => openPopover("account-popover", event.currentTarget, renderAccountPopover));
@@ -2956,6 +3240,7 @@
       value: state.personalFilter,
       onChange: (value) => {
         state.personalFilter = value;
+        renderComparisonSummary();
         loadOverview();
         loadPersonalChart();
       },
@@ -2965,6 +3250,7 @@
       value: state.personalBucket,
       onChange: (value) => {
         state.personalBucket = value;
+        renderComparisonSummary();
         loadOverview();
         loadPersonalChart();
       },
@@ -2972,6 +3258,7 @@
 
     bindToggle("personal-toggle-kp", "personalShowKp", renderPersonalChart);
     bindToggle("personal-toggle-buys", "personalShowBuys", renderPersonalChart);
+    bindToggle("personal-toggle-sells", "personalShowSells", renderPersonalChart);
 
     $("ticker-watch-btn").addEventListener("click", () => {
       if (state.tickerData?.symbol) toggleWatchlist(state.tickerData.symbol);

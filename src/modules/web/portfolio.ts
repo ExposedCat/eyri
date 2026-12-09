@@ -8,7 +8,7 @@ import { getUserIntegrations } from "../database/integration.ts";
 import type { Database } from "../database/setup.ts";
 import { readUser } from "../database/user.ts";
 import { describeIntegration } from "../integrations/description.ts";
-import type { IntegrationPortfolioPosition } from "../integrations/types.ts";
+import type { IntegrationOrder, IntegrationPortfolioPosition } from "../integrations/types.ts";
 import { fetchIntegratedIbkrStockQuotes } from "../integrations/ibkr/quotes.ts";
 import { conversionFactor } from "../integrations/usd.ts";
 import { sharedYahooHistoryCache } from "../market_data/yahoo.ts";
@@ -39,8 +39,10 @@ import { readTickerLabelPreferences } from "../tickers/decorations.ts";
 import { accountFxInputs, separateWalletFxIntegrationIds } from "../tickers/account_fx.ts";
 import {
   fxConversionOrders,
+  getElapsedPeriod,
   getOrderTransactionKey,
   isCurrencyConversionOrder,
+  isDisplayableOrder,
   isOptionPosition,
   isStockPosition,
 } from "../tickers/portfolio.ts";
@@ -97,6 +99,7 @@ export type WebPersonalChartResponse = {
   hasBenchmark: boolean;
   notes: string[];
   purchaseDates: string[];
+  saleDates: string[];
   points: PersonalChartPoint[];
   keyPoints: PersonalChartKeyPoints;
   cached?: boolean;
@@ -112,6 +115,20 @@ export type UserTickerTrade = {
   price: number | null;
   quotePrice?: number;
   currency: string;
+  total: number | null;
+  pnl: number | null;
+  returnPct: number | null;
+};
+
+export type UserTickerRealized = {
+  shares: number;
+  averageBuyPrice: number | null;
+  averageSellPrice: number | null;
+  cost: number;
+  proceeds: number;
+  pnl: number;
+  returnPct: number;
+  period: string | null;
 };
 
 export type UserTickerContext = {
@@ -130,6 +147,7 @@ export type UserTickerContext = {
     dailyPct: number | null;
     period: string | null;
   } | null;
+  realized: UserTickerRealized | null;
   trades: UserTickerTrade[];
 };
 
@@ -172,7 +190,7 @@ function readPersistentChartCache(
   if (!row) return null;
   try {
     const dataset = JSON.parse(row.dataset_json) as AllTimeDataset;
-    if (!dataset || dataset.fundingReturnVersion !== 6 || (dataset.kind === "worth" && !dataset.worthPositionsOnly) || !Array.isArray(dataset.points)) {
+    if (!dataset || dataset.fundingReturnVersion !== 6 || (dataset.kind === "worth" && !dataset.worthPositionsOnly) || !Array.isArray(dataset.points) || !Array.isArray(dataset.saleDates)) {
       return null;
     }
     const ts = Date.parse(row.updated_at);
@@ -231,6 +249,7 @@ function readTelegramSavedChartDataset(
         d &&
         d.fundingReturnVersion === 6 &&
         (d.kind !== "worth" || d.worthPositionsOnly === true) &&
+        Array.isArray(d.saleDates) &&
         d.userId === userId &&
         (d.bucketName ?? null) === bucketName &&
         (d.kind ?? "alltime") === kind &&
@@ -1034,6 +1053,7 @@ export async function loadWebPersonalChart(
     hasBenchmark: false,
     notes,
     purchaseDates: [],
+    saleDates: [],
     points: [],
     keyPoints: computePersonalKeyPoints([]),
   });
@@ -1291,6 +1311,7 @@ export async function loadWebPersonalChart(
     hasBenchmark: Boolean(activeBenchmark && activeBenchmark.points.length),
     notes: dataset.notes ?? [],
     purchaseDates: dataset.purchaseDates ?? [],
+    saleDates: dataset.saleDates ?? [],
     points,
     keyPoints: computePersonalKeyPoints(points),
     ...(cached ? { cached: true } : {}),
@@ -1431,31 +1452,331 @@ async function computeUserTickerContext(
     ? await findTickerPosition(db, userId, viewResult.value, matchesSymbol, runtime)
     : null;
 
-  const orders = historyResult.status === "fulfilled"
-    ? historyResult.value.historyOrders
+  const sourceOrders = historyResult.status === "fulfilled"
+    ? historyResult.value.orders
     : viewResult.status === "fulfilled"
     ? viewResult.value.orders
     : [];
+  const transactionBuckets = historyResult.status === "fulfilled"
+    ? historyResult.value.transactionBuckets
+    : viewResult.status === "fulfilled"
+    ? viewResult.value.transactionBuckets
+    : undefined;
   const orderSymbols = new Map<string, string>();
-  const matchesOrder = (order: typeof orders[number]) => {
+  const matchesOrder = (order: IntegrationOrder) => {
+    if (!isDisplayableOrder(order) || !order.quantity) return false;
     if (matchesSymbol(order.ticker) || yahooOptionContract(order.ticker)?.symbol === symbol) return true;
     if (!orderSymbols.has(order.ticker)) orderSymbols.set(order.ticker, market.portfolioSymbol(order));
     return orderSymbols.get(order.ticker) === symbol;
   };
-  const trades: UserTickerTrade[] = orders
-    .filter((order) => order.quantity && matchesOrder(order))
-    .map((order) => ({
-      date: order.date.toISOString().slice(0, 10),
-      side: order.quantity > 0 ? "buy" as const : "sell" as const,
-      quantity: Math.abs(order.quantity),
-      price: order.price,
-      ...(order.price === null ? {} : { quotePrice: order.price / historicalQuoteMultiplier(order) }),
-      currency: order.currency,
-    }))
-    .sort((first, second) => first.date.localeCompare(second.date));
+  const matchedOrders = sourceOrders.filter(matchesOrder);
+  const currencies = matchedOrders.flatMap((order) => [
+    order.currency,
+    ...(order.commission ? [order.commission.currency] : []),
+    ...(order.walletImpact ? [order.walletImpact.currency] : []),
+  ]);
+  const rates = currencies.length
+    ? await fetchConversionRates(currencies, currency, createCachedFxFetch(db, runtime?.request ?? fetch)).catch(() =>
+      new Map<string, number>([[currency.toUpperCase(), 1]])
+    )
+    : new Map<string, number>([[currency.toUpperCase(), 1]]);
+  const splits = db.prepare("SELECT date, ratio FROM yahoo_splits WHERE symbol = ? ORDER BY date")
+    .all(symbol) as { date: string; ratio: number }[];
+  const currentUnitValue = position && position.amount !== 0 && position.value !== null
+    ? position.value / position.amount
+    : null;
+  const { trades, realized } = analyzeTickerTrades(matchedOrders, {
+    currency,
+    rates,
+    splits,
+    transactionBuckets,
+    currentUnitValue,
+  });
 
-  if (!position && !trades.length) return null;
-  return { symbol, currency, position, trades };
+  if (!position && !realized && !trades.length) return null;
+  return { symbol, currency, position, realized, trades };
+}
+
+export function analyzeTickerTrades(
+  orders: readonly IntegrationOrder[],
+  options: {
+    currency: string;
+    rates: ReadonlyMap<string, number>;
+    splits?: readonly { date: string; ratio: number }[];
+    transactionBuckets?: ReadonlyMap<string, string>;
+    currentUnitValue: number | null;
+    through?: string;
+  },
+): { trades: UserTickerTrade[]; realized: UserTickerRealized | null } {
+  const through = options.through ?? new Date().toISOString().slice(0, 10);
+  const splits = options.splits ?? [];
+  const EPS = 1e-7;
+  const toReporting = (rawCurrency: string): number | null => {
+    const code = rawCurrency.trim().toUpperCase();
+    if (code === options.currency.trim().toUpperCase()) return 1;
+    const factor = options.rates.get(code);
+    return factor !== undefined && Number.isFinite(factor) && factor > 0 ? factor : null;
+  };
+  type BuyAccumulator = {
+    trade: UserTickerTrade;
+    spent: number | null;
+    realizedPnl: number;
+    unrealizedPnl: number;
+    missingOutcome: boolean;
+  };
+  type TrackedLot = {
+    remaining: number;
+    unitCost: number | null;
+    selected: boolean;
+    date: Date;
+    buy: BuyAccumulator | null;
+  };
+  const queues = new Map<string, { list: TrackedLot[]; splitIndex: number }>();
+  const applySplitsThrough = (queue: { list: TrackedLot[]; splitIndex: number }, date: string) => {
+    while (queue.splitIndex < splits.length && splits[queue.splitIndex].date <= date) {
+      const ratio = splits[queue.splitIndex++].ratio;
+      if (Number.isFinite(ratio) && ratio > 0) {
+        for (const lot of queue.list) {
+          lot.remaining *= ratio;
+          if (lot.unitCost !== null) lot.unitCost /= ratio;
+        }
+      }
+    }
+  };
+
+  const tradeEntries: { orderDate: string; seq: number; trade: UserTickerTrade; buy?: BuyAccumulator }[] = [];
+  let realizedShares = 0;
+  let realizedCost = 0;
+  let realizedProceeds = 0;
+  let realizedPnlTotal = 0;
+  let realizedOpenedAt: Date | null = null;
+  let realizedClosedAt: Date | null = null;
+  let seq = 0;
+
+  for (const rawOrder of [...orders].sort((a, b) => +a.date - +b.date)) {
+    if (!Number.isFinite(rawOrder.quantity) || rawOrder.quantity === 0 || !isDisplayableOrder(rawOrder)) continue;
+    const adjusted = adjustOrderForCorporateActions({
+      ticker: rawOrder.ticker,
+      currency: rawOrder.currency,
+      date: rawOrder.date,
+      quantity: rawOrder.quantity,
+      price: rawOrder.price,
+      transactionKey: rawOrder.transactionKey,
+    }, through);
+    const orderDate = rawOrder.date.toISOString().slice(0, 10);
+    const queueKey = JSON.stringify([
+      rawOrder.integrationId,
+      adjusted.ticker.trim().toUpperCase(),
+      adjusted.currency.trim().toUpperCase(),
+    ]);
+    let queue = queues.get(queueKey);
+    if (!queue) {
+      queue = { list: [], splitIndex: 0 };
+      queues.set(queueKey, queue);
+    }
+    applySplitsThrough(queue, orderDate);
+
+    const quotePrice = rawOrder.price === null ? undefined : rawOrder.price / historicalQuoteMultiplier(rawOrder);
+    if (rawOrder.quantity > 0) {
+      const txKey = getOrderTransactionKey(rawOrder);
+      const selected = !options.transactionBuckets || (options.transactionBuckets.get(txKey) ?? null) === null;
+      let spent: number | null = null;
+      if (rawOrder.walletImpact) {
+        const factor = toReporting(rawOrder.walletImpact.currency);
+        if (factor !== null) spent = rawOrder.walletImpact.netValue * factor;
+      } else if (rawOrder.price !== null && Number.isFinite(rawOrder.price)) {
+        const factor = toReporting(rawOrder.currency);
+        const commFactor = rawOrder.commission ? toReporting(rawOrder.commission.currency) : 0;
+        if (factor !== null && commFactor !== null) {
+          const fee = rawOrder.commission ? rawOrder.commission.amount * commFactor : 0;
+          spent = rawOrder.quantity * rawOrder.price * factor - fee;
+        }
+      }
+      const buyAcc: BuyAccumulator | null = selected
+        ? {
+          trade: {
+            date: orderDate,
+            side: "buy",
+            quantity: rawOrder.quantity,
+            price: rawOrder.price,
+            ...(quotePrice === undefined ? {} : { quotePrice }),
+            currency: rawOrder.currency,
+            total: spent,
+            pnl: null,
+            returnPct: null,
+          },
+          spent,
+          realizedPnl: 0,
+          unrealizedPnl: 0,
+          missingOutcome: spent === null,
+        }
+        : null;
+      if (buyAcc) {
+        tradeEntries.push({ orderDate, seq: seq++, trade: buyAcc.trade, buy: buyAcc });
+      }
+      queue.list.push({
+        remaining: rawOrder.quantity,
+        unitCost: spent !== null ? spent / rawOrder.quantity : null,
+        selected,
+        date: rawOrder.date,
+        buy: buyAcc,
+      });
+    } else {
+      const soldQty = Math.abs(rawOrder.quantity);
+      let fullProceeds: number | null = null;
+      if (rawOrder.walletImpact) {
+        const factor = toReporting(rawOrder.walletImpact.currency);
+        if (factor !== null) {
+          const charges = rawOrder.walletImpact.taxes
+            .filter((tax) => tax.currency === rawOrder.walletImpact!.currency)
+            .reduce((sum, tax) => sum + tax.quantity, 0);
+          fullProceeds = (rawOrder.walletImpact.netValue - charges) * factor;
+        }
+      } else if (rawOrder.price !== null && Number.isFinite(rawOrder.price)) {
+        const factor = toReporting(rawOrder.currency);
+        const commFactor = rawOrder.commission ? toReporting(rawOrder.commission.currency) : 0;
+        if (factor !== null && commFactor !== null) {
+          const fee = rawOrder.commission ? rawOrder.commission.amount * commFactor : 0;
+          fullProceeds = soldQty * rawOrder.price * factor + fee;
+        }
+      }
+      const walletPnlFull = rawOrder.walletImpact?.realisedProfitLoss !== undefined
+        ? (() => {
+          const factor = toReporting(rawOrder.walletImpact!.currency);
+          return factor !== null ? rawOrder.walletImpact!.realisedProfitLoss! * factor : null;
+        })()
+        : null;
+
+      let remaining = soldQty;
+      let selectedQty = 0;
+      let selectedProceeds = 0;
+      let selectedCost = 0;
+      let selectedPnl = 0;
+      let missingSellOutcome = fullProceeds === null;
+      let matchedAnyLot = false;
+
+      while (remaining > EPS && queue.list.length) {
+        matchedAnyLot = true;
+        const lot = queue.list[0];
+        const used = Math.min(remaining, lot.remaining);
+        const fraction = used / soldQty;
+        if (lot.selected) {
+          selectedQty += used;
+          const lotProceeds = fullProceeds !== null ? fullProceeds * fraction : null;
+          const lotPnl = walletPnlFull !== null
+            ? walletPnlFull * fraction
+            : lotProceeds !== null && lot.unitCost !== null
+            ? lotProceeds - used * lot.unitCost
+            : null;
+          const lotCost = walletPnlFull !== null && lotProceeds !== null && lotPnl !== null
+            ? lotProceeds - lotPnl
+            : lot.unitCost !== null
+            ? used * lot.unitCost
+            : null;
+          if (lotProceeds !== null && lotCost !== null && lotPnl !== null) {
+            selectedProceeds += lotProceeds;
+            selectedCost += lotCost;
+            selectedPnl += lotPnl;
+            realizedShares += used;
+            realizedCost += lotCost;
+            realizedProceeds += lotProceeds;
+            realizedPnlTotal += lotPnl;
+            if (realizedOpenedAt === null || lot.date < realizedOpenedAt) realizedOpenedAt = lot.date;
+            if (realizedClosedAt === null || rawOrder.date > realizedClosedAt) realizedClosedAt = rawOrder.date;
+            if (lot.buy) lot.buy.realizedPnl += lotPnl;
+          } else {
+            missingSellOutcome = true;
+            if (lot.buy) lot.buy.missingOutcome = true;
+          }
+        }
+        lot.remaining -= used;
+        remaining -= used;
+        if (lot.remaining <= EPS) queue.list.shift();
+      }
+
+      if (!matchedAnyLot && (!options.transactionBuckets || (options.transactionBuckets.get(getOrderTransactionKey(rawOrder)) ?? null) === null)) {
+        selectedQty = soldQty;
+        selectedProceeds = fullProceeds ?? 0;
+        if (walletPnlFull !== null && fullProceeds !== null) {
+          selectedPnl = walletPnlFull;
+          selectedCost = fullProceeds - walletPnlFull;
+          realizedShares += soldQty;
+          realizedCost += selectedCost;
+          realizedProceeds += selectedProceeds;
+          realizedPnlTotal += selectedPnl;
+          if (realizedClosedAt === null || rawOrder.date > realizedClosedAt) realizedClosedAt = rawOrder.date;
+        } else {
+          missingSellOutcome = true;
+        }
+      }
+
+      if (selectedQty > EPS) {
+        const total = fullProceeds !== null ? selectedProceeds : null;
+        const pnl = missingSellOutcome ? null : selectedPnl;
+        const returnPct = pnl !== null && selectedCost > 0
+          ? (pnl / selectedCost) * 100
+          : pnl === 0
+          ? 0
+          : null;
+        tradeEntries.push({
+          orderDate,
+          seq: seq++,
+          trade: {
+            date: orderDate,
+            side: "sell",
+            quantity: selectedQty,
+            price: rawOrder.price,
+            ...(quotePrice === undefined ? {} : { quotePrice }),
+            currency: rawOrder.currency,
+            total,
+            pnl,
+            returnPct,
+          },
+        });
+      }
+    }
+  }
+
+  for (const queue of queues.values()) {
+    applySplitsThrough(queue, through);
+    for (const lot of queue.list) {
+      if (!lot.selected || lot.remaining <= EPS || !lot.buy) continue;
+      if (options.currentUnitValue !== null && lot.unitCost !== null) {
+        lot.buy.unrealizedPnl += lot.remaining * (options.currentUnitValue - lot.unitCost);
+      } else {
+        lot.buy.missingOutcome = true;
+      }
+    }
+  }
+
+  for (const entry of tradeEntries) {
+    const buy = entry.buy;
+    if (!buy) continue;
+    if (!buy.missingOutcome && buy.spent !== null) {
+      const pnl = buy.realizedPnl + buy.unrealizedPnl;
+      buy.trade.pnl = pnl;
+      buy.trade.returnPct = buy.spent > 0 ? (pnl / buy.spent) * 100 : pnl === 0 ? 0 : null;
+    }
+  }
+
+  const trades = tradeEntries
+    .sort((a, b) => a.orderDate.localeCompare(b.orderDate) || a.seq - b.seq)
+    .map((entry) => entry.trade);
+
+  const realized: UserTickerRealized | null = realizedShares > EPS
+    ? {
+      shares: realizedShares,
+      averageBuyPrice: realizedCost / realizedShares,
+      averageSellPrice: realizedProceeds / realizedShares,
+      cost: realizedCost,
+      proceeds: realizedProceeds,
+      pnl: realizedPnlTotal,
+      returnPct: realizedCost > 0 ? (realizedPnlTotal / realizedCost) * 100 : 0,
+      period: realizedOpenedAt ? getElapsedPeriod(realizedOpenedAt, realizedClosedAt ?? new Date()).label : null,
+    }
+    : null;
+
+  return { trades, realized };
 }
 
 async function findTickerPosition(

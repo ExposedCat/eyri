@@ -396,6 +396,7 @@ Deno.test("Persistent SQLite personal chart cache returns immediately and avoids
         { date: "2026-01-03", gain: 250, percentage: 3.75 },
       ],
       purchaseDates: ["2026-01-02"],
+      saleDates: ["2026-01-03"],
       notes: [],
     }),
     new Date().toISOString(),
@@ -413,6 +414,7 @@ Deno.test("Persistent SQLite personal chart cache returns immediately and avoids
   assertEquals(json.cached, true);
   assertEquals(json.points.length, 2);
   assertEquals(json.points[1].value, 250);
+  assertEquals(json.saleDates, ["2026-01-03"]);
   assert(elapsedMs < 500, `Expected instant cached chart response, took ${elapsedMs}ms`);
 
   db.prepare(
@@ -430,6 +432,7 @@ Deno.test("Persistent SQLite personal chart cache returns immediately and avoids
       benchmarkIndex: "sp500",
       points: [{ date: "2026-01-02", gain: 720, percentage: null }],
       purchaseDates: ["2026-01-02"],
+      saleDates: [],
       notes: [],
     }),
     new Date().toISOString(),

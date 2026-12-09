@@ -243,3 +243,23 @@ Deno.test("percentage charts floor the y-axis at -100% for deep drawdowns and la
     deepStrictEqual([...png.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
   }
 });
+
+Deno.test("sale dates render red markers alongside green purchase markers", async () => {
+  const image = await loadImage(renderAllTimeDatasets([{
+    ...dataset,
+    purchaseDates: ["2026-01-02"],
+    saleDates: ["2026-01-02", "2026-01-03"],
+  }]));
+  const canvas = createCanvas(image.width, image.height);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image, 0, 0);
+  const { data } = ctx.getImageData(0, 0, image.width, image.height);
+  let red = 0;
+  for (let y = 100; y < 1100; y++) {
+    for (let x = 250; x < 2200; x++) {
+      const o = (y * image.width + x) * 4;
+      if (data[o] === 250 && data[o + 1] === 137 && data[o + 2] === 145) red++;
+    }
+  }
+  ok(red > 30, `Sale markers should be visibly stroked in red: ${red}`);
+});

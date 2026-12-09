@@ -53,6 +53,7 @@ export function clipChartDataset(dataset: AllTimeDataset, start: string, end: st
   const benchmark = dataset.benchmark && clip(dataset.benchmark);
   return { ...dataset, points, ...(dateRange ? { dateRange: { start: points[0].date, end } } : {}),
     ...(dataset.purchaseDates ? { purchaseDates: dataset.purchaseDates.filter(date => date >= start && date <= end) } : {}),
+    ...(dataset.saleDates ? { saleDates: dataset.saleDates.filter(date => date >= start && date <= end) } : {}),
     ...(benchmark ? { benchmark } : {}),
     ...(dataset.benchmarkSnapshots ? { benchmarkSnapshots: Object.fromEntries(Object.entries(dataset.benchmarkSnapshots).map(([key, value]) => [key, clip(value)])) } : {}),
   };

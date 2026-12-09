@@ -235,13 +235,16 @@ window.EyriCharts = (() => {
       mode,
       kind,
       purchaseDates = [],
+      saleDates = [],
       showKeyPoints = true,
       showBuys = true,
+      showSells = true,
       formatY,
       onHover,
     } = config;
 
     const purchaseSet = new Set(purchaseDates);
+    const saleSet = new Set(saleDates);
 
     return (hoverX, sel, devicePixels) => {
       const { ctx, width, height, hairline, crisp } = setupCanvas(canvas, devicePixels);
@@ -394,20 +397,35 @@ window.EyriCharts = (() => {
       ctx.stroke();
       ctx.restore();
 
-      // Purchase markers
-      if (showBuys && purchaseSet.size) {
+      // Trade markers (buys & sells)
+      if ((showBuys && purchaseSet.size) || (showSells && saleSet.size)) {
         ctx.save();
         for (let i = 0; i < points.length; i++) {
-          if (!purchaseSet.has(points[i].date)) continue;
+          const isBuy = showBuys && purchaseSet.has(points[i].date);
+          const isSell = showSells && saleSet.has(points[i].date);
+          if (!isBuy && !isSell) continue;
           const v = vals[i];
           if (v === null || !Number.isFinite(v)) continue;
+          const x = xFor(i);
+          const y = yFor(v);
           ctx.fillStyle = colors.bg;
-          ctx.strokeStyle = colors.amber;
           ctx.lineWidth = 2;
           ctx.beginPath();
-          ctx.arc(xFor(i), yFor(v), 3.8, 0, Math.PI * 2);
+          ctx.arc(x, y, 3.8, 0, Math.PI * 2);
           ctx.fill();
-          ctx.stroke();
+          if (isBuy && isSell) {
+            ctx.strokeStyle = colors.amber;
+            ctx.beginPath();
+            ctx.arc(x, y, 3.8, Math.PI / 2, Math.PI * 1.5);
+            ctx.stroke();
+            ctx.strokeStyle = colors.red;
+            ctx.beginPath();
+            ctx.arc(x, y, 3.8, -Math.PI / 2, Math.PI / 2);
+            ctx.stroke();
+          } else {
+            ctx.strokeStyle = isBuy ? colors.amber : colors.red;
+            ctx.stroke();
+          }
         }
         ctx.restore();
       }
@@ -518,6 +536,7 @@ window.EyriCharts = (() => {
             width,
             height,
             isBuyDate: purchaseSet.has(points[idx].date),
+            isSellDate: saleSet.has(points[idx].date),
           });
         }
       }
@@ -553,7 +572,7 @@ window.EyriCharts = (() => {
       return index;
     };
     const barIndexForTrade = (trade) => {
-      if (!intraday || trade.side !== "buy") return barIndexFor(trade.date);
+      if (!intraday) return barIndexFor(trade.date);
       const price = trade.quotePrice ?? trade.price;
       if (!Number.isFinite(price)) return -1;
       const tradeCurrency = trade.currency === "GBp" ? "GBX" : trade.currency.toUpperCase();
@@ -794,13 +813,32 @@ window.EyriCharts = (() => {
       if (tradesByBar.size) {
         for (const [i, list] of tradesByBar) {
           const hasBuy = list.some((t) => t.side === "buy");
-          ctx.fillStyle = hasBuy ? colors.amber : colors.red;
+          const hasSell = list.some((t) => t.side === "sell");
+          const x = xFor(i);
+          const y = yFor(activeBars[i].close);
           ctx.strokeStyle = colors.bg;
           ctx.lineWidth = 2.2;
-          ctx.beginPath();
-          ctx.arc(xFor(i), yFor(activeBars[i].close), 5.6, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
+          if (hasBuy && hasSell) {
+            ctx.fillStyle = colors.amber;
+            ctx.beginPath();
+            ctx.arc(x, y, 5.6, Math.PI / 2, Math.PI * 1.5);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = colors.red;
+            ctx.beginPath();
+            ctx.arc(x, y, 5.6, -Math.PI / 2, Math.PI / 2);
+            ctx.closePath();
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(x, y, 5.6, 0, Math.PI * 2);
+            ctx.stroke();
+          } else {
+            ctx.fillStyle = hasBuy ? colors.amber : colors.red;
+            ctx.beginPath();
+            ctx.arc(x, y, 5.6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
         }
       }
 
@@ -879,19 +917,18 @@ window.EyriCharts = (() => {
   }
 
   function comparisonRenderer(canvas, { series, fill, formatTime, onHover }) {
-    const valuesByTime = new Map();
+    const timeSet = new Set();
     let min = 0;
     let max = 0;
-    for (const { ticker, color, points } of series) {
+    for (const { points } of series) {
       for (const { time, value } of points) {
-        if (!valuesByTime.has(time)) valuesByTime.set(time, []);
-        valuesByTime.get(time).push({ ticker, color, value });
+        timeSet.add(time);
         min = Math.min(min, value);
         max = Math.max(max, value);
       }
     }
 
-    const times = [...valuesByTime.keys()].sort((a, b) => a - b);
+    const times = [...timeSet].sort((a, b) => a - b);
     const indices = new Map(times.map((time, index) => [time, index]));
     const span = max - min || 1;
     min -= span * 0.1;
@@ -982,7 +1019,21 @@ window.EyriCharts = (() => {
       const index = Math.round(((hoverX - left) / plotWidth) * (times.length - 1));
       const time = times[index];
       const x = xFor(index);
-      const values = valuesByTime.get(time);
+      const values = series.flatMap(({ ticker, color, points }) => {
+        if (!points.length || time < points[0].time || time > points.at(-1).time) return [];
+        let lo = 0;
+        let hi = points.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (points[mid].time <= time) lo = mid;
+          else hi = mid - 1;
+        }
+        return [{ ticker, color, value: points[lo].value }];
+      });
+      if (!values.length) {
+        onHover(null);
+        return;
+      }
       ctx.save();
       ctx.strokeStyle = colors.muted;
       ctx.setLineDash([3, 3]);

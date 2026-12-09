@@ -80,6 +80,7 @@ export type AllTimeDataset = {
   bucketName: string | null;
   points: AllTimePoint[];
   purchaseDates?: string[];
+  saleDates?: string[];
   dateRange?: { start: string; end: string };
   // A price-feed failure may leave inputs ready while the index is absent.
   benchmark?: ChartBenchmark;
@@ -125,6 +126,51 @@ export function selectedChartOrders(args: Args) {
     (args.transactionBuckets.get(getOrderTransactionKey(order)) ?? null) ===
       args.bucketName
   );
+}
+
+export function selectedChartSaleDates(
+  args: Args,
+  histories?: ReadonlyMap<string, PriceHistory>,
+): string[] {
+  const lotsByKey = new Map<string, { instrument: string; list: { quantity: number; selected: boolean }[]; splitIndex: number }>();
+  const dates = new Set<string>();
+  const sorted = args.orders.filter(isDisplayableOrder).sort((a, b) => +a.date - +b.date);
+  for (const order of sorted) {
+    const id = lotKey(order);
+    const instrument = instrumentKey(order);
+    let queue = lotsByKey.get(id);
+    if (!queue) {
+      queue = { instrument, list: [], splitIndex: 0 };
+      lotsByKey.set(id, queue);
+    }
+    const orderDate = dateOf(order.date);
+    const splits = histories?.get(instrument)?.splits;
+    if (splits) {
+      while (queue.splitIndex < splits.length && splits[queue.splitIndex].date <= orderDate) {
+        const ratio = splits[queue.splitIndex++].ratio;
+        if (Number.isFinite(ratio) && ratio > 0) {
+          for (const lot of queue.list) lot.quantity *= ratio;
+        }
+      }
+    }
+    if (order.quantity > 0) {
+      queue.list.push({
+        quantity: order.quantity,
+        selected: (args.transactionBuckets.get(getOrderTransactionKey(order)) ?? null) === args.bucketName,
+      });
+    } else if (order.quantity < 0) {
+      let remaining = -order.quantity;
+      while (remaining > EPSILON && queue.list.length) {
+        const lot = queue.list[0];
+        const used = Math.min(remaining, lot.quantity);
+        if (lot.selected && used > EPSILON) dates.add(orderDate);
+        lot.quantity -= used;
+        remaining -= used;
+        if (lot.quantity <= EPSILON) queue.list.shift();
+      }
+    }
+  }
+  return [...dates].sort();
 }
 
 function withFreeStockPurchases(args: Args): Args {
@@ -906,7 +952,8 @@ export async function loadAllTimeDataset(
     ? userErrorMessage(new Error(funding.reason))
     : "Deposit dates are missing. Wait for funding sync, then retry.")}`);
   const purchaseDates = [...new Set(selected.filter(order => !isGiftReceipt(order)).map(order => dateOf(order.date)))].sort();
-  return { fundingReturnVersion: 6, ...(args.kind === "worth" ? { worthPositionsOnly: true as const } : {}), kind: args.kind, filter: args.filter, userId, label, bucketName: args.bucketName, points, purchaseDates, notes: [...new Set(notes)], benchmarkIndex: "sp500", ...(benchmark ? { benchmark } : {}), ...(benchmarkInputsReady ? { benchmarkInputsReady, benchmarkPurchases: purchases, benchmarkValuations, benchmarkFundingBasis, ...(benchmarkGifts.length ? { benchmarkGifts } : {}) } : {}) };
+  const saleDates = selectedChartSaleDates(args, histories);
+  return { fundingReturnVersion: 6, ...(args.kind === "worth" ? { worthPositionsOnly: true as const } : {}), kind: args.kind, filter: args.filter, userId, label, bucketName: args.bucketName, points, purchaseDates, saleDates, notes: [...new Set(notes)], benchmarkIndex: "sp500", ...(benchmark ? { benchmark } : {}), ...(benchmarkInputsReady ? { benchmarkInputsReady, benchmarkPurchases: purchases, benchmarkValuations, benchmarkFundingBasis, ...(benchmarkGifts.length ? { benchmarkGifts } : {}) } : {}) };
 }
 
 export const hasChartBenchmarkInputs = (dataset: AllTimeDataset) =>
@@ -965,7 +1012,7 @@ export async function renderAllTimeChart(
     throw new UserFacingError("Saved chart uses the old contribution rule. Run /chart again.",
       { detail: "This chart uses an older return calculation. Create a new chart with /chart." });
   }
-  const key = await hash({ version: 23, datasets });
+  const key = await hash({ version: 24, datasets });
   const stored = db.prepare(
     "SELECT png FROM alltime_render_cache WHERE cache_key = ?",
   ).get(key) as { png: Uint8Array } | undefined;

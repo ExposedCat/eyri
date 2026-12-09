@@ -14,6 +14,7 @@ import { fetchPortfolioView } from "../tickers/portfolio_view.ts";
 import { ensureWebSchema } from "./auth.ts";
 import {
   addWatchlistSymbol,
+  analyzeTickerTrades,
   listLabeledWatchlist,
   loadUserTickerContext,
   loadWebOverview,
@@ -445,6 +446,20 @@ Deno.test("ticker chart tooltip sums bar trades into total money spent per side"
     ]),
     [{ side: "buy", value: "2.5 sh" }],
   );
+  deepStrictEqual(
+    summarizeBarTrades(
+      [
+        { side: "buy", quantity: 2, price: 100, currency: "USD", total: 200, pnl: 50, returnPct: 25 },
+        { side: "buy", quantity: 3, price: 100, currency: "USD", total: 300, pnl: 75, returnPct: 25 },
+        { side: "sell", quantity: 2, price: 130, currency: "USD", total: 260, pnl: 60, returnPct: 30 },
+      ],
+      "USD",
+    ),
+    [
+      { side: "buy", value: "$500.00", pnl: 125, returnPct: 25 },
+      { side: "sell", value: "$260.00", pnl: 60, returnPct: 30 },
+    ],
+  );
 });
 
 Deno.test("watchlist labels resolve Trading 212 exchange tickers, owned aliases, and explicit hides", async () => {
@@ -489,6 +504,278 @@ Deno.test("watchlist labels resolve Trading 212 exchange tickers, owned aliases,
     addWatchlistSymbol(db, 1, "XYZ.MI");
     const withOwnedAlias = await listLabeledWatchlist(db, 1, new Map([["XYZ.MI", ["CUSTOM_ALIAS"]]]));
     equal(withOwnedAlias.find((item) => item.symbol === "XYZ.MI")?.label, "Custom Co");
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("portfolio comparison series rebases across daily, aligned, intraday, and perf ranges", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (startMarker: string, endMarker: string) => {
+    const from = source.indexOf(startMarker);
+    const to = source.indexOf(endMarker, from);
+    if (from < 0 || to < 0) throw new Error(`Missing marker: ${startMarker} -> ${endMarker}`);
+    return source.slice(from, to);
+  };
+  const buildPortfolioComparisonPoints = new Function(
+    "isNumber",
+    `${slice("function filterPersonalPointsByRange(", "function exFxHtml(")}
+     ${slice("function buildPortfolioComparisonPoints(", "async function loadComparisonView(")}
+     return buildPortfolioComparisonPoints;`,
+  )((value: unknown): value is number => typeof value === "number" && Number.isFinite(value));
+
+  const portfolioData = {
+    kind: "alltime",
+    points: [
+      { date: "2026-01-02", value: 100, returnPct: 10, capital: 1000 },
+      { date: "2026-01-03", value: 100, returnPct: 10, capital: 1000 }, // Saturday
+      { date: "2026-01-04", value: 100, returnPct: 10, capital: 1000 }, // Sunday
+      { date: "2026-01-05", value: 210, returnPct: 21, capital: 1000 }, // Monday
+      { date: "2026-01-06", value: 320, returnPct: 32, capital: 1000 }, // Tuesday
+    ],
+  };
+  const entry = { kind: "portfolio", bucket: "", filter: "all", ticker: "Portfolio" };
+  const stockDataset = [{
+    prices: [
+      { time: Date.parse("2026-01-02"), date: "2026-01-02", close: 100 },
+      { time: Date.parse("2026-01-05"), date: "2026-01-05", close: 110 },
+      { time: Date.parse("2026-01-06"), date: "2026-01-06", close: 120 },
+    ],
+  }];
+
+  // MAX with stock ticker drops weekend points and keeps lifetime returnPct.
+  deepStrictEqual(
+    buildPortfolioComparisonPoints(portfolioData, entry, "max", stockDataset, null, 2.5),
+    [
+      { time: Date.parse("2026-01-02"), value: 10 },
+      { time: Date.parse("2026-01-05"), value: 21 },
+      { time: Date.parse("2026-01-06"), value: 32 },
+    ],
+  );
+
+  // Align start rebases portfolio to 0% at the shared start date (basis = capital + base.value = 1100).
+  const aligned = buildPortfolioComparisonPoints(
+    portfolioData,
+    entry,
+    "max",
+    stockDataset,
+    Date.parse("2026-01-05"),
+    2.5,
+  );
+  equal(aligned[0].time, Date.parse("2026-01-05"));
+  equal(aligned[0].value, 0);
+  equal(Math.round(aligned[1].value * 100) / 100, Math.round((110 / 1210) * 10000) / 100);
+
+  // 1D intraday anchors 0% at market open and live dailyPct at latest bar.
+  const intradayTicker = [{
+    prices: [
+      { time: Date.parse("2026-01-06T14:30:00Z"), date: "2026-01-06", close: 100 },
+      { time: Date.parse("2026-01-06T20:00:00Z"), date: "2026-01-06", close: 103 },
+    ],
+  }];
+  deepStrictEqual(
+    buildPortfolioComparisonPoints(portfolioData, entry, "1d", intradayTicker, null, 3.25),
+    [
+      { time: Date.parse("2026-01-06T14:30:00Z"), value: 0 },
+      { time: Date.parse("2026-01-06T20:00:00Z"), value: 3.25 },
+    ],
+  );
+
+  // 5D intraday maps daily rebased portfolio returns to each trading day's closing bar.
+  const fiveDayTicker = [{
+    prices: [
+      { time: Date.parse("2026-01-05T14:30:00Z"), date: "2026-01-05", close: 100 },
+      { time: Date.parse("2026-01-05T20:00:00Z"), date: "2026-01-05", close: 102 },
+      { time: Date.parse("2026-01-06T20:00:00Z"), date: "2026-01-06", close: 105 },
+    ],
+  }];
+  const fiveDay = buildPortfolioComparisonPoints(portfolioData, entry, "5d", fiveDayTicker, null, 3.25);
+  equal(fiveDay.length, 3);
+  equal(fiveDay[0].value, 0);
+  equal(fiveDay[1].time, Date.parse("2026-01-05T20:00:00Z"));
+  equal(Math.round(fiveDay[1].value * 100) / 100, 10);
+  equal(fiveDay[2].time, Date.parse("2026-01-06T20:00:00Z"));
+  equal(Math.round(fiveDay[2].value * 100) / 100, 20);
+
+  // Filtered perf fallback rebases returnPct directly without capital.
+  const perfData = {
+    kind: "perf",
+    points: [
+      { date: "2026-01-02", value: 10, returnPct: 5, capital: null },
+      { date: "2026-01-05", value: 25, returnPct: 12.5, capital: null },
+    ],
+  };
+  deepStrictEqual(
+    buildPortfolioComparisonPoints(perfData, { ...entry, filter: "stocks" }, "1m", stockDataset, null, null),
+    [
+      { time: Date.parse("2026-01-02"), value: 0 },
+      { time: Date.parse("2026-01-05"), value: 7.5 },
+    ],
+  );
+});
+
+Deno.test("intraday ticker chart snaps both buys and sells to the closest bar by price", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/charts.js", import.meta.url));
+  const from = source.indexOf("const barIndexFor = (date) => {");
+  const to = source.indexOf("const eventsByBar =", from);
+  if (from < 0 || to < 0) throw new Error("Missing barIndexForTrade in charts.js");
+  const barIndexForTrade = new Function(
+    "activeBars",
+    "intraday",
+    "currency",
+    `${source.slice(from, to)}\nreturn barIndexForTrade;`,
+  )(
+    [
+      { date: "2026-01-06", close: 100 },
+      { date: "2026-01-06", close: 112 },
+      { date: "2026-01-06", close: 105 },
+    ],
+    true,
+    "USD",
+  );
+  equal(barIndexForTrade({ date: "2026-01-06", side: "buy", price: 100.2, currency: "USD" }), 0);
+  equal(barIndexForTrade({ date: "2026-01-06", side: "sell", price: 111.8, currency: "USD" }), 1);
+});
+
+Deno.test("analyzeTickerTrades computes per-trade outcomes, accumulated realized position, splits, and buckets", () => {
+  const order = (
+    date: string,
+    quantity: number,
+    price: number,
+    transactionKey: string,
+  ): IntegrationOrder => ({
+    integrationId: 1,
+    integrationKind: "ibkr",
+    account: "U1",
+    ticker: "NVDA",
+    currency: "USD",
+    assetCategory: "STK",
+    date: new Date(`${date}T15:00:00Z`),
+    quantity,
+    price,
+    transactionKey,
+  });
+
+  // Partial sale + still-open portion: buy 10 @ 100, sell 4 @ 130, current price 150.
+  const partial = analyzeTickerTrades(
+    [
+      order("2025-01-01", 10, 100, "b1"),
+      order("2025-03-01", -4, 130, "s1"),
+    ],
+    { currency: "USD", rates: new Map([["USD", 1]]), currentUnitValue: 150, through: "2025-04-01" },
+  );
+  equal(partial.trades.length, 2);
+  // Buy outcome = realized on 4 (+120) + unrealized on 6 (+300) = +420 (+42%).
+  equal(partial.trades[0].side, "buy");
+  equal(partial.trades[0].total, 1000);
+  equal(partial.trades[0].pnl, 420);
+  equal(partial.trades[0].returnPct, 42);
+  // Sell outcome = 520 - 400 = +120 (+30%).
+  equal(partial.trades[1].side, "sell");
+  equal(partial.trades[1].total, 520);
+  equal(partial.trades[1].pnl, 120);
+  equal(partial.trades[1].returnPct, 30);
+  equal(partial.realized?.shares, 4);
+  equal(partial.realized?.averageBuyPrice, 100);
+  equal(partial.realized?.averageSellPrice, 130);
+  equal(partial.realized?.cost, 400);
+  equal(partial.realized?.proceeds, 520);
+  equal(partial.realized?.pnl, 120);
+  equal(partial.realized?.returnPct, 30);
+
+  // Split-adjusted fully closed position + excluded bucket lot.
+  const splitClosed = analyzeTickerTrades(
+    [
+      order("2024-01-01", 1, 500, "excluded-buy"),
+      order("2024-01-02", 1, 1000, "selected-buy"),
+      order("2024-06-02", -10, 140, "sell-excluded"),
+      order("2024-06-03", -6, 140, "sell-selected-1"),
+      order("2024-06-04", -4, 150, "sell-selected-2"),
+    ],
+    {
+      currency: "USD",
+      rates: new Map([["USD", 1]]),
+      splits: [{ date: "2024-06-01", ratio: 10 }],
+      transactionBuckets: new Map([["excluded-buy", "Side"]]),
+      currentUnitValue: null,
+      through: "2024-07-01",
+    },
+  );
+  // Excluded buy and its matching sell are omitted; selected buy and two sells remain.
+  deepStrictEqual(splitClosed.trades.map((t) => `${t.date}:${t.side}`), [
+    "2024-01-02:buy",
+    "2024-06-03:sell",
+    "2024-06-04:sell",
+  ]);
+  // Selected buy: 10 post-split shares @ 100 = $1000; sold 6@140 ($840) + 4@150 ($600) = $1440 -> +$440 (+44%).
+  equal(splitClosed.trades[0].pnl, 440);
+  equal(splitClosed.trades[0].returnPct, 44);
+  equal(splitClosed.trades[1].pnl, 240);
+  equal(splitClosed.trades[1].returnPct, 40);
+  equal(splitClosed.trades[2].pnl, 200);
+  equal(splitClosed.trades[2].returnPct, 50);
+  equal(splitClosed.realized?.shares, 10);
+  equal(splitClosed.realized?.cost, 1000);
+  equal(splitClosed.realized?.proceeds, 1440);
+  equal(splitClosed.realized?.pnl, 440);
+  equal(splitClosed.realized?.returnPct, 44);
+});
+
+Deno.test("loadUserTickerContext includes sells and accumulated realized position for closed and partial holdings", async () => {
+  const db = new Database(":memory:");
+  try {
+    ensureSchema(db);
+    ensureWebSchema(db);
+    db.exec("INSERT INTO users(user_id) VALUES (1)");
+    const account = createIntegration({
+      database: db,
+      userId: 1,
+      kind: "ibkr",
+      credentials: { instanceUrl: "tcp://127.0.0.1:4003" },
+    }).data!;
+    const buy: IntegrationOrder = {
+      integrationId: account.id,
+      integrationKind: "ibkr",
+      account: "U1",
+      ticker: "NVDA",
+      currency: "USD",
+      assetCategory: "STK",
+      date: new Date("2025-01-02T15:00:00Z"),
+      quantity: 10,
+      price: 100,
+    };
+    const sell: IntegrationOrder = {
+      integrationId: account.id,
+      integrationKind: "ibkr",
+      account: "U1",
+      ticker: "NVDA",
+      currency: "USD",
+      assetCategory: "STK",
+      date: new Date("2025-02-02T15:00:00Z"),
+      quantity: -10,
+      price: 125,
+    };
+    const view: typeof fetchPortfolioView = (db, id, bucket, options) => fetchPortfolioView(db, id, bucket, options, {
+      portfolio: async () => [],
+      orders: async () => [buy, sell],
+      history: async () => [buy, sell],
+    });
+    const ctx = await loadUserTickerContext(db, 1, "NVDA", {
+      view,
+      request: () => Promise.resolve(Response.json({ rates: {} })),
+      chart: loadAllTimeDataset,
+      rsuQuotes: fetchIntegratedIbkrStockQuotes,
+    });
+    equal(ctx?.position, null);
+    deepStrictEqual(ctx?.trades.map((t) => ({ side: t.side, total: t.total, pnl: t.pnl, returnPct: t.returnPct })), [
+      { side: "buy", total: 1000, pnl: 250, returnPct: 25 },
+      { side: "sell", total: 1250, pnl: 250, returnPct: 25 },
+    ]);
+    equal(ctx?.realized?.shares, 10);
+    equal(ctx?.realized?.cost, 1000);
+    equal(ctx?.realized?.proceeds, 1250);
+    equal(ctx?.realized?.pnl, 250);
+    equal(ctx?.realized?.returnPct, 25);
   } finally {
     db.close();
   }

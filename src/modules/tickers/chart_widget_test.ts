@@ -131,6 +131,13 @@ Deno.test("widget marks actual purchases and only the index endpoint", () => {
   get("iumo").listeners.click();
   // Changing the index can rescale the y axis; purchase dates stay fixed.
   deepStrictEqual(get("plot").children.filter(node => node.attributes.stroke === "#59d6ad" && node.attributes.cx !== undefined).map(node => node.attributes.cx), originalMain);
+
+  dataset.saleDates = [dataset.points[2].date, dataset.points[3].date];
+  const withSales = runWidget(renderChartWidget(dataset, sp500, iumo));
+  const sellCircles = withSales("plot").children.filter(node => node.attributes.stroke === "#fa8991" && node.attributes.cx !== undefined);
+  const sellArcs = withSales("plot").children.filter(node => node.attributes.stroke === "#fa8991" && node.attributes.d !== undefined);
+  equal(sellCircles.length, 1);
+  equal(sellArcs.length, 1);
 });
 
 Deno.test("widget percentage grid uses more than four round labels with faint intermediate lines", () => {
