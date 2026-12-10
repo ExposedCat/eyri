@@ -2544,7 +2544,9 @@
       const finished = recent.finished || now > recent.windowEnd;
       const inside = recent.isToday && !finished && now >= recent.windowStart && now <= recent.windowEnd;
       const moves = recent.sharpMoves || [];
-      const maxAbsPct = Math.max(1, ...moves.map((m) => Math.abs(m.pct)));
+      const scalePct = Math.max(4, ...moves.map((m) => Math.abs(m.pct)));
+      let maxUpH = 0;
+      let maxDownH = 0;
 
       const segs = recent.phases.map((phase) => {
         const active = !finished && now >= phase.start && now < phase.end;
@@ -2563,20 +2565,29 @@
 
       const spikesHtml = moves.map((move, idx) => {
         const left = pctOf(move.time);
-        const height = Math.round(12 + (Math.abs(move.pct) / maxAbsPct) * 14);
+        const ratio = Math.min(1, Math.abs(move.pct) / scalePct);
+        const height = Math.round(3 + ratio * 41);
+        const width = (1.5 + ratio * 1.5).toFixed(1);
+        const dot = (5 + ratio * 4).toFixed(1);
+        const alpha = (0.72 + ratio * 0.28).toFixed(2);
+        if (move.direction === "up") maxUpH = Math.max(maxUpH, height);
+        else maxDownH = Math.max(maxDownH, height);
         const edgeCls = left < 7 ? "edge-left" : left > 93 ? "edge-right" : "";
         const timeStr = formatClock(move.time, LOCAL_TZ);
         const valText = formatCompactMovePct(move.pct);
         const aria = `${timeStr} ${formatSignedPct(move.pct)} (${formatPrice(move.fromPrice)} to ${formatPrice(move.toPrice)})`;
         return `
-          <button type="button" class="sharp-spike ${move.direction} ${edgeCls}" data-move-idx="${idx}" style="left:${left.toFixed(2)}%;--spike-h:${height}px" aria-label="${escapeHtml(aria)}">
+          <button type="button" class="sharp-spike ${move.direction} ${edgeCls}" data-move-idx="${idx}" style="left:${left.toFixed(2)}%;--spike-h:${height}px;--spike-w:${width}px;--spike-dot:${dot}px;--spike-alpha:${alpha}" aria-label="${escapeHtml(aria)}">
             <span class="sharp-spike-val">${escapeHtml(valText)}</span>
           </button>`;
       }).join("");
 
+      const upPad = maxUpH > 0 ? maxUpH + 26 : 14;
+      const downPad = maxDownH > 0 ? maxDownH + 26 : 12;
+
       sections.push(`
         <div class="reporting-timeline">
-          <div class="reporting-track-wrap ${moves.length ? "has-moves" : ""}">
+          <div class="reporting-track-wrap ${moves.length ? "has-moves" : ""}" style="--up-pad:${upPad}px;--down-pad:${downPad}px">
             <div id="reporting-sharp-tooltip" class="sharp-tooltip hidden"></div>
             <div class="ribbon-track">
               ${segs}

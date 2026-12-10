@@ -990,7 +990,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .reporting-body { display: flex; flex-direction: column; gap: 20px; }
 .reporting-timeline { display: flex; flex-direction: column; gap: 12px; }
 .reporting-track-wrap { position: relative; padding: 14px 0 8px; }
-.reporting-track-wrap.has-moves { padding: 48px 0 46px; }
+.reporting-track-wrap.has-moves { padding: var(--up-pad, 36px) 0 var(--down-pad, 36px); }
 .reporting-track-wrap .ribbon-track { margin-bottom: 0; }
 .ribbon-seg.rep-release { background: var(--amber); opacity: 0.55; }
 .ribbon-seg.rep-call { background: var(--accent); opacity: 0.65; }
@@ -1024,8 +1024,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   content: "";
   position: absolute;
   left: 50%;
-  width: 2px;
-  height: var(--spike-h, 16px);
+  width: var(--spike-w, 2px);
+  height: var(--spike-h, 12px);
   border-radius: 999px;
   transform: translateX(-50%);
 }
@@ -1033,17 +1033,17 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   content: "";
   position: absolute;
   left: 50%;
-  width: 7px;
-  height: 7px;
+  width: var(--spike-dot, 6px);
+  height: var(--spike-dot, 6px);
   border-radius: 50%;
   border: 1.5px solid var(--bg-rail);
   transform: translateX(-50%);
   transition: transform 0.14s;
 }
 .sharp-spike.up::before { bottom: calc(50% + 4px); background: var(--green); }
-.sharp-spike.up::after { bottom: calc(50% + 4px + var(--spike-h, 16px) - 3px); background: var(--green); }
+.sharp-spike.up::after { bottom: calc(50% + 4px + var(--spike-h, 12px) - var(--spike-dot, 6px) / 2); background: var(--green); }
 .sharp-spike.down::before { top: calc(50% + 4px); background: var(--red); }
-.sharp-spike.down::after { top: calc(50% + 4px + var(--spike-h, 16px) - 3px); background: var(--red); }
+.sharp-spike.down::after { top: calc(50% + 4px + var(--spike-h, 12px) - var(--spike-dot, 6px) / 2); background: var(--red); }
 .sharp-spike-val {
   position: absolute;
   left: 50%;
@@ -1054,14 +1054,15 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   font-variant-numeric: tabular-nums;
   line-height: 1;
   white-space: nowrap;
+  opacity: var(--spike-alpha, 1);
   pointer-events: none;
 }
 .sharp-spike.up .sharp-spike-val {
-  bottom: calc(50% + 10px + var(--spike-h, 16px));
+  bottom: calc(50% + 9px + var(--spike-h, 12px) + var(--spike-dot, 6px) / 2);
   color: var(--green);
 }
 .sharp-spike.down .sharp-spike-val {
-  top: calc(50% + 10px + var(--spike-h, 16px));
+  top: calc(50% + 9px + var(--spike-h, 12px) + var(--spike-dot, 6px) / 2);
   color: var(--red);
 }
 .sharp-spike.edge-left .sharp-spike-val { left: 4px; transform: none; }
