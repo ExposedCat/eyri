@@ -1012,7 +1012,7 @@ export async function renderAllTimeChart(
     throw new UserFacingError("Saved chart uses the old contribution rule. Run /chart again.",
       { detail: "This chart uses an older return calculation. Create a new chart with /chart." });
   }
-  const key = await hash({ version: 24, datasets });
+  const key = await hash({ version: 25, datasets });
   const stored = db.prepare(
     "SELECT png FROM alltime_render_cache WHERE cache_key = ?",
   ).get(key) as { png: Uint8Array } | undefined;

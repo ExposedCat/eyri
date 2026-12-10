@@ -418,12 +418,12 @@ window.EyriCharts = (() => {
             ctx.beginPath();
             ctx.arc(x, y, 3.8, Math.PI / 2, Math.PI * 1.5);
             ctx.stroke();
-            ctx.strokeStyle = colors.red;
+            ctx.strokeStyle = colors.text;
             ctx.beginPath();
             ctx.arc(x, y, 3.8, -Math.PI / 2, Math.PI / 2);
             ctx.stroke();
           } else {
-            ctx.strokeStyle = isBuy ? colors.amber : colors.red;
+            ctx.strokeStyle = isBuy ? colors.amber : colors.text;
             ctx.stroke();
           }
         }
@@ -553,6 +553,8 @@ window.EyriCharts = (() => {
       showTrades = true,
       dividends = [],
       splits = [],
+      earnings = [],
+      recentReporting = null,
       trades = [],
       currency,
       timezone = "America/New_York",
@@ -606,6 +608,7 @@ window.EyriCharts = (() => {
     const tradesByBar = showTrades ? eventsByBar(trades, barIndexForTrade) : new Map();
     const dividendsByBar = eventsByBar(dividends);
     const splitsByBar = eventsByBar(splits);
+    const earningsByBar = eventsByBar(earnings);
 
     const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone: timezone, hour: "2-digit", minute: "2-digit" });
     const dayFormat = new Intl.DateTimeFormat("en-US", { timeZone: timezone, weekday: "short" });
@@ -679,6 +682,53 @@ window.EyriCharts = (() => {
           }
         }
         flushBand(activeBars.length - 1);
+      }
+
+      if (intraday && recentReporting && activeBars.length > 1) {
+        const firstT = activeBars[0].time;
+        const lastT = activeBars[activeBars.length - 1].time;
+        const xForTime = (targetMs) => {
+          if (targetMs < firstT || targetMs > lastT) return null;
+          let lo = 0;
+          let hi = activeBars.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (activeBars[mid].time < targetMs) lo = mid + 1;
+            else hi = mid;
+          }
+          if (lo === 0) return xFor(0);
+          const t0 = activeBars[lo - 1].time;
+          const t1 = activeBars[lo].time;
+          const frac = t1 > t0 ? (targetMs - t0) / (t1 - t0) : 0;
+          return xFor(lo - 1 + Math.max(0, Math.min(1, frac)));
+        };
+        const markers = [
+          recentReporting.expectedReleaseAt
+            ? { time: recentReporting.expectedReleaseAt, label: recentReporting.released ? "Released" : "Release", color: colors.amber }
+            : null,
+          recentReporting.callStartAt
+            ? { time: recentReporting.callStartAt, label: "Call", color: colors.accent }
+            : null,
+        ].filter(Boolean);
+        let prevLabelX = -Infinity;
+        for (const marker of markers) {
+          const mx = xForTime(marker.time);
+          if (mx === null) continue;
+          ctx.save();
+          ctx.strokeStyle = marker.color;
+          ctx.globalAlpha = 0.55;
+          ctx.setLineDash([4, 4]);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(crisp(mx), pad.top);
+          ctx.lineTo(crisp(mx), plotBottom);
+          ctx.stroke();
+          ctx.restore();
+          if (mx - prevLabelX > 48) {
+            drawCallout(ctx, mx, pad.top + 10, marker.label, marker.color, colors, "center", pad.left + plotW);
+            prevLabelX = mx;
+          }
+        }
       }
 
       const ticks = niceTicks(minP, maxP, 4);
@@ -807,39 +857,65 @@ window.EyriCharts = (() => {
             ctx.stroke();
             drawCallout(ctx, xFor(index), y - 15, isSplit ? list[0].label : "Div", color, colors, "center", pad.left + plotW);
           }
+
+          let lastEarnLabelX = -Infinity;
+          for (const [index, list] of [...earningsByBar].sort(([a], [b]) => a - b)) {
+            const report = list[0];
+            const x = xFor(index);
+            const y = yFor(activeBars[index].close);
+            const color = typeof report.epsSurprisePct === "number"
+              ? (report.epsSurprisePct > 0.01 ? colors.green : report.epsSurprisePct < -0.01 ? colors.red : colors.accent)
+              : colors.accent;
+            const r = 5;
+            ctx.save();
+            ctx.fillStyle = color;
+            ctx.strokeStyle = colors.bg;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(x, y - r);
+            ctx.lineTo(x + r, y);
+            ctx.lineTo(x, y + r);
+            ctx.lineTo(x - r, y);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+            if (x - lastEarnLabelX > 42 && !dividendsByBar.has(index) && !splitsByBar.has(index)) {
+              const tag = report.fiscalQuarter ? `Q${report.fiscalQuarter}` : "E";
+              drawCallout(ctx, x, y + 16, tag, color, colors, "center", pad.left + plotW);
+              lastEarnLabelX = x;
+            }
+          }
         }
       }
 
       if (tradesByBar.size) {
+        ctx.save();
         for (const [i, list] of tradesByBar) {
           const hasBuy = list.some((t) => t.side === "buy");
           const hasSell = list.some((t) => t.side === "sell");
           const x = xFor(i);
           const y = yFor(activeBars[i].close);
-          ctx.strokeStyle = colors.bg;
-          ctx.lineWidth = 2.2;
+          ctx.fillStyle = colors.bg;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(x, y, 4.6, 0, Math.PI * 2);
+          ctx.fill();
           if (hasBuy && hasSell) {
-            ctx.fillStyle = colors.amber;
+            ctx.strokeStyle = colors.amber;
             ctx.beginPath();
-            ctx.arc(x, y, 5.6, Math.PI / 2, Math.PI * 1.5);
-            ctx.closePath();
-            ctx.fill();
-            ctx.fillStyle = colors.red;
+            ctx.arc(x, y, 4.6, Math.PI / 2, Math.PI * 1.5);
+            ctx.stroke();
+            ctx.strokeStyle = colors.text;
             ctx.beginPath();
-            ctx.arc(x, y, 5.6, -Math.PI / 2, Math.PI / 2);
-            ctx.closePath();
-            ctx.fill();
-            ctx.beginPath();
-            ctx.arc(x, y, 5.6, 0, Math.PI * 2);
+            ctx.arc(x, y, 4.6, -Math.PI / 2, Math.PI / 2);
             ctx.stroke();
           } else {
-            ctx.fillStyle = hasBuy ? colors.amber : colors.red;
-            ctx.beginPath();
-            ctx.arc(x, y, 5.6, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.strokeStyle = hasBuy ? colors.amber : colors.text;
             ctx.stroke();
           }
         }
+        ctx.restore();
       }
 
       // Drag selection: price change between two bars
@@ -909,6 +985,7 @@ window.EyriCharts = (() => {
             height,
             dividend: dividendsByBar.get(idx)?.[0] ?? null,
             split: splitsByBar.get(idx)?.[0] ?? null,
+            earning: earningsByBar.get(idx)?.[0] ?? null,
             trades: tradesByBar.get(idx) ?? [],
           });
         }

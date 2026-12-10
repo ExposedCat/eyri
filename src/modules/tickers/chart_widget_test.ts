@@ -134,8 +134,8 @@ Deno.test("widget marks actual purchases and only the index endpoint", () => {
 
   dataset.saleDates = [dataset.points[2].date, dataset.points[3].date];
   const withSales = runWidget(renderChartWidget(dataset, sp500, iumo));
-  const sellCircles = withSales("plot").children.filter(node => node.attributes.stroke === "#fa8991" && node.attributes.cx !== undefined);
-  const sellArcs = withSales("plot").children.filter(node => node.attributes.stroke === "#fa8991" && node.attributes.d !== undefined);
+  const sellCircles = withSales("plot").children.filter(node => node.attributes.stroke === "#f3f6f9" && node.attributes.cx !== undefined);
+  const sellArcs = withSales("plot").children.filter(node => node.attributes.stroke === "#f3f6f9" && node.attributes.d !== undefined);
   equal(sellCircles.length, 1);
   equal(sellArcs.length, 1);
 });

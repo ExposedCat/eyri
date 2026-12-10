@@ -27,6 +27,11 @@ import {
   type WebSessionUser,
 } from "./auth.ts";
 import {
+  detectSharpPriceMoves,
+  fetchIntraday5dBars,
+  fetchTickerEarnings,
+} from "./earnings.ts";
+import {
   fetchTickerChart,
   fetchTickerHoldings,
   fetchTickerSnapshots,
@@ -521,6 +526,52 @@ export function createWebHttpHandler(
         const tickerHoldingsMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/holdings$/);
         if (method === "GET" && tickerHoldingsMatch) {
           return jsonResponse(await fetchTickerHoldings(decodeURIComponent(tickerHoldingsMatch[1]), fetcher, now()));
+        }
+
+        const tickerEarningsMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/earnings$/);
+        if (method === "GET" && tickerEarningsMatch) {
+          const symbol = sanitizeSymbol(decodeURIComponent(tickerEarningsMatch[1]));
+          if (!symbol) {
+            return jsonResponse({ error: "Invalid ticker symbol." }, { status: 400 });
+          }
+          if (symbol.startsWith("CONID:") || isWarrantSymbol(symbol)) {
+            return jsonResponse({
+              symbol,
+              timezone: "America/New_York",
+              sources: [],
+              recent: null,
+              next: null,
+              upcoming: [],
+              history: [],
+            });
+          }
+          const chart1d = await fetchTickerChart(symbol, "1d", fetcher, now()).catch(() => null);
+          const exchange = chart1d?.exchange || url.searchParams.get("exchange") || undefined;
+          const timezone = chart1d?.timezone || url.searchParams.get("tz") || "America/New_York";
+          const earnings = await fetchTickerEarnings(symbol, {
+            exchange,
+            timezone,
+            schedule: chart1d?.marketStatus.schedule ?? null,
+            request: fetcher,
+            nowMs: now(),
+          });
+          if (earnings.recent) {
+            const bars = earnings.recent.isToday
+              ? (chart1d?.bars ?? [])
+              : await fetchIntraday5dBars(symbol, fetcher, now());
+            if (bars.length) {
+              const sharpMoves = detectSharpPriceMoves(
+                bars,
+                earnings.recent.windowStart,
+                earnings.recent.windowEnd,
+              );
+              return jsonResponse({
+                ...earnings,
+                recent: { ...earnings.recent, sharpMoves },
+              });
+            }
+          }
+          return jsonResponse(earnings);
         }
 
         const tickerContextMatch = pathname.match(/^\/api\/ticker\/([^/]+)\/context$/);

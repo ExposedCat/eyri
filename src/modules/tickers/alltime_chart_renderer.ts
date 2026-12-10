@@ -238,12 +238,12 @@ export function renderAllTimeDatasets(
                 ctx.beginPath();
                 ctx.arc(points[index].x, points[index].y, 9, Math.PI / 2, Math.PI * 1.5);
                 ctx.stroke();
-                ctx.strokeStyle = colors.red;
+                ctx.strokeStyle = colors.foreground;
                 ctx.beginPath();
                 ctx.arc(points[index].x, points[index].y, 9, -Math.PI / 2, Math.PI / 2);
                 ctx.stroke();
               } else {
-                ctx.strokeStyle = isBuy ? buyColor : colors.red;
+                ctx.strokeStyle = isBuy ? buyColor : colors.foreground;
                 ctx.stroke();
               }
             }

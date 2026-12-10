@@ -69,6 +69,7 @@
     overviewCache: new Map(),
     tickerCache: new Map(),
     contextCache: new Map(),
+    earningsCache: new Map(),
     comparisonPortfolioCache: new Map(),
     personalChartHandle: null,
     heatmapHandle: null,
@@ -83,6 +84,9 @@
     tickerContext: null,
     tickerContextSymbol: null,
     tickerHoldings: null,
+    tickerEarnings: null,
+    tickerEarningsSymbol: null,
+    tickerEarningsExpanded: false,
     tickerChartHandle: null,
     comparison: new Map(),
     comparisonName: "",
@@ -475,6 +479,9 @@
     state.overview = null;
     state.personalData = null;
     state.tickerData = null;
+    state.tickerEarnings = null;
+    state.tickerEarningsSymbol = null;
+    state.earningsCache.clear();
     state.comparison.clear();
     state.comparisonPortfolioCache.clear();
     state.comparisonName = "";
@@ -766,7 +773,12 @@
   function refreshMarket() {
     if (!canRefresh()) return;
     refreshSnapshots();
-    if (state.mainView === "ticker") loadTickerView(state.activeSymbol, { silent: true });
+    if (state.mainView === "ticker") {
+      loadTickerView(state.activeSymbol, { silent: true });
+      if (state.tickerData && state.tickerEarnings?.recent?.isToday) {
+        loadTickerEarnings(state.tickerData, { silent: true });
+      }
+    }
     if (state.mainView === "comparison") loadComparisonView({ silent: true });
   }
 
@@ -1684,7 +1696,7 @@
         const point = info.point;
         const tradeBadges = [
           info.isBuyDate ? '<span style="color:var(--amber)">Buy day</span>' : "",
-          info.isSellDate ? '<span style="color:var(--red)">Sell day</span>' : "",
+          info.isSellDate ? '<span style="color:var(--text)">Sell day</span>' : "",
         ].filter(Boolean).join(" · ");
         const rows = [
           `<div class="tt-date"><span>${escapeHtml(point.date)}</span>${tradeBadges ? `<span>${tradeBadges}</span>` : ""}</div>`,
@@ -1951,7 +1963,11 @@
     $("market-state-next").textContent = "";
     $("market-schedule-body").innerHTML = skeletonRows(1);
     $("ticker-range-52w").classList.add("hidden");
+    $("ticker-reporting-card").classList.add("hidden");
     $("ticker-holdings-card").classList.add("hidden");
+    state.tickerEarnings = null;
+    state.tickerEarningsSymbol = null;
+    state.tickerEarningsExpanded = false;
   }
 
   const pendingTickerCharts = new Map();
@@ -2063,9 +2079,12 @@
     $("ticker-chart-empty").innerHTML = emptyView("Chart unavailable", message);
     $("ticker-chart-empty").classList.remove("hidden");
     $("ticker-range-52w").classList.add("hidden");
+    $("ticker-reporting-card").classList.add("hidden");
     $("ticker-position-card").classList.add("hidden");
     $("ticker-realized-card").classList.add("hidden");
     $("ticker-holdings-card").classList.add("hidden");
+    state.tickerEarnings = null;
+    state.tickerEarningsSymbol = null;
   }
 
   function renderMarketStatus(ms) {
@@ -2137,6 +2156,7 @@
       ? `${verb} ${formatCountdown(ms.nextTransitionAt - now)}`
       : "";
     $("market-state-next").textContent = upcoming ? formatLocalTime(ms.nextTransitionAt) : "";
+    updateReportingCountdown();
   }
 
   function renderSessionRibbon(ms) {
@@ -2192,6 +2212,13 @@
     renderNoticeLines($("ticker-alert"), chart.warning ? [chart.warning] : [], "warn");
     const ctx = state.tickerContext;
     const symbolKey = chart.symbol.toUpperCase();
+    if (state.tickerEarningsSymbol !== symbolKey) {
+      const cachedEarnings = state.earningsCache.get(symbolKey);
+      if (cachedEarnings) {
+        state.tickerEarningsSymbol = symbolKey;
+        state.tickerEarnings = cachedEarnings.data;
+      }
+    }
     $("ticker-view").classList.remove("unavailable");
     const requested = (state.activeSymbol || chart.symbol).toUpperCase();
     const derivative = DERIVATIVE_TYPES.has(chart.instrumentType.toUpperCase()) || /^(CONID|VONTOBEL|MORGAN_STANLEY):/.test(requested);
@@ -2252,6 +2279,8 @@
         showTrades: state.tickerShowTrades,
         dividends: chart.dividends || [],
         splits: chart.splits || [],
+        earnings: state.tickerEarningsSymbol === chart.symbol.toUpperCase() ? (state.tickerEarnings?.history || []) : [],
+        recentReporting: state.tickerEarningsSymbol === chart.symbol.toUpperCase() ? (state.tickerEarnings?.recent || null) : null,
         trades: ctx?.trades || [],
         currency: chart.currency,
         timezone: LOCAL_TZ,
@@ -2281,9 +2310,22 @@
           if (bar.volume !== null) lines.push(`<div class="tt-row"><span>Volume</span><strong>${formatVolume(bar.volume)}</strong></div>`);
           if (info.dividend) lines.push(`<div class="tt-row"><span style="color:var(--accent)">Dividend</span><strong>${formatPrice(info.dividend.amount)}</strong></div>`);
           if (info.split) lines.push(`<div class="tt-row"><span style="color:var(--indigo)">Split</span><strong>${escapeHtml(info.split.label)}</strong></div>`);
+          if (info.earning) {
+            const rep = info.earning;
+            const epsSurp = isNumber(rep.epsSurprisePct) ? ` <span class="${signClass(rep.epsSurprisePct)}">${formatSignedPct(rep.epsSurprisePct)}</span>` : "";
+            lines.push(`<div class="tt-row"><span style="color:var(--amber)">Earnings</span><strong>${escapeHtml(rep.quarter)}</strong></div>`);
+            if (isNumber(rep.epsActual)) {
+              const estPart = isNumber(rep.epsEstimate) ? ` / ${formatEps(rep.epsEstimate)}` : "";
+              lines.push(`<div class="tt-row"><span>EPS</span><strong>${formatEps(rep.epsActual)}${estPart}${epsSurp}</strong></div>`);
+            }
+            if (isNumber(rep.revenueActual)) {
+              const revSurp = isNumber(rep.revenueSurprisePct) ? ` <span class="${signClass(rep.revenueSurprisePct)}">${formatSignedPct(rep.revenueSurprisePct)}</span>` : "";
+              lines.push(`<div class="tt-row"><span>Revenue</span><strong>${escapeHtml(formatCompactMoney(rep.revenueActual, rep.currency || chart.currency))}${revSurp}</strong></div>`);
+            }
+          }
           const tradeCurrency = ctx?.currency ?? state.currency;
           for (const trade of summarizeBarTrades(info.trades, tradeCurrency)) {
-            const color = trade.side === "sell" ? "var(--red)" : "var(--amber)";
+            const color = trade.side === "sell" ? "var(--text)" : "var(--amber)";
             const outcome = isNumber(trade.pnl)
               ? ` <span class="${signClass(trade.pnl)}">${escapeHtml(formatSignedMoney(trade.pnl, tradeCurrency))}${isNumber(trade.returnPct) ? ` (${escapeHtml(formatSignedPct(trade.returnPct))})` : ""}</span>`
               : "";
@@ -2314,6 +2356,7 @@
     }
 
     renderPositionCard();
+    loadTickerEarnings(chart);
     renderTickerHoldings(chart);
   }
 
@@ -2359,6 +2402,364 @@
       const returnPct = entry.cost > 0 ? (entry.pnl / entry.cost) * 100 : entry.pnl === 0 ? 0 : null;
       return { side: entry.side, value, pnl: entry.pnl, returnPct };
     });
+  }
+
+  const REPORTING_TIMING_LABEL = { bmo: "Before open", amc: "After close", dmh: "During market" };
+
+  function formatEps(value) {
+    return isNumber(value) ? value.toFixed(2) : "—";
+  }
+
+  function formatSignedEpsDiff(diff) {
+    if (!isNumber(diff)) return "";
+    const rounded = roundCents(diff);
+    if (rounded === 0) return "";
+    return `${rounded > 0 ? "+" : "-"}${Math.abs(rounded).toFixed(2)}`;
+  }
+
+  function formatCompactRevenue(value, currency = state.currency) {
+    if (!isNumber(value)) return "—";
+    try {
+      return new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: currency === "GBX" ? "GBP" : (currency || "USD"),
+        notation: "compact",
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(value);
+    } catch {
+      return formatVolume(value);
+    }
+  }
+
+  function formatSignedRevenueDiff(diff, currency = state.currency) {
+    if (!isNumber(diff) || Math.abs(diff) < 1) return "";
+    const sign = diff > 0 ? "+" : "-";
+    try {
+      const formatted = new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: currency === "GBX" ? "GBP" : (currency || "USD"),
+        notation: "compact",
+        maximumFractionDigits: 1,
+      }).format(Math.abs(diff));
+      return `${sign}${formatted}`;
+    } catch {
+      return `${sign}${formatVolume(Math.abs(diff))}`;
+    }
+  }
+
+  function formatCompactMovePct(pct) {
+    if (!isNumber(pct)) return "";
+    const abs = Math.abs(pct);
+    const digits = abs >= 10 ? 1 : 1;
+    return `${pct > 0 ? "+" : pct < 0 ? "-" : ""}${abs.toFixed(digits)}%`;
+  }
+
+  function formatReportingDate(isoDate) {
+    const date = new Date(`${isoDate}T00:00:00`);
+    if (Number.isNaN(date.getTime())) return isoDate;
+    const sameYear = date.getFullYear() === new Date().getFullYear();
+    return date.toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      ...(sameYear ? {} : { year: "numeric" }),
+    });
+  }
+
+  function daysUntilReporting(isoDate, timezone) {
+    let todayIso;
+    try {
+      todayIso = new Intl.DateTimeFormat("en-CA", {
+        timeZone: timezone || LOCAL_TZ,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date());
+    } catch {
+      todayIso = new Date().toISOString().slice(0, 10);
+    }
+    const diff = Math.round(daysBetween(todayIso, isoDate));
+    if (!Number.isFinite(diff)) return "";
+    if (diff === 0) return "Today";
+    if (diff === 1) return "Tomorrow";
+    if (diff > 1) return `in ${diff}d`;
+    return "";
+  }
+
+  function phaseForTime(phases, unixMs) {
+    return phases.find((p) => unixMs >= p.start && unixMs <= p.end) ?? phases[0] ?? null;
+  }
+
+  function updateReportingCountdown() {
+    const recent = state.tickerEarnings?.recent;
+    if (!recent || state.mainView !== "ticker") return;
+    const now = Date.now();
+    const meta = $("reporting-meta");
+    if (meta) {
+      if (!recent.isToday || now > recent.windowEnd) {
+        meta.textContent = formatReportingDate(recent.report.date);
+      } else {
+        const activePhase = recent.phases.find((p) => now >= p.start && now < p.end);
+        meta.textContent = activePhase
+          ? `${activePhase.label} · ${formatCountdown(activePhase.end - now)}`
+          : now < recent.windowStart
+          ? `in ${formatCountdown((recent.expectedReleaseAt && recent.expectedReleaseAt > now ? recent.expectedReleaseAt : recent.windowStart) - now)}`
+          : formatReportingDate(recent.report.date);
+      }
+    }
+
+    const dot = $("reporting-now-dot");
+    if (dot) {
+      const total = Math.max(1, recent.windowEnd - recent.windowStart);
+      const inside = recent.isToday && now >= recent.windowStart && now <= recent.windowEnd;
+      dot.classList.toggle("hidden", !inside);
+      if (inside) {
+        dot.style.left = `${(((now - recent.windowStart) / total) * 100).toFixed(2)}%`;
+      }
+    }
+  }
+
+  function renderReportingCard() {
+    const card = $("ticker-reporting-card");
+    const data = state.tickerEarnings;
+    if (!data || (!data.recent && !data.upcoming?.length && !data.history?.length)) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+
+    const chartCurrency = state.tickerData?.currency || "USD";
+    const meta = $("reporting-meta");
+    if (!data.recent) {
+      meta.textContent = data.next ? daysUntilReporting(data.next.date, data.timezone) : "";
+    }
+
+    const sections = [];
+
+    if (data.recent) {
+      const recent = data.recent;
+      const total = Math.max(1, recent.windowEnd - recent.windowStart);
+      const pctOf = (ms) => Math.max(0, Math.min(100, ((ms - recent.windowStart) / total) * 100));
+      const now = Date.now();
+      const finished = recent.finished || now > recent.windowEnd;
+      const inside = recent.isToday && !finished && now >= recent.windowStart && now <= recent.windowEnd;
+      const moves = recent.sharpMoves || [];
+      const maxAbsPct = Math.max(1, ...moves.map((m) => Math.abs(m.pct)));
+
+      const segs = recent.phases.map((phase) => {
+        const active = !finished && now >= phase.start && now < phase.end;
+        const done = finished || now >= phase.end;
+        const width = (((phase.end - phase.start) / total) * 100).toFixed(2);
+        const title = `${phase.label} · ${formatClock(phase.start, LOCAL_TZ)} – ${formatClock(phase.end, LOCAL_TZ)}`;
+        return `<div class="ribbon-seg rep-${phase.key} ${active ? "active" : done ? "done" : ""}" style="width:${width}%" title="${escapeHtml(title)}"></div>`;
+      }).join("");
+
+      let pinHtml = "";
+      if (recent.expectedReleaseAt && recent.expectedReleaseAt >= recent.windowStart && recent.expectedReleaseAt <= recent.windowEnd) {
+        const pinPct = pctOf(recent.expectedReleaseAt);
+        const pinClock = `${recent.releaseIsEstimatedTime ? "~" : ""}${formatClock(recent.expectedReleaseAt, LOCAL_TZ)}`;
+        pinHtml = `<span class="reporting-pin" style="left:${pinPct.toFixed(2)}%" title="${escapeHtml(pinClock)}"></span>`;
+      }
+
+      const spikesHtml = moves.map((move, idx) => {
+        const left = pctOf(move.time);
+        const height = Math.round(12 + (Math.abs(move.pct) / maxAbsPct) * 14);
+        const edgeCls = left < 7 ? "edge-left" : left > 93 ? "edge-right" : "";
+        const timeStr = formatClock(move.time, LOCAL_TZ);
+        const valText = formatCompactMovePct(move.pct);
+        const aria = `${timeStr} ${formatSignedPct(move.pct)} (${formatPrice(move.fromPrice)} to ${formatPrice(move.toPrice)})`;
+        return `
+          <button type="button" class="sharp-spike ${move.direction} ${edgeCls}" data-move-idx="${idx}" style="left:${left.toFixed(2)}%;--spike-h:${height}px" aria-label="${escapeHtml(aria)}">
+            <span class="sharp-spike-val">${escapeHtml(valText)}</span>
+          </button>`;
+      }).join("");
+
+      sections.push(`
+        <div class="reporting-timeline">
+          <div class="reporting-track-wrap ${moves.length ? "has-moves" : ""}">
+            <div id="reporting-sharp-tooltip" class="sharp-tooltip hidden"></div>
+            <div class="ribbon-track">
+              ${segs}
+              ${pinHtml}
+              ${spikesHtml}
+              <span id="reporting-now-dot" class="ribbon-now ${inside ? "" : "hidden"}" style="left:${pctOf(now).toFixed(2)}%"></span>
+            </div>
+          </div>
+        </div>`);
+    }
+
+    const upcoming = (data.upcoming || []).slice(0, 2);
+    const history = data.history || [];
+    const visibleHistory = state.tickerEarningsExpanded ? history : history.slice(0, 4);
+
+    if (upcoming.length || visibleHistory.length) {
+      const renderUpcomingRow = (item, isLastUpcoming) => {
+        const ccy = item.currency || chartCurrency;
+        const dateBase = item.dateEnd && item.dateEnd !== item.date
+          ? `${formatReportingDate(item.date)} – ${formatReportingDate(item.dateEnd)}`
+          : formatReportingDate(item.date);
+        const dateLabel = item.status === "estimated" ? `~${dateBase}` : dateBase;
+        const sub = joinParts(
+          item.timing ? REPORTING_TIMING_LABEL[item.timing] : null,
+          item.callAt ? formatClock(item.callAt, LOCAL_TZ) : null,
+          daysUntilReporting(item.date, data.timezone),
+        );
+        return `
+          <tr class="is-upcoming ${isLastUpcoming && visibleHistory.length ? "upcoming-divider" : ""}">
+            <td><strong>${escapeHtml(item.quarter)}</strong></td>
+            <td>${escapeHtml(dateLabel)}${sub ? `<span class="cell-sub">${escapeHtml(sub)}</span>` : ""}</td>
+            <td class="num">${isNumber(item.epsEstimate) ? escapeHtml(formatEps(item.epsEstimate)) : "—"}</td>
+            <td class="num hide-sm">${isNumber(item.revenueEstimate) ? escapeHtml(formatCompactRevenue(item.revenueEstimate, ccy)) : "—"}</td>
+          </tr>`;
+      };
+
+      const renderHistoryRow = (item) => {
+        const ccy = item.currency || chartCurrency;
+        const timeSub = joinParts(
+          item.timing ? REPORTING_TIMING_LABEL[item.timing] : null,
+          item.releaseAt ? formatClock(item.releaseAt, LOCAL_TZ) : item.callAt ? formatClock(item.callAt, LOCAL_TZ) : null,
+        );
+        const epsDiff = isNumber(item.epsActual) && isNumber(item.epsEstimate) ? item.epsActual - item.epsEstimate : null;
+        const epsTone = signClass(item.epsSurprisePct ?? epsDiff);
+        const epsDelta = [formatSignedEpsDiff(epsDiff), isNumber(item.epsSurprisePct) ? formatSignedPct(item.epsSurprisePct) : ""].filter(Boolean).join(" · ");
+        const epsTitle = isNumber(item.epsEstimate) ? ` title="Estimate ${escapeHtml(formatEps(item.epsEstimate))}"` : "";
+        const epsCell = isNumber(item.epsActual)
+          ? `<strong class="${epsTone}">${escapeHtml(formatEps(item.epsActual))}</strong>${epsDelta ? `<span class="cell-sub ${epsTone}">${escapeHtml(epsDelta)}</span>` : ""}`
+          : "—";
+
+        const revDiff = isNumber(item.revenueActual) && isNumber(item.revenueEstimate) ? item.revenueActual - item.revenueEstimate : null;
+        const revTone = signClass(item.revenueSurprisePct ?? revDiff);
+        const revDelta = [formatSignedRevenueDiff(revDiff, ccy), isNumber(item.revenueSurprisePct) ? formatSignedPct(item.revenueSurprisePct) : ""].filter(Boolean).join(" · ");
+        const revTitle = isNumber(item.revenueEstimate) ? ` title="Estimate ${escapeHtml(formatCompactRevenue(item.revenueEstimate, ccy))}"` : "";
+        const revCell = isNumber(item.revenueActual)
+          ? `<strong class="${revTone}">${escapeHtml(formatCompactRevenue(item.revenueActual, ccy))}</strong>${revDelta ? `<span class="cell-sub ${revTone}">${escapeHtml(revDelta)}</span>` : ""}`
+          : "—";
+
+        return `
+          <tr>
+            <td><strong>${escapeHtml(item.quarter)}</strong></td>
+            <td>${escapeHtml(formatReportingDate(item.date))}${timeSub ? `<span class="cell-sub">${escapeHtml(timeSub)}</span>` : ""}</td>
+            <td class="num"${epsTitle}>${epsCell}</td>
+            <td class="num hide-sm"${revTitle}>${revCell}</td>
+          </tr>`;
+      };
+
+      const rowsHtml = [
+        ...upcoming.map((item, idx) => renderUpcomingRow(item, idx === upcoming.length - 1)),
+        ...visibleHistory.map(renderHistoryRow),
+      ].join("");
+
+      const toggleBtn = history.length > 4
+        ? `<button type="button" class="r-btn reporting-history-toggle" id="reporting-history-toggle">${state.tickerEarningsExpanded ? "Show less" : `Show all (${history.length})`}</button>`
+        : "";
+
+      sections.push(`
+        <div class="reporting-table-wrap">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Quarter</th><th>Date</th><th class="num">EPS</th><th class="num hide-sm">Revenue</th></tr></thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+          ${toggleBtn}
+        </div>`);
+    }
+
+    const body = $("reporting-body");
+    body.innerHTML = `<div class="reporting-body">${sections.join("")}</div>`;
+
+    if (data.recent) {
+      updateReportingCountdown();
+      const recent = data.recent;
+      const moves = recent.sharpMoves || [];
+      const tooltip = $("reporting-sharp-tooltip");
+      const total = Math.max(1, recent.windowEnd - recent.windowStart);
+      const showMove = (idx) => {
+        const move = moves[idx];
+        if (!move || !tooltip) return;
+        const leftPct = Math.max(12, Math.min(88, ((move.time - recent.windowStart) / total) * 100));
+        const phase = phaseForTime(recent.phases, move.time);
+        const spanClock = move.endTime > move.time
+          ? `${formatClock(move.time, LOCAL_TZ)}–${formatClock(move.endTime, LOCAL_TZ)}`
+          : formatClock(move.time, LOCAL_TZ);
+        tooltip.style.left = `${leftPct.toFixed(2)}%`;
+        tooltip.innerHTML = `
+          <div class="sharp-tooltip-top">
+            <span>${escapeHtml(spanClock)}</span>
+            <strong class="${move.direction === "up" ? "pos" : "neg"}">${escapeHtml(formatSignedPct(move.pct))}</strong>
+          </div>
+          <div class="sharp-tooltip-sub">${escapeHtml(`${formatPrice(move.fromPrice)} → ${formatPrice(move.toPrice)}`)}${phase ? ` · ${escapeHtml(phase.label)}` : ""}</div>`;
+        tooltip.classList.remove("hidden");
+      };
+      const hideMove = () => {
+        tooltip?.classList.add("hidden");
+      };
+      body.querySelectorAll("[data-move-idx]").forEach((el) => {
+        const idx = Number(el.dataset.moveIdx);
+        el.addEventListener("mouseenter", () => showMove(idx));
+        el.addEventListener("focus", () => showMove(idx));
+        el.addEventListener("mouseleave", hideMove);
+        el.addEventListener("blur", hideMove);
+      });
+    }
+
+    $("reporting-history-toggle")?.addEventListener("click", () => {
+      state.tickerEarningsExpanded = !state.tickerEarningsExpanded;
+      renderReportingCard();
+    });
+  }
+
+  const pendingTickerEarnings = new Map();
+  async function loadTickerEarnings(chart, opts = {}) {
+    const symbolKey = chart.symbol.toUpperCase();
+    const isEquity = chart.instrumentType === "EQUITY" &&
+      !DERIVATIVE_TYPES.has(chart.instrumentType.toUpperCase()) &&
+      !/^(CONID|VONTOBEL|MORGAN_STANLEY):/.test(state.activeSymbol || symbolKey);
+
+    if (!isEquity) {
+      state.tickerEarnings = null;
+      state.tickerEarningsSymbol = null;
+      $("ticker-reporting-card").classList.add("hidden");
+      return;
+    }
+
+    const cached = state.earningsCache.get(symbolKey);
+    const cacheValid = cached && cached.expiresAt > Date.now() && !(opts.silent && cached.data?.recent?.isToday);
+    if (cacheValid) {
+      if (state.tickerEarningsSymbol !== symbolKey || state.tickerEarnings !== cached.data) {
+        state.tickerEarningsSymbol = symbolKey;
+        state.tickerEarnings = cached.data;
+        renderReportingCard();
+      }
+      return;
+    }
+
+    if (pendingTickerEarnings.has(symbolKey)) return;
+    const query = new URLSearchParams();
+    if (chart.exchange) query.set("exchange", chart.exchange);
+    if (chart.timezone) query.set("tz", chart.timezone);
+
+    const req = api(`/api/ticker/${encodeURIComponent(symbolKey)}/earnings?${query}`)
+      .then((data) => {
+        state.earningsCache.set(symbolKey, {
+          expiresAt: Date.now() + (data.recent?.isToday ? 20_000 : 15 * 60_000),
+          data,
+        });
+        if (state.mainView !== "ticker" || state.tickerData?.symbol.toUpperCase() !== symbolKey) return;
+        const hadData = state.tickerEarningsSymbol === symbolKey && state.tickerEarnings !== null;
+        state.tickerEarningsSymbol = symbolKey;
+        state.tickerEarnings = data;
+        renderReportingCard();
+        if (!hadData && (data.history?.length || data.recent)) renderTickerView();
+      })
+      .catch(() => {
+        if (state.mainView === "ticker" && state.tickerData?.symbol.toUpperCase() === symbolKey && !state.tickerEarnings) {
+          $("ticker-reporting-card").classList.add("hidden");
+        }
+      })
+      .finally(() => pendingTickerEarnings.delete(symbolKey));
+
+    pendingTickerEarnings.set(symbolKey, req);
   }
 
   async function renderTickerHoldings(chart) {

@@ -244,7 +244,7 @@ Deno.test("percentage charts floor the y-axis at -100% for deep drawdowns and la
   }
 });
 
-Deno.test("sale dates render red markers alongside green purchase markers", async () => {
+Deno.test("sale dates render white rings alongside green purchase markers", async () => {
   const image = await loadImage(renderAllTimeDatasets([{
     ...dataset,
     purchaseDates: ["2026-01-02"],
@@ -254,12 +254,12 @@ Deno.test("sale dates render red markers alongside green purchase markers", asyn
   const ctx = canvas.getContext("2d");
   ctx.drawImage(image, 0, 0);
   const { data } = ctx.getImageData(0, 0, image.width, image.height);
-  let red = 0;
+  let white = 0;
   for (let y = 100; y < 1100; y++) {
     for (let x = 250; x < 2200; x++) {
       const o = (y * image.width + x) * 4;
-      if (data[o] === 250 && data[o + 1] === 137 && data[o + 2] === 145) red++;
+      if (data[o] === 243 && data[o + 1] === 246 && data[o + 2] === 249) white++;
     }
   }
-  ok(red > 30, `Sale markers should be visibly stroked in red: ${red}`);
+  ok(white > 30, `Sale markers should be visibly stroked in white: ${white}`);
 });
