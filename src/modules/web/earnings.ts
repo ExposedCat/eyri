@@ -21,6 +21,9 @@ export type EarningsReport = {
   revenueActual: number | null;
   revenueEstimate: number | null;
   revenueSurprisePct: number | null;
+  nextClosePrice: number | null;
+  nextCloseChangePct: number | null;
+  nextCloseIsCurrent: boolean;
 };
 
 export type ReportingPhaseKey = "release" | "call";
@@ -745,6 +748,9 @@ export function mergeEarningsSources(params: {
       revenueActual: row.revenueActual,
       revenueEstimate: row.revenueEstimate,
       revenueSurprisePct: row.revenueSurprisePct,
+      nextClosePrice: null,
+      nextCloseChangePct: null,
+      nextCloseIsCurrent: false,
     });
   }
 
@@ -771,6 +777,9 @@ export function mergeEarningsSources(params: {
       revenueActual: null,
       revenueEstimate: null,
       revenueSurprisePct: null,
+      nextClosePrice: null,
+      nextCloseChangePct: null,
+      nextCloseIsCurrent: false,
     });
   }
 
@@ -815,6 +824,9 @@ export function mergeEarningsSources(params: {
         revenueActual: null,
         revenueEstimate: yahoo.nextRevenueEstimate,
         revenueSurprisePct: null,
+        nextClosePrice: null,
+        nextCloseChangePct: null,
+        nextCloseIsCurrent: false,
       });
     }
   }
@@ -863,10 +875,130 @@ export function mergeEarningsSources(params: {
 type CacheEntry<T> = { expiresAt: number; value: T };
 const earningsCache = new Map<string, CacheEntry<Promise<TickerEarningsData>>>();
 const intraday5dCache = new Map<string, CacheEntry<Promise<{ time: number; close: number }[]>>>();
+const daily5yCache = new Map<string, CacheEntry<Promise<{ date: string; close: number }[]>>>();
 
 export function clearEarningsCache() {
   earningsCache.clear();
   intraday5dCache.clear();
+  daily5yCache.clear();
+}
+
+export function attachNextDayCloses(params: {
+  reports: EarningsReport[];
+  dailyBars: { date: string; close: number }[];
+  timezone: string;
+  currentPrice: number | null;
+  marketStatus?: MarketStatus | null;
+  nowMs: number;
+}): EarningsReport[] {
+  const { reports, dailyBars, timezone, currentPrice, marketStatus, nowMs } = params;
+  if (!reports.length) return reports;
+  const todayDate = formatDateInTz(nowMs, timezone);
+  const todayClosed = marketStatus
+    ? marketStatus.state === "POST" ||
+      (marketStatus.state === "CLOSED" &&
+        marketStatus.schedule.regular !== null &&
+        formatDateInTz(marketStatus.schedule.regular.end, timezone) === todayDate &&
+        nowMs >= marketStatus.schedule.regular.end)
+    : false;
+
+  return reports.map((report) => {
+    if (report.status !== "reported") return report;
+
+    let idx = -1;
+    for (let i = 0; i < dailyBars.length; i++) {
+      if (dailyBars[i].date <= report.date) idx = i;
+      else break;
+    }
+
+    const preBar = idx >= 0
+      ? (report.timing === "bmo" && dailyBars[idx].date === report.date && idx > 0 ? dailyBars[idx - 1] : dailyBars[idx])
+      : null;
+    const preClose = preBar?.close ?? null;
+
+    const nextBar = dailyBars.find((bar) => bar.date > report.date) ?? null;
+    const nextBarClosed = nextBar !== null && (nextBar.date < todayDate || (nextBar.date === todayDate && todayClosed));
+
+    let nextClosePrice: number | null = null;
+    let nextCloseIsCurrent = false;
+    if (nextBarClosed) {
+      nextClosePrice = nextBar.close;
+      nextCloseIsCurrent = false;
+    } else if (currentPrice !== null && Number.isFinite(currentPrice)) {
+      nextClosePrice = currentPrice;
+      nextCloseIsCurrent = true;
+    }
+
+    const nextCloseChangePct = nextClosePrice !== null && preClose !== null && preClose > 0
+      ? ((nextClosePrice - preClose) / preClose) * 100
+      : null;
+
+    return {
+      ...report,
+      nextClosePrice,
+      nextCloseChangePct,
+      nextCloseIsCurrent,
+    };
+  });
+}
+
+export async function fetchDaily5yBars(
+  rawSymbol: string,
+  timezone: string,
+  request: typeof fetch = fetch,
+  nowMs = Date.now(),
+): Promise<{ date: string; close: number }[]> {
+  const symbol = sanitizeSymbol(rawSymbol);
+  if (!symbol) return [];
+  const cached = daily5yCache.get(symbol);
+  if (cached && cached.expiresAt > nowMs) return cached.value;
+
+  const entry: CacheEntry<Promise<{ date: string; close: number }[]>> = {
+    expiresAt: Infinity,
+    value: logFetch(`Web Yahoo 5y 1d bars ${symbol}`, async () => {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5y&interval=1d`;
+      const res = await request(url, {
+        headers: { "User-Agent": "Mozilla/5.0 Eyri/1.0", Accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        return [];
+      }
+      const data = await res.json();
+      const result = data?.chart?.result?.[0];
+      const tz = String(result?.meta?.exchangeTimezoneName || timezone || "America/New_York");
+      const timestamps: unknown[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
+      const closes: unknown[] = Array.isArray(result?.indicators?.quote?.[0]?.close)
+        ? result.indicators.quote[0].close
+        : [];
+      const bars: { date: string; close: number }[] = [];
+      for (let i = 0; i < timestamps.length; i++) {
+        const ts = finiteOrNull(timestamps[i]);
+        const close = finiteOrNull(closes[i]);
+        if (ts === null || close === null) continue;
+        const date = formatDateInTz(ts * 1000, tz);
+        if (bars.length && bars.at(-1)?.date === date) bars[bars.length - 1] = { date, close };
+        else bars.push({ date, close });
+      }
+      return bars;
+    }),
+  };
+
+  daily5yCache.set(symbol, entry);
+  if (daily5yCache.size > 100) {
+    const oldestKey = daily5yCache.keys().next().value;
+    if (oldestKey) daily5yCache.delete(oldestKey);
+  }
+  try {
+    const bars = await entry.value;
+    entry.expiresAt = nowMs + 30 * 60_000;
+    return bars;
+  } catch {
+    if (daily5yCache.get(symbol) === entry) daily5yCache.delete(symbol);
+    return [];
+  }
 }
 
 export async function fetchIntraday5dBars(

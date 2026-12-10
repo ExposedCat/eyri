@@ -2556,12 +2556,12 @@
         return `<div class="ribbon-seg rep-${phase.key} ${active ? "active" : done ? "done" : ""}" style="width:${width}%" title="${escapeHtml(title)}"></div>`;
       }).join("");
 
-      let pinHtml = "";
-      if (recent.expectedReleaseAt && recent.expectedReleaseAt >= recent.windowStart && recent.expectedReleaseAt <= recent.windowEnd) {
-        const pinPct = pctOf(recent.expectedReleaseAt);
-        const pinClock = `${recent.releaseIsEstimatedTime ? "~" : ""}${formatClock(recent.expectedReleaseAt, LOCAL_TZ)}`;
-        pinHtml = `<span class="reporting-pin" style="left:${pinPct.toFixed(2)}%" title="${escapeHtml(pinClock)}"></span>`;
-      }
+      const legendHtml = recent.phases.map((phase) => {
+        const left = pctOf(phase.start);
+        const dotCls = phase.key === "call" ? "REP_CALL" : "REP_RELEASE";
+        const shortLabel = phase.key === "call" ? "Call" : "Release";
+        return `<span class="reporting-legend-item" style="left:${left.toFixed(2)}%"><span class="session-dot ${dotCls}"></span>${shortLabel}</span>`;
+      }).join("");
 
       const spikesHtml = moves.map((move, idx) => {
         const left = pctOf(move.time);
@@ -2591,11 +2591,11 @@
             <div id="reporting-sharp-tooltip" class="sharp-tooltip hidden"></div>
             <div class="ribbon-track">
               ${segs}
-              ${pinHtml}
               ${spikesHtml}
               <span id="reporting-now-dot" class="ribbon-now ${inside ? "" : "hidden"}" style="left:${pctOf(now).toFixed(2)}%"></span>
             </div>
           </div>
+          <div class="reporting-legend">${legendHtml}</div>
         </div>`);
     }
 
@@ -2619,6 +2619,7 @@
           <tr class="is-upcoming ${isLastUpcoming && visibleHistory.length ? "upcoming-divider" : ""}">
             <td><strong>${escapeHtml(item.quarter)}</strong></td>
             <td>${escapeHtml(dateLabel)}${sub ? `<span class="cell-sub">${escapeHtml(sub)}</span>` : ""}</td>
+            <td class="num">—</td>
             <td class="num">${isNumber(item.epsEstimate) ? escapeHtml(formatEps(item.epsEstimate)) : "—"}</td>
             <td class="num hide-sm">${isNumber(item.revenueEstimate) ? escapeHtml(formatCompactRevenue(item.revenueEstimate, ccy)) : "—"}</td>
           </tr>`;
@@ -2630,6 +2631,15 @@
           item.timing ? REPORTING_TIMING_LABEL[item.timing] : null,
           item.releaseAt ? formatClock(item.releaseAt, LOCAL_TZ) : item.callAt ? formatClock(item.callAt, LOCAL_TZ) : null,
         );
+        const priceTone = signClass(item.nextCloseChangePct);
+        const priceSub = joinParts(
+          isNumber(item.nextCloseChangePct) ? formatSignedPct(item.nextCloseChangePct) : null,
+          item.nextCloseIsCurrent ? "now" : null,
+        );
+        const priceCell = isNumber(item.nextClosePrice)
+          ? `<strong class="${priceTone}">${escapeHtml(formatPrice(item.nextClosePrice))}</strong>${priceSub ? `<span class="cell-sub ${priceTone}">${escapeHtml(priceSub)}</span>` : ""}`
+          : "—";
+
         const epsDiff = isNumber(item.epsActual) && isNumber(item.epsEstimate) ? item.epsActual - item.epsEstimate : null;
         const epsTone = signClass(item.epsSurprisePct ?? epsDiff);
         const epsDelta = [formatSignedEpsDiff(epsDiff), isNumber(item.epsSurprisePct) ? formatSignedPct(item.epsSurprisePct) : ""].filter(Boolean).join(" · ");
@@ -2650,6 +2660,7 @@
           <tr>
             <td><strong>${escapeHtml(item.quarter)}</strong></td>
             <td>${escapeHtml(formatReportingDate(item.date))}${timeSub ? `<span class="cell-sub">${escapeHtml(timeSub)}</span>` : ""}</td>
+            <td class="num">${priceCell}</td>
             <td class="num"${epsTitle}>${epsCell}</td>
             <td class="num hide-sm"${revTitle}>${revCell}</td>
           </tr>`;
@@ -2668,7 +2679,7 @@
         <div class="reporting-table-wrap">
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>Quarter</th><th>Date</th><th class="num">EPS</th><th class="num hide-sm">Revenue</th></tr></thead>
+              <thead><tr><th>Quarter</th><th>Date</th><th class="num">Next close</th><th class="num">EPS</th><th class="num hide-sm">Revenue</th></tr></thead>
               <tbody>${rowsHtml}</tbody>
             </table>
           </div>

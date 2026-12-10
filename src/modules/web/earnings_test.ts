@@ -3,6 +3,7 @@ import { Database } from "@db/sqlite";
 import { ensureSchema } from "../database/setup.ts";
 import { ensureWebSchema } from "./auth.ts";
 import {
+  attachNextDayCloses,
   clearEarningsCache,
   detectSharpPriceMoves,
   mergeEarningsSources,
@@ -358,6 +359,75 @@ Deno.test("detectSharpPriceMoves merges consecutive same-direction shocks and ig
   assertEquals(moves[1].direction, "up");
   assertEquals(moves[1].time, base + 30 * M);
   assertEquals(Number(moves[1].pct.toFixed(2)), 1.45);
+});
+
+Deno.test("attachNextDayCloses computes next trading day close or falls back to current price before close", () => {
+  const dailyBars = [
+    { date: "2026-09-01", close: 100 },
+    { date: "2026-09-02", close: 110 },
+    { date: "2026-09-03", close: 121 },
+    { date: "2026-12-09", close: 316.37 },
+    { date: "2026-12-10", close: 325.0 },
+  ];
+  const base = {
+    fiscalYear: 2026,
+    fiscalQuarter: 4,
+    dateEnd: null,
+    releaseAt: null,
+    callAt: null,
+    status: "reported" as const,
+    currency: "USD",
+    epsActual: 3.91,
+    epsEstimate: 3.83,
+    epsSurprisePct: 2.14,
+    revenueActual: null,
+    revenueEstimate: null,
+    revenueSurprisePct: null,
+    nextClosePrice: null,
+    nextCloseChangePct: null,
+    nextCloseIsCurrent: false,
+  };
+  const out = attachNextDayCloses({
+    reports: [
+      { ...base, quarter: "Q4 2026", date: "2026-12-09", timing: "amc" },
+      { ...base, quarter: "Q3 2026", date: "2026-09-02", timing: "amc" },
+      { ...base, quarter: "Q3 2026 BMO", date: "2026-09-02", timing: "bmo" },
+    ],
+    dailyBars,
+    timezone: "America/New_York",
+    currentPrice: 326.27,
+    marketStatus: {
+      state: "REGULAR",
+      isOpenNow: true,
+      isRegularOpen: true,
+      isExtendedHours: false,
+      label: "Market Open",
+      detail: "",
+      timezone: "America/New_York",
+      timezoneShort: "EST",
+      nextTransitionAt: null,
+      nextTransitionLabel: null,
+      nextRegularOpenAt: null,
+      nextRegularCloseAt: null,
+      schedule: { pre: null, regular: null, post: null },
+    },
+    nowMs: Date.parse("2026-12-10T17:00:00Z"),
+  });
+
+  // Dec 9 AMC while Dec 10 regular session is still open -> uses current live price
+  assertEquals(out[0].nextClosePrice, 326.27);
+  assertEquals(out[0].nextCloseIsCurrent, true);
+  assertEquals(Number(out[0].nextCloseChangePct?.toFixed(2)), 3.13);
+
+  // Sep 2 AMC -> Sep 3 close vs Sep 2 close (+10%)
+  assertEquals(out[1].nextClosePrice, 121);
+  assertEquals(out[1].nextCloseIsCurrent, false);
+  assertEquals(Number(out[1].nextCloseChangePct?.toFixed(2)), 10);
+
+  // Sep 2 BMO -> Sep 3 close vs Sep 1 close (+21%)
+  assertEquals(out[2].nextClosePrice, 121);
+  assertEquals(out[2].nextCloseIsCurrent, false);
+  assertEquals(Number(out[2].nextCloseChangePct?.toFixed(2)), 21);
 });
 
 Deno.test("GET /api/ticker/:symbol/earnings returns merged earnings and reporting-day sharp moves", async () => {
