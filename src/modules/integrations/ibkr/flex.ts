@@ -3,7 +3,7 @@ import type { Database } from "../../database/setup.ts";
 import { logFetch } from "../../../utils/fetch_logging.ts";
 import type { IntegrationOrder } from "../types.ts";
 import { parseIbkrCredentials } from "./credentials.ts";
-import { normalizeIbkrOrder } from "./units.ts";
+import { hasIbkrDripCode, isIbkrDripExchange, normalizeIbkrOrder } from "./units.ts";
 import { UserFacingError } from "../../../utils/user_error.ts";
 
 const FLEX_BASE_URL =
@@ -15,6 +15,7 @@ export type FlexTrade = {
   contractMultiplier?: number;
   commission?: number | null;
   commissionCurrency?: string | null;
+  reinvestment?: boolean;
   ticker: string;
   date: Date;
   quantity: number;
@@ -36,6 +37,7 @@ type FlexTradeRow = {
   contract_multiplier: number | null;
   commission: number | null;
   commission_currency: string | null;
+  reinvestment: number | null;
   integration_id: number;
   ticker: string;
   date: string;
@@ -116,6 +118,9 @@ export function ensureFlexSchema(database: Database) {
   }
   if (!columns.some(column => column.name === "contract_multiplier")) {
     database.exec("ALTER TABLE ibkr_flex_trades ADD COLUMN contract_multiplier REAL");
+  }
+  if (!columns.some(column => column.name === "reinvestment")) {
+    database.exec("ALTER TABLE ibkr_flex_trades ADD COLUMN reinvestment INTEGER");
   }
 }
 
@@ -448,6 +453,21 @@ export function parseTrades(xml: string) {
       continue;
     }
 
+    const exchange = getAttr(element, [
+      "exchange",
+      "Exchange",
+      "listingExchange",
+      "ListingExchange",
+    ]);
+    const notes = getAttr(element, [
+      "notes",
+      "Notes",
+      "notesCodes",
+      "NotesCodes",
+    ]);
+    const hasReinvestmentMetadata = exchange !== null || notes !== null;
+    const reinvestment = quantity > 0 && (isIbkrDripExchange(exchange) || hasIbkrDripCode(notes));
+
     trades.push({
       ticker,
       date,
@@ -458,6 +478,7 @@ export function parseTrades(xml: string) {
       commission: getAttr(element, ["commission", "ibCommission"])?.trim() && Number.isFinite(Number(getAttr(element, ["commission", "ibCommission"])))
         ? Number(getAttr(element, ["commission", "ibCommission"])) : null,
       commissionCurrency: getAttr(element, ["commissionCurrency", "ibCommissionCurrency", "currency"]),
+      ...(hasReinvestmentMetadata ? { reinvestment } : {}),
       currency: getAttr(element, ["currency", "Currency"]),
       assetCategory: getAttr(element, [
         "assetCategory",
@@ -525,8 +546,9 @@ export function writeBatchTrades(
         commission,
         commission_currency,
         contract_multiplier,
+        reinvestment,
         synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     trades.forEach((trade, index) => {
@@ -543,6 +565,7 @@ export function writeBatchTrades(
         trade.commission ?? null,
         trade.commissionCurrency ?? trade.currency,
         trade.contractMultiplier ?? null,
+        trade.reinvestment === undefined ? null : trade.reinvestment ? 1 : 0,
         syncedAt,
       );
     });
@@ -565,10 +588,10 @@ export function writeBatchTrades(
   }
 }
 
-export function readFlexOrders(
+export function readFlexOrderRecords(
   database: Database,
   integration: Integration,
-): IntegrationOrder[] {
+): { order: IntegrationOrder; explicitReinvestment: boolean }[] {
   ensureFlexSchema(database);
   const credentials = parseIbkrCredentials(integration.credentials);
   if (!credentials.flexQueryId) {
@@ -587,7 +610,8 @@ export function readFlexOrders(
         asset_category,
         commission,
         commission_currency,
-        contract_multiplier
+        contract_multiplier,
+        reinvestment
       FROM ibkr_flex_trades
       WHERE integration_id = ?
         AND query_id = ?
@@ -595,19 +619,30 @@ export function readFlexOrders(
     `)
     .all(integration.id, credentials.flexQueryId) as FlexTradeRow[];
 
-  return rows.map((row) => normalizeIbkrOrder({
-    integrationId: row.integration_id,
-    integrationKind: integration.kind,
-    account: "",
-    ticker: row.ticker,
-    date: new Date(row.date),
-    quantity: row.quantity,
-    price: row.price,
-    currency: row.currency ?? "USD",
-    assetCategory: row.asset_category,
-    ...(row.contract_multiplier === null ? {} : { contractMultiplier: row.contract_multiplier }),
-    ...(row.commission === null ? {} : { commission: { amount: row.commission, currency: row.commission_currency ?? row.currency ?? "USD" } }),
+  return rows.map((row) => ({
+    explicitReinvestment: row.reinvestment !== null,
+    order: normalizeIbkrOrder({
+      integrationId: row.integration_id,
+      integrationKind: integration.kind,
+      account: "",
+      ticker: row.ticker,
+      date: new Date(row.date),
+      quantity: row.quantity,
+      price: row.price,
+      currency: row.currency ?? "USD",
+      assetCategory: row.asset_category,
+      ...(row.contract_multiplier === null ? {} : { contractMultiplier: row.contract_multiplier }),
+      ...(row.commission === null ? {} : { commission: { amount: row.commission, currency: row.commission_currency ?? row.currency ?? "USD" } }),
+      ...(row.reinvestment === 1 ? { reinvestment: true as const } : {}),
+    }),
   }));
+}
+
+export function readFlexOrders(
+  database: Database,
+  integration: Integration,
+): IntegrationOrder[] {
+  return readFlexOrderRecords(database, integration).map((record) => record.order);
 }
 
 // The background poller backfills one annual range at a time. Report readers

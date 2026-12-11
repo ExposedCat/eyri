@@ -389,6 +389,81 @@ export function readLatestIbkrFundingBatch(database: Database, integration: Inte
   }
 }
 
+export function readIbkrNetDividendPayouts(
+  database: Database,
+  integration: Integration,
+): { date: string; currency: string; amount: number }[] {
+  ensureIbkrFundingSchema(database);
+  const credentials = parseIbkrCredentials(integration.credentials);
+  const queryId = credentials.fundingFlexQueryId ?? credentials.flexQueryId;
+  if (!queryId) return [];
+  const rows = database.prepare(
+    "SELECT payload FROM ibkr_funding_batches WHERE integration_id=? AND query_id=?",
+  ).all(integration.id, queryId) as { payload: string }[];
+  const dividendTypes = new Set(["Dividends", "Payment In Lieu Of Dividends"]);
+  const entries = new Map<string, { date: string; currency: string; amount: number; type: string; refNum: number | null }>();
+  for (const row of rows) {
+    const batch = JSON.parse(row.payload) as IbkrFundingBatch;
+    for (const item of batch.cashHistory ?? []) {
+      if (!dividendTypes.has(item.type) && item.type !== "Withholding Tax") continue;
+      const key = item.reference ?? `${item.date}:${item.currency}:${item.type}:${item.amount}`;
+      if (entries.has(key)) continue;
+      const parsedRef = item.reference && /^\d+$/.test(item.reference) ? Number(item.reference) : null;
+      entries.set(key, {
+        date: item.date,
+        currency: item.currency.trim().toUpperCase(),
+        amount: item.amount,
+        type: item.type,
+        refNum: parsedRef,
+      });
+    }
+  }
+  const byDayCurrency = new Map<string, {
+    date: string;
+    currency: string;
+    dividends: { amount: number; refNum: number | null }[];
+    taxes: { amount: number; refNum: number | null }[];
+  }>();
+  for (const item of entries.values()) {
+    const key = `${item.date}:${item.currency}`;
+    let bucket = byDayCurrency.get(key);
+    if (!bucket) {
+      bucket = { date: item.date, currency: item.currency, dividends: [], taxes: [] };
+      byDayCurrency.set(key, bucket);
+    }
+    if (dividendTypes.has(item.type)) bucket.dividends.push({ amount: item.amount, refNum: item.refNum });
+    else bucket.taxes.push({ amount: item.amount, refNum: item.refNum });
+  }
+  const payouts: { date: string; currency: string; amount: number }[] = [];
+  for (const bucket of byDayCurrency.values()) {
+    const totalDiv = bucket.dividends.reduce((sum, entry) => sum + entry.amount, 0);
+    const totalTax = bucket.taxes.reduce((sum, entry) => sum + entry.amount, 0);
+    if (bucket.dividends.length === 1) {
+      const net = totalDiv + totalTax;
+      if (net > 0) payouts.push({ date: bucket.date, currency: bucket.currency, amount: net });
+      continue;
+    }
+    const remainingTaxes = [...bucket.taxes];
+    for (const div of bucket.dividends) {
+      if (div.amount <= 0) continue;
+      let bestIndex = -1;
+      let bestDistance = Infinity;
+      for (const [index, tax] of remainingTaxes.entries()) {
+        if (tax.amount >= 0 || Math.abs(tax.amount) / div.amount > 0.36) continue;
+        const distance = div.refNum !== null && tax.refNum !== null ? Math.abs(tax.refNum - div.refNum) : index;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          bestIndex = index;
+        }
+      }
+      const matchedTax = bestIndex >= 0 ? remainingTaxes.splice(bestIndex, 1)[0].amount : 0;
+      const net = div.amount + matchedTax;
+      if (net > 0) payouts.push({ date: bucket.date, currency: bucket.currency, amount: net });
+    }
+  }
+  return payouts;
+}
+
 function fundingRanges(metadata: IbkrFundingBatch, latestRange: FlexStatementRange) {
   const start = new Date(metadata.fundedAt ?? metadata.openedAt);
   if (start >= latestRange.from) return [latestRange];

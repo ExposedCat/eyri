@@ -508,3 +508,114 @@ Deno.test("incomplete VY8GTE history reports the actual recorded and live quanti
     db.close();
   }
 });
+
+Deno.test("IBKR detects DRIP from gateway exchange, preserves it across Flex import, and matches historical dividend payouts", async () => {
+  const db = await setup();
+  const original = ibkrSessions.run;
+  class Api extends EventEmitter {
+    reqManagedAccts() { this.emit(EventName.managedAccounts, "U1"); }
+    reqExecutions(id: number) {
+      this.emit(EventName.execDetails, id, { symbol: "IBM", secType: "STK", currency: "USD", exchange: "IBDRIPUS" }, {
+        execId: "0000f993.drip1",
+        acctNumber: "U1",
+        time: "20261211 09:34:41 US/Eastern",
+        exchange: "IBDRIPUS",
+        shares: 0.0427,
+        side: "BOT",
+        price: 281.79,
+      });
+      this.emit(EventName.execDetails, id, { symbol: "IBM", secType: "STK", currency: "USD", exchange: "IBDRIPUS" }, {
+        execId: "0000f993.drip2",
+        acctNumber: "U1",
+        time: "20261211 10:00:41 US/Eastern",
+        exchange: "IBDRIPUS",
+        shares: 0.0001,
+        side: "BOT",
+        price: 275.415,
+      });
+      this.emit(EventName.commissionReport, { execId: "0000f993.drip1", commission: 0.012033, currency: "USD" });
+      this.emit(EventName.commissionReport, { execId: "0000f993.drip2", commission: -0.011818, currency: "USD" });
+      this.emit(EventName.execDetailsEnd, id);
+    }
+  }
+  ibkrSessions.run = async (_config, action) => {
+    await Promise.resolve();
+    return await action(new Api() as unknown as IBApi);
+  };
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS ibkr_funding_batches (
+      integration_id INTEGER NOT NULL, query_id TEXT NOT NULL, from_date TEXT NOT NULL,
+      to_date TEXT NOT NULL, payload TEXT NOT NULL, fetched_at REAL NOT NULL,
+      PRIMARY KEY (integration_id, query_id, from_date, to_date))`);
+    db.prepare("INSERT INTO ibkr_funding_batches VALUES (?,?,?,?,?,?)").run(
+      1,
+      "test",
+      "2026-01-01T00:00:00.000Z",
+      "2026-12-10T00:00:00.000Z",
+      JSON.stringify({
+        accountId: "U1",
+        currency: "USD",
+        openedAt: "2026-01-01T00:00:00.000Z",
+        from: "2026-01-01T00:00:00.000Z",
+        through: "2026-12-10T00:00:00.000Z",
+        deposits: 0,
+        withdrawals: 0,
+        cashHistory: [
+          { date: "2026-09-10", currency: "USD", amount: 17.14, type: "Dividends", reference: "1001" },
+          { date: "2026-09-10", currency: "USD", amount: -5.14, type: "Withholding Tax", reference: "1002" },
+        ],
+      }),
+      Date.now(),
+    );
+    db.prepare(`INSERT INTO ibkr_flex_trades
+      (integration_id, query_id, trade_key, ticker, date, quantity, price, currency, asset_category, commission, commission_currency, synced_at)
+      VALUES (1, 'test', ?, ?, ?, ?, ?, 'USD', 'STK', ?, 'USD', '2026-12-10T00:00:00Z')`)
+      .run("ibm-sep-drip", "IBM", "2026-09-11", 0.0507, 236.38, -0.011984618);
+    db.prepare(`INSERT INTO ibkr_flex_trades
+      (integration_id, query_id, trade_key, ticker, date, quantity, price, currency, asset_category, commission, commission_currency, synced_at)
+      VALUES (1, 'test', ?, ?, ?, ?, ?, 'USD', 'STK', ?, 'USD', '2026-12-10T00:00:00Z')`)
+      .run("ibm-manual", "IBM", "2026-09-11", 4, 250, -1);
+
+    const liveOrders = await ibkrAdapter.fetchOrderHistory(db, integration, { refresh: true });
+    deepStrictEqual(
+      liveOrders.map((order) => ({
+        date: order.date.toISOString().slice(0, 10),
+        quantity: order.quantity,
+        reinvestment: Boolean(order.reinvestment),
+      })),
+      [
+        { date: "2026-09-11", quantity: 0.0507, reinvestment: true },
+        { date: "2026-09-11", quantity: 4, reinvestment: false },
+        { date: "2026-12-11", quantity: 0.0427, reinvestment: true },
+        { date: "2026-12-11", quantity: 0.0001, reinvestment: true },
+      ],
+    );
+
+    db.prepare(`INSERT INTO ibkr_flex_trades
+      (integration_id, query_id, trade_key, ticker, date, quantity, price, currency, asset_category, commission, commission_currency, synced_at)
+      VALUES (1, 'test', ?, ?, ?, ?, ?, 'USD', 'STK', ?, 'USD', '2026-12-12T00:00:00Z')`)
+      .run("ibm-dec-drip-1", "IBM", "2026-12-11", 0.0427, 281.79, -0.012033);
+    db.prepare(`INSERT INTO ibkr_flex_trades
+      (integration_id, query_id, trade_key, ticker, date, quantity, price, currency, asset_category, commission, commission_currency, synced_at)
+      VALUES (1, 'test', ?, ?, ?, ?, ?, 'USD', 'STK', ?, 'USD', '2026-12-12T00:00:00Z')`)
+      .run("ibm-dec-drip-2", "IBM", "2026-12-11", 0.0001, 275.415, 0.011818);
+
+    const afterFlexOrders = await ibkrAdapter.fetchOrderHistory(db, integration);
+    deepStrictEqual(
+      afterFlexOrders.map((order) => ({
+        date: order.date.toISOString().slice(0, 10),
+        quantity: order.quantity,
+        reinvestment: Boolean(order.reinvestment),
+      })),
+      [
+        { date: "2026-09-11", quantity: 0.0507, reinvestment: true },
+        { date: "2026-09-11", quantity: 4, reinvestment: false },
+        { date: "2026-12-11", quantity: 0.0427, reinvestment: true },
+        { date: "2026-12-11", quantity: 0.0001, reinvestment: true },
+      ],
+    );
+  } finally {
+    ibkrSessions.run = original;
+    db.close();
+  }
+});

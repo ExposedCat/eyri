@@ -451,15 +451,20 @@ Deno.test("ticker chart tooltip sums bar trades into total money spent per side"
       [
         { side: "buy", quantity: 2, price: 100, currency: "USD", total: 200, pnl: 50, returnPct: 25 },
         { side: "buy", quantity: 3, price: 100, currency: "USD", total: 300, pnl: 75, returnPct: 25 },
+        { side: "dividend", quantity: 0.0427, price: 281.79, currency: "USD", total: 12.04, pnl: -0.31, returnPct: -2.57 },
         { side: "sell", quantity: 2, price: 130, currency: "USD", total: 260, pnl: 60, returnPct: 30 },
       ],
       "USD",
     ),
     [
       { side: "buy", value: "$500.00", pnl: 125, returnPct: 25 },
+      { side: "dividend", value: "$12.04", pnl: -0.31, returnPct: (-0.31 / 12.04) * 100 },
       { side: "sell", value: "$260.00", pnl: 60, returnPct: 30 },
     ],
   );
+  const chartsSource = await Deno.readTextFile(new URL("./assets/charts.js", import.meta.url));
+  equal(chartsSource.includes('isSplit ? list[0].label : "Dividend"'), true);
+  equal(source.includes('trade.side === "dividend" ? "Dividend" : `Your ${trade.side}`'), true);
 });
 
 Deno.test("watchlist labels resolve Trading 212 exchange tickers, owned aliases, and explicit hides", async () => {
@@ -776,6 +781,17 @@ Deno.test("loadUserTickerContext includes sells and accumulated realized positio
     equal(ctx?.realized?.proceeds, 1250);
     equal(ctx?.realized?.pnl, 250);
     equal(ctx?.realized?.returnPct, 25);
+
+    const dripAnalysis = analyzeTickerTrades(
+      [
+        { ...buy, reinvestment: true, quantity: 0.05, price: 200 },
+      ],
+      { currency: "USD", rates: new Map([["USD", 1]]), currentUnitValue: 220, through: "2025-03-01" },
+    );
+    deepStrictEqual(
+      dripAnalysis.trades.map((t) => ({ side: t.side, total: t.total, pnl: t.pnl, returnPct: t.returnPct })),
+      [{ side: "dividend", total: 10, pnl: 1, returnPct: 10 }],
+    );
   } finally {
     db.close();
   }

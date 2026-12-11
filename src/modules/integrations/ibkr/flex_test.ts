@@ -188,3 +188,30 @@ Deno.test("background retrieval saves a pending reference and resumes without an
   }), '<FlexQueryResponse type="AF" />');
   deepStrictEqual(calls, ["SendRequest", "GetStatement", "GetStatement"]);
 });
+
+Deno.test("parseTrades marks IBKR DRIP trades from notes R or DRIP exchange without flagging recurring buys", () => {
+  const xml = `
+    <FlexQueryResponse>
+      <FlexStatements>
+        <FlexStatement>
+          <Trades>
+            <Trade symbol="IBM" tradeDate="20261211" quantity="0.0427" price="281.79" currency="USD" assetCategory="STK" notes="O;R;F" />
+            <Trade symbol="NVDA" tradeDate="20261002" quantity="0.0014" price="236.1" currency="USD" assetCategory="STK" exchange="IBDRIPUS" />
+            <Trade symbol="SPY" tradeDate="20261005" quantity="1" price="500" currency="USD" assetCategory="STK" notes="O;RI" />
+            <Trade symbol="AAPL" tradeDate="20261006" quantity="2" price="200" currency="USD" assetCategory="STK" />
+          </Trades>
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>
+  `;
+  const trades = parseTrades(xml);
+  deepStrictEqual(
+    trades.map((trade) => ({ ticker: trade.ticker, reinvestment: trade.reinvestment })),
+    [
+      { ticker: "IBM", reinvestment: true },
+      { ticker: "NVDA", reinvestment: true },
+      { ticker: "SPY", reinvestment: false },
+      { ticker: "AAPL", reinvestment: undefined },
+    ],
+  );
+});

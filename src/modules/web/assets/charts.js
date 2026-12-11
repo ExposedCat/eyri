@@ -855,7 +855,7 @@ window.EyriCharts = (() => {
             ctx.arc(xFor(index), y, 4.4, 0, Math.PI * 2);
             ctx.fill();
             ctx.stroke();
-            drawCallout(ctx, xFor(index), y - 15, isSplit ? list[0].label : "Div", color, colors, "center", pad.left + plotW);
+            drawCallout(ctx, xFor(index), y - 15, isSplit ? list[0].label : "Dividend", color, colors, "center", pad.left + plotW);
           }
 
           let lastEarnLabelX = -Infinity;
@@ -892,8 +892,11 @@ window.EyriCharts = (() => {
       if (tradesByBar.size) {
         ctx.save();
         for (const [i, list] of tradesByBar) {
-          const hasBuy = list.some((t) => t.side === "buy");
-          const hasSell = list.some((t) => t.side === "sell");
+          const strokes = [];
+          if (list.some((t) => t.side === "buy")) strokes.push(colors.amber);
+          if (list.some((t) => t.side === "sell")) strokes.push(colors.text);
+          if (list.some((t) => t.side === "dividend")) strokes.push(colors.accent);
+          if (!strokes.length) continue;
           const x = xFor(i);
           const y = yFor(activeBars[i].close);
           ctx.fillStyle = colors.bg;
@@ -901,18 +904,18 @@ window.EyriCharts = (() => {
           ctx.beginPath();
           ctx.arc(x, y, 4.6, 0, Math.PI * 2);
           ctx.fill();
-          if (hasBuy && hasSell) {
-            ctx.strokeStyle = colors.amber;
-            ctx.beginPath();
-            ctx.arc(x, y, 4.6, Math.PI / 2, Math.PI * 1.5);
-            ctx.stroke();
-            ctx.strokeStyle = colors.text;
-            ctx.beginPath();
-            ctx.arc(x, y, 4.6, -Math.PI / 2, Math.PI / 2);
+          if (strokes.length === 1) {
+            ctx.strokeStyle = strokes[0];
             ctx.stroke();
           } else {
-            ctx.strokeStyle = hasBuy ? colors.amber : colors.text;
-            ctx.stroke();
+            const step = (Math.PI * 2) / strokes.length;
+            const start = Math.PI / 2;
+            strokes.forEach((stroke, idx) => {
+              ctx.strokeStyle = stroke;
+              ctx.beginPath();
+              ctx.arc(x, y, 4.6, start + idx * step, start + (idx + 1) * step);
+              ctx.stroke();
+            });
           }
         }
         ctx.restore();

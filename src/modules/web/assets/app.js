@@ -2325,11 +2325,16 @@
           }
           const tradeCurrency = ctx?.currency ?? state.currency;
           for (const trade of summarizeBarTrades(info.trades, tradeCurrency)) {
-            const color = trade.side === "sell" ? "var(--text)" : "var(--amber)";
+            const color = trade.side === "sell"
+              ? "var(--text)"
+              : trade.side === "dividend"
+              ? "var(--accent)"
+              : "var(--amber)";
+            const label = trade.side === "dividend" ? "Dividend" : `Your ${trade.side}`;
             const outcome = isNumber(trade.pnl)
               ? ` <span class="${signClass(trade.pnl)}">${escapeHtml(formatSignedMoney(trade.pnl, tradeCurrency))}${isNumber(trade.returnPct) ? ` (${escapeHtml(formatSignedPct(trade.returnPct))})` : ""}</span>`
               : "";
-            lines.push(`<div class="tt-row"><span style="color:${color}">Your ${trade.side}</span><strong>${escapeHtml(trade.value)}${outcome}</strong></div>`);
+            lines.push(`<div class="tt-row"><span style="color:${color}">${label}</span><strong>${escapeHtml(trade.value)}${outcome}</strong></div>`);
           }
           tooltip.innerHTML = lines.join("");
           tooltip.classList.remove("hidden");
@@ -2363,7 +2368,7 @@
   function summarizeBarTrades(trades, reportingCurrency = state.currency) {
     const bySide = new Map();
     for (const trade of trades || []) {
-      const side = trade.side === "sell" ? "sell" : "buy";
+      const side = trade.side === "sell" ? "sell" : trade.side === "dividend" ? "dividend" : "buy";
       let entry = bySide.get(side);
       if (!entry) {
         entry = { side, totals: new Map(), quantity: 0, missingPrice: false, pnl: 0, cost: 0, hasPnl: false, missingPnl: false };
@@ -2386,7 +2391,7 @@
         entry.hasPnl = true;
         entry.pnl += trade.pnl;
         if (isNumber(trade.total)) {
-          entry.cost += side === "buy" ? trade.total : trade.total - trade.pnl;
+          entry.cost += side === "sell" ? trade.total - trade.pnl : trade.total;
         } else if (isNumber(trade.returnPct) && trade.returnPct !== 0) {
           entry.cost += (trade.pnl * 100) / trade.returnPct;
         }

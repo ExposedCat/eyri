@@ -110,7 +110,7 @@ export type WebPersonalChartResponse = {
 
 export type UserTickerTrade = {
   date: string;
-  side: "buy" | "sell";
+  side: "buy" | "sell" | "dividend";
   quantity: number;
   price: number | null;
   quotePrice?: number;
@@ -1596,7 +1596,7 @@ export function analyzeTickerTrades(
         ? {
           trade: {
             date: orderDate,
-            side: "buy",
+            side: rawOrder.reinvestment ? "dividend" : "buy",
             quantity: rawOrder.quantity,
             price: rawOrder.price,
             ...(quotePrice === undefined ? {} : { quotePrice }),

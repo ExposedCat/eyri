@@ -17,12 +17,13 @@ import type {
 import { getIbkrHostPort, parseIbkrCredentials } from "./credentials.ts";
 import { ibkrSessions } from "./session.ts";
 import { readIbkrStockGrants } from "./grants.ts";
-import { readFlexOrders } from "./flex.ts";
+import { readFlexOrderRecords } from "./flex.ts";
 import { reconcileIbkrPendingCash } from "./cash.ts";
-import { ibkrOptionMultiplier, normalizeIbkrOrder } from "./units.ts";
+import { ibkrOptionMultiplier, isIbkrDripExchange, normalizeIbkrOrder } from "./units.ts";
 import {
   fetchIbkrAccountPerformance,
   type IbkrAccountSnapshot,
+  readIbkrNetDividendPayouts,
 } from "./ledger.ts";
 import { logFetch } from "../../../utils/fetch_logging.ts";
 import {
@@ -55,6 +56,7 @@ type IbkrExecutionRow = {
   contract_multiplier: number | null;
   commission: number | null;
   commission_currency: string | null;
+  exchange: string | null;
 };
 
 function withTimeout<T>(
@@ -234,6 +236,9 @@ function ensureExecutionSchema(database: Database) {
   if (!columns.some(column => column.name === "commission_currency")) {
     database.exec("ALTER TABLE ibkr_executions ADD COLUMN commission_currency TEXT");
   }
+  if (!columns.some(column => column.name === "exchange")) {
+    database.exec("ALTER TABLE ibkr_executions ADD COLUMN exchange TEXT");
+  }
 }
 
 function toExecutionOrder(
@@ -247,9 +252,11 @@ function toExecutionOrder(
     return null;
   }
   const multiplier = Number(contract.multiplier);
+  const exchange = execution.exchange?.trim() || contract.exchange?.trim() || null;
 
   return {
     execId,
+    exchange,
     order: {
       integrationId: integration.id,
       integrationKind: integration.kind,
@@ -261,6 +268,7 @@ function toExecutionOrder(
       currency: contract.currency ?? "USD",
       assetCategory: contract.secType ?? null,
       ...(Number.isFinite(multiplier) && multiplier > 0 ? { contractMultiplier: multiplier } : {}),
+      ...(quantity > 0 && isIbkrDripExchange(exchange) ? { reinvestment: true as const } : {}),
     },
   };
 }
@@ -268,7 +276,7 @@ function toExecutionOrder(
 function writeExecutionOrders(
   database: Database,
   integration: Integration,
-  orders: { execId: string; order: IntegrationOrder }[],
+  orders: { execId: string; exchange: string | null; order: IntegrationOrder }[],
 ) {
   ensureExecutionSchema(database);
   const syncedAt = new Date().toISOString();
@@ -286,8 +294,9 @@ function writeExecutionOrders(
       contract_multiplier,
       commission,
       commission_currency,
+      exchange,
       synced_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(integration_id, exec_id) DO UPDATE SET
       account = excluded.account,
       ticker = excluded.ticker,
@@ -299,10 +308,11 @@ function writeExecutionOrders(
       contract_multiplier = COALESCE(excluded.contract_multiplier, ibkr_executions.contract_multiplier),
       commission = COALESCE(excluded.commission, ibkr_executions.commission),
       commission_currency = COALESCE(excluded.commission_currency, ibkr_executions.commission_currency),
+      exchange = COALESCE(excluded.exchange, ibkr_executions.exchange),
       synced_at = excluded.synced_at
   `);
 
-  for (const { execId, order } of orders) {
+  for (const { execId, exchange, order } of orders) {
     insertExecution.run(
       integration.id,
       execId,
@@ -316,6 +326,7 @@ function writeExecutionOrders(
       order.contractMultiplier ?? null,
       order.commission?.amount ?? null,
       order.commission?.currency ?? null,
+      exchange,
       syncedAt,
     );
   }
@@ -345,7 +356,7 @@ async function fetchTodayExecutions(
   accountId: string,
   config: IbkrConnectionConfig,
 ) {
-  const orders: { execId: string; order: IntegrationOrder }[] = [];
+  const orders: { execId: string; exchange: string | null; order: IntegrationOrder }[] = [];
   const commissions = new Map<string, { amount: number; currency: string }>();
   const filter: ExecutionFilter = { acctCode: accountId };
 
@@ -893,10 +904,10 @@ export function startIbkrExecutionSyncLoop(database: Database) {
   run();
 }
 
-export function readExecutionOrders(
+function readExecutionOrderRecords(
   database: Database,
   integration: Integration,
-): IntegrationOrder[] {
+): { order: IntegrationOrder; explicitExchange: boolean }[] {
   ensureExecutionSchema(database);
   const rows = database
     .prepare(`
@@ -911,50 +922,145 @@ export function readExecutionOrders(
         asset_category,
         contract_multiplier,
         commission,
-        commission_currency
+        commission_currency,
+        exchange
       FROM ibkr_executions
       WHERE integration_id = ?
       ORDER BY date
     `)
     .all(integration.id) as IbkrExecutionRow[];
 
-  return rows.map((row) => normalizeIbkrOrder({
-    integrationId: row.integration_id,
-    integrationKind: integration.kind,
-    account: row.account ?? "",
-    ticker: row.ticker,
-    date: new Date(row.date),
-    quantity: row.quantity,
-    price: row.price,
-    currency: row.currency ?? "USD",
-    assetCategory: row.asset_category,
-    ...(row.contract_multiplier !== null ? { contractMultiplier: row.contract_multiplier } : {}),
-    ...(row.commission !== null ? {
-      commission: {
-        amount: row.commission,
-        currency: row.commission_currency ?? row.currency ?? "USD",
-      },
-    } : {}),
+  return rows.map((row) => ({
+    explicitExchange: row.exchange !== null,
+    order: normalizeIbkrOrder({
+      integrationId: row.integration_id,
+      integrationKind: integration.kind,
+      account: row.account ?? "",
+      ticker: row.ticker,
+      date: new Date(row.date),
+      quantity: row.quantity,
+      price: row.price,
+      currency: row.currency ?? "USD",
+      assetCategory: row.asset_category,
+      ...(row.contract_multiplier !== null ? { contractMultiplier: row.contract_multiplier } : {}),
+      ...(row.commission !== null ? {
+        commission: {
+          amount: row.commission,
+          currency: row.commission_currency ?? row.currency ?? "USD",
+        },
+      } : {}),
+      ...(row.quantity > 0 && isIbkrDripExchange(row.exchange) ? { reinvestment: true as const } : {}),
+    }),
   }));
 }
 
+export function readExecutionOrders(
+  database: Database,
+  integration: Integration,
+): IntegrationOrder[] {
+  return readExecutionOrderRecords(database, integration).map((record) => record.order);
+}
+
+function sameExecutionFill(a: IntegrationOrder, b: IntegrationOrder): boolean {
+  return formatDateKey(a.date) === formatDateKey(b.date) &&
+    a.ticker.trim().toUpperCase() === b.ticker.trim().toUpperCase() &&
+    a.currency.trim().toUpperCase() === b.currency.trim().toUpperCase() &&
+    Math.abs(a.quantity - b.quantity) <= 1e-6 &&
+    a.price !== null && b.price !== null &&
+    Math.abs(a.price - b.price) <= 1e-4;
+}
+
+function isIbkrDripCommissionCandidate(order: IntegrationOrder): order is IntegrationOrder & {
+  price: number;
+  commission: { amount: number; currency: string };
+} {
+  if (order.quantity <= 0 || order.price === null || !Number.isFinite(order.price) || order.price <= 0) {
+    return false;
+  }
+  if ((order.assetCategory?.toUpperCase() ?? "STK") !== "STK") {
+    return false;
+  }
+  if (!order.commission || order.commission.amount >= 0) {
+    return false;
+  }
+  if (order.commission.currency.trim().toUpperCase() !== order.currency.trim().toUpperCase()) {
+    return false;
+  }
+  const gross = order.quantity * order.price;
+  return gross > 0 && Math.abs(Math.abs(order.commission.amount) / gross - 0.001) <= 1e-5;
+}
+
+function calendarDayDiff(laterDate: Date, earlierIsoDate: string): number {
+  const earlier = Date.parse(`${earlierIsoDate}T00:00:00Z`);
+  if (!Number.isFinite(earlier)) return Infinity;
+  return Math.round((Date.UTC(laterDate.getUTCFullYear(), laterDate.getUTCMonth(), laterDate.getUTCDate()) - earlier) / 86_400_000);
+}
+
 function readIbkrOrders(database: Database, integration: Integration) {
-  const flexOrders = readFlexOrders(database, integration);
-  const latestFlexDate = flexOrders.reduce(
-    (latest, order) =>
+  const flexRecords = readFlexOrderRecords(database, integration);
+  const executionRecords = readExecutionOrderRecords(database, integration);
+  const latestFlexDate = flexRecords.reduce(
+    (latest, { order }) =>
       latest === null || order.date > latest ? order.date : latest,
     null as Date | null,
   );
 
+  const dripExecutions = executionRecords
+    .map((record) => record.order)
+    .filter((order) => order.reinvestment);
+  const usedDripExecutions = new Set<number>();
+
+  let payouts: { date: string; currency: string; amount: number }[] | null = null;
+  const usedPayouts = new Set<number>();
+  const matchesDividendPayout = (order: IntegrationOrder): boolean => {
+    if (!isIbkrDripCommissionCandidate(order)) return false;
+    payouts ??= readIbkrNetDividendPayouts(database, integration);
+    const currency = order.currency.trim().toUpperCase();
+    const spent = order.quantity * order.price - order.commission.amount;
+    const oneStep = 0.0001 * order.price * 1.001;
+    let bestIndex = -1;
+    let bestDiff = Infinity;
+    for (const [index, payout] of payouts.entries()) {
+      if (usedPayouts.has(index) || payout.currency !== currency) continue;
+      const days = calendarDayDiff(order.date, payout.date);
+      if (days < 0 || days > 4) continue;
+      if (spent > payout.amount + 0.02 || spent + oneStep < payout.amount - 0.02) continue;
+      const diff = Math.abs(payout.amount - spent);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIndex = index;
+      }
+    }
+    if (bestIndex < 0) return false;
+    usedPayouts.add(bestIndex);
+    return true;
+  };
+
+  const flexOrders = flexRecords.map(({ order, explicitReinvestment }) => {
+    if (order.reinvestment || explicitReinvestment || order.quantity <= 0) return order;
+    const matchIndex = dripExecutions.findIndex((exec, index) =>
+      !usedDripExecutions.has(index) && sameExecutionFill(exec, order)
+    );
+    if (matchIndex >= 0) {
+      usedDripExecutions.add(matchIndex);
+      return { ...order, reinvestment: true as const };
+    }
+    return matchesDividendPayout(order) ? { ...order, reinvestment: true as const } : order;
+  });
+
   // Stored rows already have unique Flex trade keys or execution IDs. Equal
   // dates, quantities and prices do not mean two fills are the same trade.
   const merged = [...flexOrders, ...readIbkrStockGrants(database, integration)];
-  for (const order of readExecutionOrders(database, integration)) {
+  for (const { order, explicitExchange } of executionRecords) {
     if (latestFlexDate && order.date <= latestFlexDate) {
       continue;
     }
 
-    merged.push(order);
+    merged.push(
+      !order.reinvestment && !explicitExchange && matchesDividendPayout(order)
+        ? { ...order, reinvestment: true as const }
+        : order,
+    );
   }
 
   return merged.sort(

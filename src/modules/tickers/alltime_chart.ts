@@ -951,7 +951,7 @@ export async function loadAllTimeDataset(
   } else notes.push(`Index hidden: ${args.benchmarkSource?.unavailableReason ?? (funding.reason
     ? userErrorMessage(new Error(funding.reason))
     : "Deposit dates are missing. Wait for funding sync, then retry.")}`);
-  const purchaseDates = [...new Set(selected.filter(order => !isGiftReceipt(order)).map(order => dateOf(order.date)))].sort();
+  const purchaseDates = [...new Set(selected.filter(order => !isGiftReceipt(order) && !order.reinvestment).map(order => dateOf(order.date)))].sort();
   const saleDates = selectedChartSaleDates(args, histories);
   return { fundingReturnVersion: 6, ...(args.kind === "worth" ? { worthPositionsOnly: true as const } : {}), kind: args.kind, filter: args.filter, userId, label, bucketName: args.bucketName, points, purchaseDates, saleDates, notes: [...new Set(notes)], benchmarkIndex: "sp500", ...(benchmark ? { benchmark } : {}), ...(benchmarkInputsReady ? { benchmarkInputsReady, benchmarkPurchases: purchases, benchmarkValuations, benchmarkFundingBasis, ...(benchmarkGifts.length ? { benchmarkGifts } : {}) } : {}) };
 }

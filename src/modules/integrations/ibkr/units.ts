@@ -15,6 +15,14 @@ export function ibkrOptionMultiplier(instrument: Pick<IntegrationOrder, "ticker"
   throw new Error(`Missing contract multiplier for ${instrument.ticker}`);
 }
 
+export function isIbkrDripExchange(exchange: string | null | undefined): boolean {
+  return Boolean(exchange && /DRIP/i.test(exchange));
+}
+
+export function hasIbkrDripCode(notes: string | null | undefined): boolean {
+  return Boolean(notes && notes.split(/[;,\s]+/).includes("R"));
+}
+
 // Persist broker premiums unchanged, but expose per-contract prices to every
 // consumer, like Freedom24. Fees are already monetary amounts and stay intact.
 export function normalizeIbkrOrder(order: IntegrationOrder): IntegrationOrder {

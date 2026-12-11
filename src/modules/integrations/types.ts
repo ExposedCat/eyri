@@ -48,6 +48,7 @@ export type IntegrationOrder = {
   contractMultiplier?: number;
   // A share award/return moves securities without spending or receiving cash.
   receipt?: "gift";
+  reinvestment?: true;
   // Signed broker commission, normally negative; never add it to a live book
   // cost that already includes fees.
   commission?: { amount: number; currency: string };
