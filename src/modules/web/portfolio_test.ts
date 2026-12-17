@@ -796,3 +796,80 @@ Deno.test("loadUserTickerContext includes sells and accumulated realized positio
     db.close();
   }
 });
+
+Deno.test("web holdings table sorts by total P&L high-to-low by default and toggles columns htl/lth", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (startMarker: string, endMarker: string) => {
+    const from = source.indexOf(startMarker);
+    const to = source.indexOf(endMarker, from);
+    if (from < 0 || to < 0) throw new Error(`Missing marker: ${startMarker} -> ${endMarker}`);
+    return source.slice(from, to);
+  };
+
+  equal(source.includes('holdings: { key: "pnl", dir: "desc" }'), true);
+
+  const helpers = new Function(
+    "state",
+    "holdingTitle",
+    "escapeHtml",
+    "SORT_ARROW",
+    `${slice("function parsePeriodMonths(", "function renderPortfolioSubView(")}
+     return { parsePeriodMonths, sortTableRows, toggleTableSort, HOLDINGS_COLUMNS };`,
+  );
+
+  const state = {
+    tableSorts: {
+      holdings: { key: "pnl", dir: "desc" },
+    },
+  };
+  const { parsePeriodMonths, sortTableRows, toggleTableSort, HOLDINGS_COLUMNS } = helpers(
+    state,
+    (h: { label?: string | null; displayTicker?: string; ticker: string }) => h.label || h.displayTicker || h.ticker,
+    (value: string) => value,
+    "",
+  );
+
+  equal(parsePeriodMonths("1 year 1.8 month"), 13.8);
+  equal(parsePeriodMonths("7.4 month"), 7.4);
+  equal(parsePeriodMonths(null), null);
+
+  const rows = [
+    { ticker: "VUAA", displayTicker: "VUAA", label: "S&P 500", value: 12238, pnl: 446, returnPct: 3.78, dailyPnl: 271.95, dailyPct: 2.27, period: "1 year 1.8 month", openedAt: "2025-10-20" },
+    { ticker: "SPYL", displayTicker: "SPYL", label: "S&P 500", value: 11612, pnl: -611.37, returnPct: -5, dailyPnl: 261.17, dailyPct: 2.3, period: "7.4 month", openedAt: "2026-05-05" },
+    { ticker: "SMH", displayTicker: "SMH", label: "AI ETF", value: 5834, pnl: 60.82, returnPct: 1.05, dailyPnl: 336.62, dailyPct: 6.12, period: "6.3 month", openedAt: "2026-06-08" },
+    { ticker: "GOOGL", displayTicker: "GOOGL", label: "Alphabet", value: 1025, pnl: null, returnPct: null, dailyPnl: -12.4, dailyPct: -1.19, period: null, openedAt: null },
+  ];
+
+  deepStrictEqual(
+    sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
+    ["VUAA", "SMH", "SPYL", "GOOGL"],
+  );
+
+  toggleTableSort("holdings", "pnl", HOLDINGS_COLUMNS);
+  deepStrictEqual(state.tableSorts.holdings, { key: "pnl", dir: "asc" });
+  deepStrictEqual(
+    sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
+    ["SPYL", "SMH", "VUAA", "GOOGL"],
+  );
+
+  toggleTableSort("holdings", "held", HOLDINGS_COLUMNS);
+  deepStrictEqual(state.tableSorts.holdings, { key: "held", dir: "desc" });
+  deepStrictEqual(
+    sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
+    ["VUAA", "SPYL", "SMH", "GOOGL"],
+  );
+
+  toggleTableSort("holdings", "held", HOLDINGS_COLUMNS);
+  deepStrictEqual(state.tableSorts.holdings, { key: "held", dir: "asc" });
+  deepStrictEqual(
+    sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
+    ["SMH", "SPYL", "VUAA", "GOOGL"],
+  );
+
+  toggleTableSort("holdings", "ticker", HOLDINGS_COLUMNS);
+  deepStrictEqual(state.tableSorts.holdings, { key: "ticker", dir: "asc" });
+  deepStrictEqual(
+    sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
+    ["SMH", "GOOGL", "SPYL", "VUAA"],
+  );
+});

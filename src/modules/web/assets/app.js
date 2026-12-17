@@ -9,6 +9,7 @@
     "lime", "orange", "cyan", "magenta", "slate",
   ];
   const CHEVRON = `<svg class="dd-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+  const SORT_ARROW = `<svg class="sort-arrow" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
   const OCC_PATTERN = /^([A-Z]{1,6})\d{6}[CP]\d{8}$/;
   const LOCAL_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const HOLDINGS_PAGE_SIZE = 10;
@@ -74,6 +75,12 @@
     personalChartHandle: null,
     heatmapHandle: null,
     subViews: { alltime: "sold", positions: "holdings", worth: "allocation" },
+    tableSorts: {
+      holdings: { key: "pnl", dir: "desc" },
+      sold: { key: "pnl", dir: "desc" },
+      history: { key: "date", dir: "desc" },
+      rsu: { key: "date", dir: "asc" },
+    },
 
     activeSymbol: null,
     tickerRange: "1d",
@@ -1290,6 +1297,121 @@
     });
   }
 
+  function parsePeriodMonths(period) {
+    if (!period || typeof period !== "string") return null;
+    let total = 0;
+    let matched = false;
+    for (const [, value, unit] of period.matchAll(/(\d+(?:\.\d+)?)\s*(year|month|day)s?\b/gi)) {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed)) continue;
+      matched = true;
+      const normalized = unit.toLowerCase();
+      if (normalized === "year") total += parsed * 12;
+      else if (normalized === "month") total += parsed;
+      else if (normalized === "day") total += parsed / 30;
+    }
+    return matched ? total : null;
+  }
+
+  function compareSortValues(first, second, dir, type) {
+    const firstEmpty = first == null || (type === "string" ? first === "" : !Number.isFinite(first));
+    const secondEmpty = second == null || (type === "string" ? second === "" : !Number.isFinite(second));
+    if (firstEmpty && secondEmpty) return 0;
+    if (firstEmpty) return 1;
+    if (secondEmpty) return -1;
+    const diff = type === "string"
+      ? String(first).localeCompare(String(second), undefined, { sensitivity: "base" })
+      : first - second;
+    return dir === "desc" ? -diff : diff;
+  }
+
+  function sortTableRows(rows, sortState, columns) {
+    const column = columns.find((col) => col.key === sortState.key) || columns[0];
+    const type = column.type || "number";
+    const tieType = column.tieType || type;
+    return [...rows].sort((first, second) => {
+      const primary = compareSortValues(column.value(first), column.value(second), sortState.dir, type);
+      if (primary !== 0) return primary;
+      if (column.tie) {
+        const secondary = compareSortValues(column.tie(first), column.tie(second), sortState.dir, tieType);
+        if (secondary !== 0) return secondary;
+      }
+      return compareSortValues(first.ticker, second.ticker, "asc", "string");
+    });
+  }
+
+  function toggleTableSort(tableKey, colKey, columns) {
+    const current = state.tableSorts[tableKey];
+    const column = columns.find((col) => col.key === colKey);
+    if (!column) return;
+    if (current.key === colKey) {
+      current.dir = current.dir === "desc" ? "asc" : "desc";
+    } else {
+      current.key = colKey;
+      current.dir = column.defaultDir || "desc";
+    }
+  }
+
+  function renderSortableHead(tableKey, columns, sortState) {
+    return `<thead><tr>${columns.map((col) => {
+      const active = sortState.key === col.key;
+      const ariaSort = active ? (sortState.dir === "desc" ? "descending" : "ascending") : "none";
+      const classes = [
+        "sortable",
+        col.num ? "num" : "",
+        col.hideSm ? "hide-sm" : "",
+        active ? "sorted" : "",
+      ].filter(Boolean).join(" ");
+      const label = escapeHtml(col.label);
+      const inner = col.num
+        ? `${active ? SORT_ARROW : ""}<span>${label}</span>`
+        : `<span>${label}</span>${active ? SORT_ARROW : ""}`;
+      return `<th class="${classes}" aria-sort="${ariaSort}"><button type="button" class="sort-btn" data-sort-table="${tableKey}" data-sort-col="${col.key}">${inner}</button></th>`;
+    }).join("")}</tr></thead>`;
+  }
+
+  const HOLDINGS_COLUMNS = [
+    { key: "ticker", label: "Ticker", type: "string", defaultDir: "asc", value: (h) => holdingTitle(h), tie: (h) => h.displayTicker || h.ticker, tieType: "string" },
+    { key: "amount", label: "Shares", num: true, hideSm: true, value: (h) => h.amount },
+    { key: "averagePrice", label: "Avg cost", num: true, hideSm: true, value: (h) => h.averagePrice },
+    { key: "currentPrice", label: "Price", num: true, value: (h) => h.currentPrice },
+    { key: "value", label: "Value", num: true, value: (h) => h.value },
+    { key: "weightPct", label: "Weight", num: true, hideSm: true, value: (h) => h.weightPct },
+    { key: "dailyPnl", label: "Today", num: true, value: (h) => h.dailyPnl, tie: (h) => h.dailyPct },
+    { key: "pnl", label: "Total P&L", num: true, value: (h) => h.pnl, tie: (h) => h.returnPct },
+    { key: "held", label: "Held", num: true, hideSm: true, value: (h) => parsePeriodMonths(h.period), tie: (h) => (h.openedAt ? -Date.parse(h.openedAt) : null) },
+  ];
+
+  const SOLD_COLUMNS = [
+    { key: "ticker", label: "Ticker", type: "string", defaultDir: "asc", value: (p) => p.ticker },
+    { key: "pnl", label: "Realized P&L", num: true, value: (p) => p.pnl },
+    { key: "returnPct", label: "Return", num: true, value: (p) => p.returnPct },
+    { key: "held", label: "Held", num: true, hideSm: true, value: (p) => parsePeriodMonths(p.period) },
+  ];
+
+  const HISTORY_COLUMNS = [
+    { key: "date", label: "Date", type: "string", defaultDir: "desc", value: (p) => p.date },
+    { key: "ticker", label: "Ticker", type: "string", defaultDir: "asc", value: (p) => p.ticker },
+    { key: "amount", label: "Shares", num: true, hideSm: true, value: (p) => p.amount },
+    { key: "price", label: "Price", num: true, hideSm: true, value: (p) => p.price },
+    { key: "spent", label: "Spent", num: true, value: (p) => p.spent },
+  ];
+
+  const RSU_COLUMNS = [
+    { key: "date", label: "Vests", type: "string", defaultDir: "asc", value: (r) => r.date },
+    { key: "ticker", label: "Ticker", type: "string", defaultDir: "asc", value: (r) => r.ticker },
+    { key: "amount", label: "Units", num: true, value: (r) => r.amount },
+    { key: "value", label: "Value", num: true, value: (r) => r.value },
+    { key: "pnl", label: "Gain since grant", num: true, value: (r) => r.pnl, tie: (r) => r.returnPct },
+  ];
+
+  const PORTFOLIO_TABLE_COLUMNS = {
+    holdings: HOLDINGS_COLUMNS,
+    sold: SOLD_COLUMNS,
+    history: HISTORY_COLUMNS,
+    rsu: RSU_COLUMNS,
+  };
+
   function renderPortfolioSubView() {
     const body = $("portfolio-subview-body");
     const data = state.overview;
@@ -1308,7 +1430,7 @@
       return;
     }
     if (view === "holdings") {
-      const rows = data.holdings || [];
+      const rows = sortTableRows(data.holdings || [], state.tableSorts.holdings, HOLDINGS_COLUMNS);
       if (!rows.length) {
         body.innerHTML = emptyView("No open positions", "Nothing is held in this selection.");
         return;
@@ -1316,25 +1438,16 @@
       body.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
-            <thead>
-              <tr>
-                <th>Ticker</th>
-                <th class="num hide-sm">Shares</th>
-                <th class="num hide-sm">Avg cost</th>
-                <th class="num">Price</th>
-                <th class="num">Value</th>
-                <th class="num hide-sm">Weight</th>
-                <th class="num">Today</th>
-                <th class="num">Total P&amp;L</th>
-                <th class="num hide-sm">Held</th>
-              </tr>
-            </thead>
+            ${renderSortableHead("holdings", HOLDINGS_COLUMNS, state.tableSorts.holdings)}
             <tbody>
-              ${rows.map((holding) => `
+              ${rows.map((holding) => {
+                const title = holdingTitle(holding);
+                const sub = joinParts(holding.label ? holding.displayTicker : null, formatShortExpiry(holding.optionMeta?.expiry));
+                return `
                 <tr class="clickable" data-open-ticker="${escapeHtml(holdingOpenSymbol(holding))}">
-                  <td>
-                    <strong>${escapeHtml(holdingTitle(holding))}</strong>
-                    <span class="cell-sub">${escapeHtml(joinParts(holding.label ? holding.displayTicker : null, formatShortExpiry(holding.optionMeta?.expiry)))}</span>
+                  <td class="col-ticker">
+                    <strong class="cell-title" title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
+                    ${sub ? `<span class="cell-sub" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span>` : ""}
                   </td>
                   <td class="num hide-sm">${isNumber(holding.amount) ? holding.amount.toLocaleString("en-US", { maximumFractionDigits: 4 }) : "—"}</td>
                   <td class="num hide-sm">${formatMoney(holding.averagePrice)}</td>
@@ -1346,7 +1459,8 @@
                   <td class="num ${signClass(holding.dailyPnl)}">${formatSignedMoney(holding.dailyPnl)}<span class="cell-sub">${formatSignedPct(holding.dailyPct)}</span></td>
                   <td class="num ${signClass(holding.pnl)}"><strong>${formatSignedMoney(holding.pnl)}</strong><span class="cell-sub">${formatSignedPct(holding.returnPct)}</span></td>
                   <td class="num hide-sm" style="color:var(--text-3)">${escapeHtml(holding.period || "—")}</td>
-                </tr>`).join("")}
+                </tr>`;
+              }).join("")}
             </tbody>
           </table>
         </div>`;
@@ -1393,7 +1507,7 @@
           </div>
         </div>`;
     } else if (view === "sold") {
-      const sold = data.sold || [];
+      const sold = sortTableRows(data.sold || [], state.tableSorts.sold, SOLD_COLUMNS);
       if (!sold.length) {
         body.innerHTML = emptyView("Nothing sold yet", "Closed positions and their realized P&L appear here.");
         return;
@@ -1401,11 +1515,11 @@
       body.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Ticker</th><th class="num">Realized P&amp;L</th><th class="num">Return</th><th class="num hide-sm">Held</th></tr></thead>
+            ${renderSortableHead("sold", SOLD_COLUMNS, state.tableSorts.sold)}
             <tbody>
               ${sold.map((position) => `
                 <tr class="clickable" data-open-ticker="${escapeHtml(position.ticker)}">
-                  <td><strong>${escapeHtml(position.ticker)}</strong></td>
+                  <td class="col-ticker"><strong class="cell-title" title="${escapeHtml(position.ticker)}">${escapeHtml(position.ticker)}</strong></td>
                   <td class="num ${signClass(position.pnl)}"><strong>${formatSignedMoney(position.pnl)}</strong></td>
                   <td class="num ${signClass(position.returnPct)}">${formatSignedPct(position.returnPct)}</td>
                   <td class="num hide-sm" style="color:var(--text-3)">${escapeHtml(position.period || "—")}</td>
@@ -1427,12 +1541,12 @@
           </div>
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>Date</th><th>Ticker</th><th class="num hide-sm">Shares</th><th class="num hide-sm">Price</th><th class="num">Spent</th></tr></thead>
+              ${renderSortableHead("history", HISTORY_COLUMNS, state.tableSorts.history)}
               <tbody>
-                ${[...year.purchases].reverse().map((purchase) => `
+                ${sortTableRows(year.purchases, state.tableSorts.history, HISTORY_COLUMNS).map((purchase) => `
                   <tr class="clickable" data-open-ticker="${escapeHtml(purchase.ticker)}">
                     <td style="color:var(--text-2)">${escapeHtml(purchase.date)}</td>
-                    <td><strong>${escapeHtml(purchase.ticker)}</strong></td>
+                    <td class="col-ticker"><strong class="cell-title" title="${escapeHtml(purchase.ticker)}">${escapeHtml(purchase.ticker)}</strong></td>
                     <td class="num hide-sm">${purchase.amount.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
                     <td class="num hide-sm">${formatMoney(purchase.price)}</td>
                     <td class="num">${formatMoney(purchase.spent)}</td>
@@ -1442,19 +1556,20 @@
           </div>
         </div>`).join("");
     } else if (view === "rsu") {
-      const rows = (data.rsu?.vestings || []).flatMap((vesting) =>
+      const rawRows = (data.rsu?.vestings || []).flatMap((vesting) =>
         (vesting.positions || []).map((position) => ({ ...position, date: vesting.date, timeLeft: vesting.timeLeft }))
       );
+      const rows = sortTableRows(rawRows, state.tableSorts.rsu, RSU_COLUMNS);
       const total = data.rsu?.total;
       body.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Vests</th><th>Ticker</th><th class="num">Units</th><th class="num">Value</th><th class="num">Gain since grant</th></tr></thead>
+            ${renderSortableHead("rsu", RSU_COLUMNS, state.tableSorts.rsu)}
             <tbody>
               ${rows.map((row) => `
                 <tr class="clickable" data-open-ticker="${escapeHtml(row.ticker)}">
                   <td>${escapeHtml(row.date)}<span class="cell-sub">in ${escapeHtml(row.timeLeft)}</span></td>
-                  <td><strong>${escapeHtml(row.ticker)}</strong></td>
+                  <td class="col-ticker"><strong class="cell-title" title="${escapeHtml(row.ticker)}">${escapeHtml(row.ticker)}</strong></td>
                   <td class="num">${isNumber(row.amount) ? row.amount.toLocaleString("en-US") : "—"}</td>
                   <td class="num"><strong>${formatMoney(row.value)}</strong></td>
                   <td class="num ${signClass(row.pnl)}">${formatSignedMoney(row.pnl)}<span class="cell-sub">${formatSignedPct(row.returnPct)}</span></td>
@@ -1473,6 +1588,20 @@
           </table>
         </div>`;
     }
+
+    body.querySelectorAll("[data-sort-table]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const { sortTable, sortCol } = btn.dataset;
+        const columns = PORTFOLIO_TABLE_COLUMNS[sortTable];
+        if (!columns) return;
+        const preserveFocus = document.activeElement === btn;
+        toggleTableSort(sortTable, sortCol, columns);
+        renderPortfolioSubView();
+        if (preserveFocus) {
+          body.querySelector(`[data-sort-table="${sortTable}"][data-sort-col="${sortCol}"]`)?.focus();
+        }
+      });
+    });
 
     body.querySelectorAll("[data-open-ticker]").forEach((el) => {
       el.addEventListener("click", () => openTicker(el.dataset.openTicker));
