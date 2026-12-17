@@ -1136,3 +1136,43 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
   equal($("personal-hero-value").textContent, "$1120.00");
   equal($("personal-chart-tooltip").classList.contains("hidden"), true);
 });
+
+Deno.test("ticker title bar keeps market pulse on the same row and ellipsizes long names", async () => {
+  const css = await Deno.readTextFile(new URL("./assets/styles.css", import.meta.url));
+  const titleBarBlock = css.slice(css.indexOf(".ticker-title-bar {"), css.indexOf(".ticker-meta-line {"));
+  equal(titleBarBlock.includes("flex-wrap: nowrap;"), true);
+  equal(titleBarBlock.includes(".ticker-id { flex: 1 1 auto; min-width: 0; }"), true);
+  equal(titleBarBlock.includes(".ticker-id .ticker-sym-line h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"), true);
+  equal(css.includes(".market-pulse { flex-shrink: 0; white-space: nowrap;"), true);
+
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const from = source.indexOf("function renderTickerIdentity(");
+  const to = source.indexOf("function updateMarketCountdown(", from);
+  const elements = new Map<string, { textContent: string; title: string; classList: { toggle: () => void } }>();
+  const $ = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = { textContent: "", title: "", classList: { toggle: () => {} } };
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const renderTickerIdentity = new Function(
+    "$",
+    "state",
+    "labelForSymbol",
+    "prettyName",
+    "joinParts",
+    `${source.slice(from, to)}\nreturn renderTickerIdentity;`,
+  )(
+    $,
+    { activeSymbol: "CURE.L" },
+    () => ({ ticker: "CURE", label: "Pharma ETF" }),
+    (raw: string | null) => raw,
+    (...parts: Array<string | null>) => parts.filter(Boolean).join(" · "),
+  );
+  const fullName = "VanEck Genomics and Healthcare Innovators UCITS ETF";
+  renderTickerIdentity(fullName, "LSE", "CURE.L", false);
+  equal($("ticker-symbol").textContent, fullName);
+  equal($("ticker-symbol").title, fullName);
+});

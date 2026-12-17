@@ -2119,7 +2119,9 @@
     if (!symbolChanged) return;
     state.tickerData = null;
     const { ticker, label } = labelForSymbol(state.activeSymbol);
-    $("ticker-symbol").textContent = label || ticker || state.activeSymbol;
+    const heading = label || ticker || state.activeSymbol;
+    $("ticker-symbol").textContent = heading;
+    $("ticker-symbol").title = heading;
     $("ticker-label").classList.add("hidden");
     $("ticker-watch-btn").classList.add("hidden");
     $("ticker-compare-btn").classList.add("hidden");
@@ -2238,7 +2240,9 @@
   function clearTickerChart(message) {
     state.tickerData = null;
     const { ticker, label } = labelForSymbol(state.activeSymbol);
-    $("ticker-symbol").textContent = label || ticker || state.activeSymbol;
+    const heading = label || ticker || state.activeSymbol;
+    $("ticker-symbol").textContent = heading;
+    $("ticker-symbol").title = heading;
     $("ticker-label").classList.add("hidden");
     $("ticker-meta").textContent = "";
     $("ticker-watch-btn").classList.add("hidden");
@@ -2303,6 +2307,7 @@
     const badge = ticker || fallbackTicker;
     const name = derivative ? label || badge : realName || label || badge;
     $("ticker-symbol").textContent = name;
+    $("ticker-symbol").title = name;
     $("ticker-label").textContent = badge;
     $("ticker-label").classList.toggle("hidden", badge === name);
     return derivative
