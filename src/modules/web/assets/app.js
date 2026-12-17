@@ -1058,7 +1058,7 @@
     $("personal-hero-delta").innerHTML = skeleton("130px", 16);
     $("personal-hero-delta").className = "hero-delta";
     $("personal-hero-extra").textContent = "";
-    $("personal-hover-date").textContent = "";
+    $("personal-hero-date").textContent = "";
     $("personal-bench-readout").classList.add("hidden");
   }
 
@@ -1068,7 +1068,7 @@
     deltaEl.textContent = delta;
     deltaEl.className = `hero-delta ${deltaClass}`;
     $("personal-hero-extra").textContent = extra;
-    $("personal-hover-date").textContent = date;
+    $("personal-hero-date").textContent = date;
   }
 
   const POSITION_PERF_TTL_MS = 5 * 60_000;
@@ -1816,36 +1816,33 @@
     const summary = state.overview?.summary;
     const money = (value) => worth ? formatMoney(value, data.currency) : formatSignedMoney(value, data.currency);
 
-    const updateReadout = (point, hover = false) => {
-      const date = hover ? point.date : `${first.date} – ${last.date}${data.refreshing ? " · updating…" : ""}`;
-      if (worth) {
-        const diff = isNumber(point.value) && isNumber(first.value) ? point.value - first.value : null;
-        const diffPct = diff !== null && first.value ? (diff / first.value) * 100 : null;
-        setHero(
-          formatMoney(point.value, data.currency),
-          `${formatSignedMoney(diff, data.currency)} (${formatSignedPct(diffPct)})`,
-          signClass(diff),
-          "",
-          date,
-        );
-      } else {
-        const contributed = !hover && state.personalRange === "max" && isNumber(summary?.contributedCapital)
-          ? `on ${formatCompactMoney(summary.contributedCapital, data.currency)} invested`
-          : "";
-        const exFx = exFxHtml(point, data.currency);
-        if (mode === "pct") setHero(formatSignedPct(point.returnPct), formatSignedMoney(point.value, data.currency), signClass(point.value), exFx ? "" : contributed, date);
-        else setHero(formatSignedMoney(point.value, data.currency), formatSignedPct(point.returnPct), signClass(point.value), exFx ? "" : contributed, date);
-        if (exFx) $("personal-hero-extra").innerHTML = exFx;
-      }
+    const dateRange = `${first.date} – ${last.date}${data.refreshing ? " · updating…" : ""}`;
+    if (worth) {
+      const diff = isNumber(last.value) && isNumber(first.value) ? last.value - first.value : null;
+      const diffPct = diff !== null && first.value ? (diff / first.value) * 100 : null;
+      setHero(
+        formatMoney(last.value, data.currency),
+        `${formatSignedMoney(diff, data.currency)} (${formatSignedPct(diffPct)})`,
+        signClass(diff),
+        "",
+        dateRange,
+      );
+    } else {
+      const contributed = state.personalRange === "max" && isNumber(summary?.contributedCapital)
+        ? `on ${formatCompactMoney(summary.contributedCapital, data.currency)} invested`
+        : "";
+      const exFx = exFxHtml(last, data.currency);
+      if (mode === "pct") setHero(formatSignedPct(last.returnPct), formatSignedMoney(last.value, data.currency), signClass(last.value), exFx ? "" : contributed, dateRange);
+      else setHero(formatSignedMoney(last.value, data.currency), formatSignedPct(last.returnPct), signClass(last.value), exFx ? "" : contributed, dateRange);
+      if (exFx) $("personal-hero-extra").innerHTML = exFx;
+    }
 
-      const benchEl = $("personal-bench-readout");
-      const benchValue = mode === "pct" ? point.benchmarkReturnPct : point.benchmarkValue;
-      benchEl.classList.toggle("hidden", !(data.hasBenchmark && isNumber(benchValue)));
-      if (data.hasBenchmark && isNumber(benchValue)) {
-        benchEl.textContent = `${data.benchmarkLabel || "Benchmark"} ${mode === "pct" ? formatSignedPct(benchValue) : money(benchValue)}`;
-      }
-    };
-    updateReadout(last, false);
+    const benchEl = $("personal-bench-readout");
+    const benchValue = mode === "pct" ? last.benchmarkReturnPct : last.benchmarkValue;
+    benchEl.classList.toggle("hidden", !(data.hasBenchmark && isNumber(benchValue)));
+    if (data.hasBenchmark && isNumber(benchValue)) {
+      benchEl.textContent = `${data.benchmarkLabel || "Benchmark"} ${mode === "pct" ? formatSignedPct(benchValue) : money(benchValue)}`;
+    }
 
     renderPersonalAlert();
     const notesEl = $("personal-chart-notes");
@@ -1867,10 +1864,8 @@
       onHover: (info) => {
         if (!info) {
           tooltip.classList.add("hidden");
-          updateReadout(last, false);
           return;
         }
-        updateReadout(info.point, true);
         const point = info.point;
         const tradeBadges = [
           info.isBuyDate ? '<span style="color:var(--amber)">Buy day</span>' : "",
@@ -2134,7 +2129,6 @@
     $("ticker-change-badge").innerHTML = skeleton("120px", 16);
     $("ticker-change-badge").className = "hero-delta";
     $("ticker-extended-pill").classList.add("hidden");
-    $("ticker-hover-info").textContent = "";
     $("market-state-pill").className = "pulse-head";
     $("market-state-label").innerHTML = skeleton("96px");
     $("market-state-detail").textContent = "";
@@ -2415,15 +2409,11 @@
     const ms = chart.marketStatus;
     renderMarketStatus(ms);
 
-    const renderPriceHeader = (priceVal, chgVal, chgPctVal, hoverText = "") => {
-      $("ticker-price").textContent = formatPrice(priceVal);
-      $("ticker-currency").textContent = chart.currency;
-      const badge = $("ticker-change-badge");
-      badge.textContent = `${isNumber(chgVal) ? (chgVal >= 0 ? "+" : "") + formatPrice(chgVal) : "—"} (${formatSignedPct(chgPctVal)})`;
-      badge.className = `hero-delta ${signClass(chgPctVal)}`;
-      $("ticker-hover-info").textContent = hoverText;
-    };
-    renderPriceHeader(chart.regularPrice, chart.regularChange, chart.regularChangePct);
+    $("ticker-price").textContent = formatPrice(chart.regularPrice);
+    $("ticker-currency").textContent = chart.currency;
+    const badge = $("ticker-change-badge");
+    badge.textContent = `${isNumber(chart.regularChange) ? (chart.regularChange >= 0 ? "+" : "") + formatPrice(chart.regularChange) : "—"} (${formatSignedPct(chart.regularChangePct)})`;
+    badge.className = `hero-delta ${signClass(chart.regularChangePct)}`;
 
     const extEl = $("ticker-extended-pill");
     if (chart.extended) {
@@ -2447,7 +2437,6 @@
       state.tickerChartHandle = null;
     } else {
       const tooltip = $("ticker-chart-tooltip");
-      const baseRef = chart.intraday && chart.previousClose !== null ? chart.previousClose : chart.bars[0].open;
       const config = {
         bars: chart.bars,
         intraday: chart.intraday,
@@ -2466,14 +2455,10 @@
         onHover: (info) => {
           if (!info) {
             tooltip.classList.add("hidden");
-            renderPriceHeader(chart.regularPrice, chart.regularChange, chart.regularChangePct);
             return;
           }
           const bar = info.bar;
-          const delta = baseRef ? bar.close - baseRef : null;
-          const deltaPct = baseRef ? (delta / baseRef) * 100 : null;
           const timeLabel = chart.intraday ? formatLocalDateTime(bar.time) : bar.date;
-          renderPriceHeader(bar.close, delta, deltaPct, timeLabel);
 
           const sessionTag = chart.intraday && bar.session !== "regular"
             ? `<span style="color:${bar.session === "pre" ? "var(--amber)" : "var(--indigo)"}">${bar.session === "pre" ? "Pre-market" : "After-hours"}</span>`

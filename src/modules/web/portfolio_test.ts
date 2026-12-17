@@ -895,3 +895,244 @@ Deno.test("web holdings table sorts by total P&L high-to-low by default and togg
     ["SMH", "GOOGL", "SPYL", "VUAA"],
   );
 });
+
+Deno.test("chart hover updates only the tooltip while keeping top header prices fixed to current", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (startMarker: string, endMarker: string) => {
+    const from = source.indexOf(startMarker);
+    const to = source.indexOf(endMarker, from);
+    if (from < 0 || to < 0) throw new Error(`Missing marker: ${startMarker} -> ${endMarker}`);
+    return source.slice(from, to);
+  };
+
+  type StubEl = {
+    textContent: string;
+    innerHTML: string;
+    className: string;
+    disabled: boolean;
+    offsetWidth: number;
+    offsetHeight: number;
+    style: Record<string, string>;
+    dataset: Record<string, string>;
+    classes: Set<string>;
+    classList: {
+      add: (...names: string[]) => void;
+      remove: (...names: string[]) => void;
+      toggle: (name: string, force?: boolean) => void;
+      contains: (name: string) => boolean;
+    };
+    querySelector: () => null;
+    addEventListener: () => void;
+  };
+  const makeEl = (): StubEl => {
+    const classes = new Set<string>();
+    return {
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      disabled: false,
+      offsetWidth: 160,
+      offsetHeight: 80,
+      style: {},
+      dataset: {},
+      classes,
+      classList: {
+        add: (...names: string[]) => {
+          for (const name of names) classes.add(name);
+        },
+        remove: (...names: string[]) => {
+          for (const name of names) classes.delete(name);
+        },
+        toggle: (name: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains: (name: string) => classes.has(name),
+      },
+      querySelector: () => null,
+      addEventListener: () => {},
+    };
+  };
+  const elements = new Map<string, StubEl>();
+  const $ = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = makeEl();
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const pctBtn = makeEl();
+  const captured: Record<string, { onHover: (info: unknown) => void }> = {};
+  const state = {
+    currency: "USD",
+    mainView: "ticker",
+    activeSymbol: "AAPL",
+    personalSection: "worth",
+    personalRange: "max",
+    personalUnit: "value",
+    personalShowKp: true,
+    personalShowBuys: true,
+    personalShowSells: true,
+    personalChartHandle: null,
+    personalData: {
+      currency: "USD",
+      refreshing: false,
+      hasBenchmark: true,
+      benchmarkLabel: "S&P 500",
+      points: [
+        { date: "2026-01-02", value: 1000, returnPct: 0, benchmarkValue: 1000, benchmarkReturnPct: 0 },
+        { date: "2026-01-05", value: 1120, returnPct: 12, benchmarkValue: 1050, benchmarkReturnPct: 5 },
+      ],
+      purchaseDates: [],
+      saleDates: [],
+      notes: [],
+    },
+    overview: { summary: { contributedCapital: 1000 } },
+    tickerData: {
+      symbol: "AAPL",
+      name: "Apple Inc.",
+      exchange: "NASDAQ",
+      instrumentType: "EQUITY",
+      currency: "USD",
+      intraday: false,
+      previousClose: 220,
+      regularPrice: 230.5,
+      regularChange: 10.5,
+      regularChangePct: 4.77,
+      extended: null,
+      marketStatus: { state: "REGULAR", label: "Open" },
+      stats: { fiftyTwoWeekLow: 180, fiftyTwoWeekHigh: 250 },
+      bars: [
+        { time: Date.parse("2026-01-02"), date: "2026-01-02", open: 200, high: 205, low: 198, close: 202, volume: 1000, session: "regular" },
+        { time: Date.parse("2026-01-05"), date: "2026-01-05", open: 225, high: 232, low: 224, close: 230.5, volume: 1200, session: "regular" },
+      ],
+      dividends: [],
+      splits: [],
+    },
+    tickerContext: { trades: [], currency: "USD" },
+    tickerEarningsSymbol: "AAPL",
+    tickerEarnings: null,
+    earningsCache: new Map(),
+    tickerShowKp: true,
+    tickerShowExt: true,
+    tickerShowTrades: true,
+    tickerChartHandle: null,
+  };
+
+  const { renderPersonalChart, renderTickerView } = new Function(
+    "$",
+    "document",
+    "window",
+    "state",
+    "isNumber",
+    "escapeHtml",
+    "signClass",
+    "formatPrice",
+    "formatMoney",
+    "formatSignedMoney",
+    "formatCompactMoney",
+    "formatSignedPct",
+    "formatVolume",
+    "formatLocalDateTime",
+    "formatEps",
+    "filterPersonalPointsByRange",
+    "rebasePersonalPoints",
+    "exFxHtml",
+    "renderPersonalAlert",
+    "isChartWarningNote",
+    "renderNoticeLines",
+    "renderTickerIdentity",
+    "watchedSymbols",
+    "renderCompareButton",
+    "renderMarketStatus",
+    "summarizeBarTrades",
+    "renderPositionCard",
+    "loadTickerEarnings",
+    "renderTickerHoldings",
+    "DERIVATIVE_TYPES",
+    "OCC_PATTERN",
+    "LOCAL_TZ",
+    `${slice("function setHero(", "const POSITION_PERF_TTL_MS =")}
+     ${slice("function renderPersonalChart(", "function snapshotSymbols(")}
+     ${slice("function renderTickerView(", "function summarizeBarTrades(")}
+     return { renderPersonalChart, renderTickerView };`,
+  )(
+    $,
+    { querySelector: () => pctBtn, querySelectorAll: () => [] },
+    {
+      EyriCharts: {
+        createPersonalChart: (_canvas: unknown, cfg: { onHover: (info: unknown) => void }) => {
+          captured.personal = cfg;
+          return { update: () => {}, destroy: () => {} };
+        },
+        createTickerChart: (_canvas: unknown, cfg: { onHover: (info: unknown) => void }) => {
+          captured.ticker = cfg;
+          return { update: () => {}, destroy: () => {} };
+        },
+      },
+    },
+    state,
+    (v: unknown): v is number => typeof v === "number" && Number.isFinite(v),
+    (s: string) => String(s),
+    (v: number | null) => (v == null ? "" : v > 0 ? "pos" : v < 0 ? "neg" : ""),
+    (v: number | null) => (v == null ? "—" : v.toFixed(2)),
+    (v: number | null) => (v == null ? "—" : `$${v.toFixed(2)}`),
+    (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : "-"}$${Math.abs(v).toFixed(2)}`),
+    (v: number | null) => (v == null ? "—" : `$${v.toFixed(0)}`),
+    (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`),
+    (v: number) => String(v),
+    (t: number) => String(t),
+    (v: number) => v.toFixed(2),
+    (pts: unknown[]) => pts,
+    (pts: unknown[]) => pts,
+    () => "",
+    () => {},
+    () => false,
+    () => {},
+    () => "Apple Inc. · NASDAQ",
+    () => [],
+    () => {},
+    () => {},
+    () => [],
+    () => {},
+    () => {},
+    () => {},
+    new Set(["OPTION", "FUTURE", "WARRANT"]),
+    /^([A-Z]+)\d{6}[CP]\d{8}$/,
+    "UTC",
+  );
+
+  renderTickerView();
+  equal($("ticker-price").textContent, "230.50");
+  equal($("ticker-change-badge").textContent, "+10.50 (+4.77%)");
+
+  captured.ticker.onHover({ bar: state.tickerData.bars[0], x: 40, y: 50, width: 400, height: 200 });
+  equal($("ticker-price").textContent, "230.50");
+  equal($("ticker-change-badge").textContent, "+10.50 (+4.77%)");
+  equal($("ticker-chart-tooltip").classList.contains("hidden"), false);
+  equal($("ticker-chart-tooltip").innerHTML.includes("202.00"), true);
+
+  captured.ticker.onHover(null);
+  equal($("ticker-price").textContent, "230.50");
+  equal($("ticker-chart-tooltip").classList.contains("hidden"), true);
+
+  renderPersonalChart();
+  equal($("personal-hero-value").textContent, "$1120.00");
+  equal($("personal-hero-date").textContent, "2026-01-02 – 2026-01-05");
+  equal($("personal-bench-readout").textContent, "S&P 500 $1050.00");
+
+  captured.personal.onHover({ point: state.personalData.points[0], x: 40, y: 50, width: 400, height: 200 });
+  equal($("personal-hero-value").textContent, "$1120.00");
+  equal($("personal-hero-date").textContent, "2026-01-02 – 2026-01-05");
+  equal($("personal-bench-readout").textContent, "S&P 500 $1050.00");
+  equal($("personal-chart-tooltip").classList.contains("hidden"), false);
+  equal($("personal-chart-tooltip").innerHTML.includes("$1000.00"), true);
+
+  captured.personal.onHover(null);
+  equal($("personal-hero-value").textContent, "$1120.00");
+  equal($("personal-chart-tooltip").classList.contains("hidden"), true);
+});
