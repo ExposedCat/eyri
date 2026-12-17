@@ -308,3 +308,95 @@ Deno.test("portfolio commands fetch live equity and CFD cash but not equity orde
     db.close();
   }
 });
+
+Deno.test("Trading 212 fetchPortfolio applies FIFO open cost basis from cached order history without extra API calls", async () => {
+  const db = new Database(":memory:");
+  const fetch = globalThis.fetch;
+  let orderApiCalls = 0;
+  try {
+    ensureSchema(db);
+    db.exec("INSERT INTO users (user_id) VALUES (1)");
+    const created = createIntegration({
+      database: db,
+      userId: 1,
+      kind: "t212",
+      credentials: { apiKey: "fifo-cache", secretKey: "secret" },
+    });
+    ok(created.success && created.data);
+    const integration = created.data;
+    globalThis.fetch = (input) => {
+      const url = String(input);
+      if (url.includes("history/orders")) {
+        orderApiCalls++;
+        return Promise.resolve(Response.json({
+          items: [
+            {
+              order: { instrument: { ticker: "ACME_US_EQ", currency: "USD" }, side: "SELL" },
+              fill: {
+                id: 3,
+                quantity: 4,
+                price: 6,
+                filledAt: "2026-01-03T12:00:00Z",
+                type: "TRADE",
+                walletImpact: { currency: "EUR", netValue: 24, fxRate: 1, realisedProfitLoss: 0.8, taxes: [] },
+              },
+            },
+            {
+              order: { instrument: { ticker: "ACME_US_EQ", currency: "USD" }, side: "BUY" },
+              fill: {
+                id: 2,
+                quantity: 4,
+                price: 6,
+                filledAt: "2026-01-02T12:00:00Z",
+                type: "TRADE",
+                walletImpact: { currency: "EUR", netValue: 24, fxRate: 1, taxes: [] },
+              },
+            },
+            {
+              order: { instrument: { ticker: "ACME_US_EQ", currency: "USD" }, side: "BUY" },
+              fill: {
+                id: 1,
+                quantity: 1,
+                price: 5,
+                filledAt: "2026-01-01T12:00:00Z",
+                type: "TRADE",
+                walletImpact: { currency: "EUR", netValue: 5, fxRate: 1, taxes: [] },
+              },
+            },
+          ],
+          nextPagePath: null,
+        }));
+      }
+      if (url.includes("transactions")) {
+        return Promise.resolve(Response.json({ items: [], nextPagePath: null }));
+      }
+      return Promise.resolve(Response.json([{
+        instrument: { ticker: "ACME_US_EQ", currency: "USD" },
+        quantity: 1,
+        averagePricePaid: 5.8,
+        currentPrice: 6,
+        createdAt: "2026-01-01T12:00:00Z",
+        walletImpact: {
+          currency: "EUR",
+          totalCost: 5.8,
+          currentValue: 6,
+          unrealizedProfitLoss: 0.2,
+        },
+      }]));
+    };
+
+    await trading212Adapter.fetchOrderHistory(db, integration);
+    equal(orderApiCalls, 1);
+
+    const [position] = await trading212Adapter.fetchPortfolio(db, integration);
+    equal(orderApiCalls, 1);
+    equal(position.averageUnitPrice, 6);
+    equal(position.totalInput, 6);
+    equal(position.unrealizedPnl, 0);
+    equal(position.brokerValuations?.[0].totalInput, 6);
+    equal(position.brokerValuations?.[0].unrealizedPnl, 0);
+  } finally {
+    globalThis.fetch = fetch;
+    db.close();
+  }
+});

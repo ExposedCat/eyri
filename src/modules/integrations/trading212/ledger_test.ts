@@ -318,24 +318,32 @@ Deno.test("account return reconciles deposits, broker value, cash and every posi
   );
 });
 
-Deno.test("sell fills retain broker realized result and historical wallet currency instead of price-only FIFO", () => {
-  const fill = (side: "BUY" | "SELL") =>
+Deno.test("sell fills use FIFO lot costs in historical wallet currency instead of average-cost realisedProfitLoss", () => {
+  const fill = (
+    id: number,
+    side: "BUY" | "SELL",
+    filledAt: string,
+    quantity: number,
+    price: number,
+    netValue: number,
+    realisedProfitLoss?: number,
+  ) =>
     toTrading212Order(integration, {
       order: {
         side,
         instrument: { ticker: "TEST_US_EQ", currency: "USD", isin: "TEST" },
       },
       fill: {
-        id: side === "BUY" ? 1 : 2,
-        filledAt: side === "BUY" ? "2026-01-01" : "2026-01-02",
+        id,
+        filledAt,
         type: "TRADE",
-        quantity: 1,
-        price: side === "BUY" ? 100 : 110,
+        quantity,
+        price,
         walletImpact: {
           currency: "EUR",
-          netValue: side === "BUY" ? 80 : 89,
+          netValue,
           fxRate: 1.25,
-          realisedProfitLoss: side === "BUY" ? undefined : 9.5,
+          realisedProfitLoss,
           taxes: [{
             name: "CURRENCY_CONVERSION_FEE",
             quantity: -.5,
@@ -344,13 +352,29 @@ Deno.test("sell fills retain broker realized result and historical wallet curren
         },
       },
     })!;
-  const sell = fill("SELL");
+  const sell = fill(2, "SELL", "2026-01-02", 1, 110, 89, 9.5);
   equal(sell.walletImpact?.netValue, 89);
-  const sold = buildIntegratedSoldPerformances([fill("BUY"), sell]);
+  const sold = buildIntegratedSoldPerformances([
+    fill(1, "BUY", "2026-01-01", 1, 100, 80),
+    sell,
+  ]);
   equal(sold[0].currency, "EUR");
-  equal(sold[0].realizedPnl, 9.5);
-  equal(sold[0].proceeds, 89.5);
+  equal(sold[0].realizedPnl, 9);
+  equal(sold[0].proceeds, 89);
   equal(sold[0].cost, 80);
+
+  // Multi-lot partial sale: buy 1x5 EUR, buy 4x6 EUR, sell 4x6 EUR.
+  // FIFO sells oldest 1x5 + 3x6 = 23 EUR for +1 EUR profit instead of broker avg-cost 0.8 EUR.
+  const partialSold = buildIntegratedSoldPerformances([
+    fill(10, "BUY", "2026-02-01", 1, 5, 5),
+    fill(11, "BUY", "2026-02-02", 4, 6, 24),
+    fill(12, "SELL", "2026-02-03", 4, 6, 24, 0.8),
+  ]);
+  equal(partialSold[0].currency, "EUR");
+  equal(partialSold[0].cost, 23);
+  equal(partialSold[0].proceeds, 24);
+  equal(partialSold[0].realizedPnl, 1);
+
   throws(
     () => buildIntegratedSoldPerformances([sell]),
     /Missing purchase history/,

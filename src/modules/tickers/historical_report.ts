@@ -117,7 +117,18 @@ export function buildHistoricalReportSeries(
   };
   const value = (cash: Cash, date: string) => [...cash].reduce((sum, [currency, amount]) =>
     sum + (amount === 0 ? 0 : amount * factor(currency, date)), 0);
-  type Lot = { instrument: string; integrationId: number; quantity: number; unitCost: number; currency: string; selected: boolean; multiplier: number; atCost: boolean };
+  type Lot = {
+    instrument: string;
+    integrationId: number;
+    quantity: number;
+    unitCost: number;
+    nativeUnitCost: number;
+    hasWallet: boolean;
+    currency: string;
+    selected: boolean;
+    multiplier: number;
+    atCost: boolean;
+  };
   const lots = new Map<string, Lot[]>(), prices = new Map<string, number>();
   const barIndices = new Map<string, number>(), splitIndices = new Map<string, number>();
   const realized = new Map<string, number>();
@@ -133,7 +144,7 @@ export function buildHistoricalReportSeries(
       while (splitIndex < history.splits.length && history.splits[splitIndex].date <= date) {
         const split = history.splits[splitIndex++];
         for (const list of lots.values()) for (const lot of list) if (lot.instrument === instrument) {
-          lot.quantity *= split.ratio; lot.unitCost /= split.ratio;
+          lot.quantity *= split.ratio; lot.unitCost /= split.ratio; lot.nativeUnitCost /= split.ratio;
         }
       }
       splitIndices.set(instrument, splitIndex);
@@ -148,7 +159,7 @@ export function buildHistoricalReportSeries(
         const separateWalletFx = Boolean(order.walletImpact && nativeFxIds.has(order.integrationId));
         let fee = 0;
         try {
-          fee = separateWalletFx
+          fee = order.walletImpact
             ? walletTradeFeeInInstrumentCurrency(order)
             : order.commission ? order.commission.currency === order.currency ? order.commission.amount
             : order.commission.amount * factor(order.commission.currency, date) / factor(order.currency, date) : 0;
@@ -157,9 +168,13 @@ export function buildHistoricalReportSeries(
           if (!(error instanceof UserFacingError) || error.code !== "chart_rate") throw error;
           note("Foreign-currency fees excluded: conversion rate missing.");
         }
+        const wallet = separateWalletFx ? undefined : order.walletImpact;
+        const nativeUnitCost = order.price - fee / order.quantity;
         list.push({ instrument, integrationId: order.integrationId, quantity: order.quantity,
-          unitCost: order.walletImpact && !separateWalletFx ? order.walletImpact.netValue / order.quantity : order.price - fee / order.quantity,
-          currency: separateWalletFx ? order.currency : order.walletImpact?.currency ?? order.currency, selected: included,
+          unitCost: wallet ? wallet.netValue / order.quantity : nativeUnitCost,
+          nativeUnitCost,
+          hasWallet: Boolean(wallet),
+          currency: wallet?.currency ?? order.currency, selected: included,
           multiplier: historicalQuoteMultiplier(args.positions.find(position => key(position) === instrument) ?? order), atCost: isCfdAllocation(order) });
       } else {
         let left = -order.quantity;
@@ -171,11 +186,20 @@ export function buildHistoricalReportSeries(
           const lot = list[0], quantity = Math.min(left, lot.quantity), fraction = quantity / -order.quantity;
           if (lot.selected) {
             const wallet = separateWalletFx ? undefined : order.walletImpact;
-            const proceeds = wallet ? wallet.netValue * fraction
-              : quantity * order.price + sellFee * fraction;
-            const realizedCurrency = wallet?.realisedProfitLoss !== undefined ? wallet.currency : lot.currency;
-            add(realized, realizedCurrency, wallet?.realisedProfitLoss !== undefined
-              ? wallet.realisedProfitLoss * fraction : proceeds - quantity * lot.unitCost);
+            if (wallet) {
+              const proceeds = wallet.netValue * fraction;
+              const cost = lot.hasWallet
+                ? lot.currency === wallet.currency
+                  ? quantity * lot.unitCost
+                  : (quantity * lot.nativeUnitCost) / wallet.fxRate
+                : wallet.realisedProfitLoss !== undefined
+                ? proceeds - wallet.realisedProfitLoss * fraction
+                : (quantity * lot.nativeUnitCost) / wallet.fxRate;
+              add(realized, wallet.currency, proceeds - cost);
+            } else {
+              const proceeds = quantity * order.price + sellFee * fraction;
+              add(realized, lot.currency, proceeds - quantity * lot.unitCost);
+            }
           }
           lot.quantity -= quantity; left -= quantity;
           if (lot.quantity < 1e-7) list.shift();

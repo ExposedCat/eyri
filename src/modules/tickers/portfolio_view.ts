@@ -28,6 +28,7 @@ import { buildBucketCashAccounts, excludeBucketCapital } from "./bucket_funding.
 import { userErrorMessage } from "../../utils/user_error.ts";
 import { isTrading212ExportPending } from "../integrations/trading212/sync_status.ts";
 import { reconcileHistory } from "./history_reconciliation.ts";
+import { applyFifoPositionCostBasis, readSplitsByTicker } from "./fifo.ts";
 import { fillMissingDailyPnl } from "../market_data/daily_pnl.ts";
 import { sharedYahooHistoryCache } from "../market_data/yahoo.ts";
 
@@ -188,13 +189,18 @@ async function loadPortfolioView(
             )
             : [],
         ]);
-        const livePositions = (options.dailyPnl && fetchers.dailyPnl
+        const rawLivePositions = (options.dailyPnl && fetchers.dailyPnl
           ? await fetchers.dailyPnl(db, ownerPositions)
           : ownerPositions).map((p) => scalePosition(p, share));
         const sourceOrders = applyBucketAllocations(
           ownerOrders,
           readBucketAllocations(db, ownerId),
         ).map((o) => scaleOrder(o, share));
+        const livePositions = sourceOrders.length > 0
+          ? applyFifoPositionCostBasis(rawLivePositions, sourceOrders, {
+            splitsByTicker: readSplitsByTicker(db, rawLivePositions),
+          })
+          : rawLivePositions;
         // Broker imports can migrate legacy CFD assignments to purchase keys.
         assignments = readBucketAssignments(db, ownerId);
         const wholeAccount = bucketName === null && names.has(null) &&

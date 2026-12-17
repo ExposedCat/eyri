@@ -20,6 +20,7 @@ import {
   historicalQuoteMultiplier,
   yahooOptionContract,
 } from "../../market_data/options.ts";
+import { applyFifoPositionCostBasis, readSplitsByTicker } from "../../tickers/fifo.ts";
 
 const COMPLETED_ORDER_STATUS = 21;
 const BUY_OPERATION = 1;
@@ -249,63 +250,6 @@ function toIntegrationOrders(
   return [make(date, quantity, price)];
 }
 
-function getPositionOrderKey(ticker: string, currency: string) {
-  return `${ticker.trim().toUpperCase()}:${currency.trim().toUpperCase()}`;
-}
-
-function getOpenLotDate(
-  position: IntegrationPortfolioPosition,
-  orders: IntegrationOrder[],
-) {
-  const matchingOrders = orders
-    .filter(
-      (order) =>
-        getPositionOrderKey(order.ticker, order.currency) ===
-          getPositionOrderKey(position.ticker, position.currency),
-    )
-    .sort((a, b) => a.date.getTime() - b.date.getTime());
-  const lots: { quantity: number; date: Date }[] = [];
-
-  for (const order of matchingOrders) {
-    if (order.quantity > 0) {
-      lots.push({
-        quantity: order.quantity,
-        date: order.date,
-      });
-      continue;
-    }
-
-    let remainingSellQuantity = Math.abs(order.quantity);
-    while (remainingSellQuantity > 0 && lots.length > 0) {
-      const lot = lots[0];
-      const consumedQuantity = Math.min(lot.quantity, remainingSellQuantity);
-      lot.quantity -= consumedQuantity;
-      remainingSellQuantity -= consumedQuantity;
-      if (lot.quantity <= 0) {
-        lots.shift();
-      }
-    }
-  }
-
-  const targetQuantity = Math.abs(position.amount);
-  let remainingQuantity = targetQuantity;
-  let openedAt: Date | null = null;
-  for (
-    let index = lots.length - 1;
-    index >= 0 && remainingQuantity > 0;
-    index--
-  ) {
-    const lot = lots[index];
-    const usedQuantity = Math.min(lot.quantity, remainingQuantity);
-    if (usedQuantity > 0 && (!openedAt || lot.date < openedAt)) {
-      openedAt = lot.date;
-    }
-    remainingQuantity -= usedQuantity;
-  }
-
-  return openedAt;
-}
-
 async function fetchPortfolioResponse(integration: Integration) {
   const credentials = parseFreedom24Credentials(integration.credentials);
   const response = await makeTradernetApiRequest<Freedom24PortfolioResponse>(
@@ -485,7 +429,7 @@ export const freedom24Adapter: IntegrationAdapter = {
   fetchAccountPerformance(_database, integration, positions) {
     return fetchFreedom24AccountPerformance(integration, positions);
   },
-  async fetchPortfolio(_database: Database, integration: Integration) {
+  async fetchPortfolio(database: Database, integration: Integration) {
     const [portfolioResponse, rawOrders] = await Promise.all([
       fetchPortfolioResponse(integration),
       fetchOrderHistoryResponse(integration),
@@ -493,28 +437,14 @@ export const freedom24Adapter: IntegrationAdapter = {
     const orders = mapIntegrationOrderHistory(integration, rawOrders);
     const rawPositions = portfolioResponse.result?.ps?.pos ?? [];
     const quotePrices = await fetchQuotePrices(integration, rawPositions);
+    const mappedPositions = rawPositions.flatMap((position) => {
+      const mapped = toPortfolioPosition(integration, position, quotePrices);
+      return mapped ? [mapped] : [];
+    });
 
-    return (
-      rawPositions
-        .flatMap((position) => {
-          const mapped = toPortfolioPosition(
-            integration,
-            position,
-            quotePrices,
-          );
-          if (!mapped) {
-            return [];
-          }
-
-          return [
-            {
-              ...mapped,
-              openedAt: getOpenLotDate(mapped, orders) ?? mapped.openedAt,
-            },
-          ];
-        })
-        .sort((a, b) => a.ticker.localeCompare(b.ticker)) ?? []
-    );
+    return applyFifoPositionCostBasis(mappedPositions, orders, {
+      splitsByTicker: readSplitsByTicker(database, mappedPositions),
+    }).sort((a, b) => a.ticker.localeCompare(b.ticker));
   },
 
   fetchOrderHistory(_database: Database, integration: Integration) {

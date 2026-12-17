@@ -619,3 +619,57 @@ Deno.test("IBKR detects DRIP from gateway exchange, preserves it across Flex imp
     db.close();
   }
 });
+
+Deno.test("IBKR open holdings use FIFO remaining lot cost after partial sales instead of broker average cost", async () => {
+  const db = new Database(":memory:");
+  const original = ibkrSessions.run;
+  class Api extends EventEmitter {
+    reqManagedAccts() { this.emit(EventName.managedAccounts, "U1"); }
+    reqAccountUpdates(subscribe: boolean) {
+      if (!subscribe) return;
+      this.emit(EventName.updatePortfolio, { conId: 500, symbol: "ACME", secType: "STK", currency: "USD" }, 1, 6, 6, 5.8, 0.2, 0.8, "U1");
+      this.emit(EventName.accountDownloadEnd, "U1");
+    }
+    reqContractDetails(id: number) {
+      this.emit(EventName.contractDetails, id, { contract: { primaryExch: "NASDAQ" } });
+      this.emit(EventName.contractDetailsEnd, id);
+    }
+    reqPnLSingle(id: number) { this.emit(EventName.pnlSingle, id, 1, 0, 0.2, 0.8, 6); }
+    cancelPnLSingle() {}
+  }
+  ibkrSessions.run = async (_config, action) => await action(new Api() as unknown as IBApi);
+  try {
+    db.exec(`CREATE TABLE ibkr_flex_trades (
+      integration_id INTEGER NOT NULL,
+      query_id TEXT NOT NULL,
+      trade_key TEXT NOT NULL,
+      ticker TEXT NOT NULL,
+      date TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      price REAL,
+      currency TEXT NOT NULL,
+      asset_category TEXT,
+      commission REAL,
+      commission_currency TEXT,
+      synced_at TEXT NOT NULL,
+      PRIMARY KEY (integration_id, query_id, trade_key)
+    )`);
+    const insert = db.prepare(`INSERT INTO ibkr_flex_trades
+      (integration_id, query_id, trade_key, ticker, date, quantity, price, currency, asset_category, commission, commission_currency, synced_at)
+      VALUES (1, 'test', ?, 'ACME', ?, ?, ?, 'USD', 'STK', 0, 'USD', '2026-01-04T00:00:00Z')`);
+    insert.run("b1", "2026-01-01", 1, 5);
+    insert.run("b2", "2026-01-02", 4, 6);
+    insert.run("s1", "2026-01-03", -4, 6);
+
+    const [position] = await ibkrAdapter.fetchPortfolio(db, integration);
+    equal(position.amount, 1);
+    equal(position.averageUnitPrice, 6);
+    equal(position.totalInput, 6);
+    equal(position.totalNow, 6);
+    equal(position.unrealizedPnl, 0);
+    equal(position.openedAt?.toISOString().slice(0, 10), "2026-01-02");
+  } finally {
+    ibkrSessions.run = original;
+    db.close();
+  }
+});

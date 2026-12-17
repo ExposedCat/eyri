@@ -20,6 +20,7 @@ import { readIbkrStockGrants } from "./grants.ts";
 import { readFlexOrderRecords } from "./flex.ts";
 import { reconcileIbkrPendingCash } from "./cash.ts";
 import { ibkrOptionMultiplier, isIbkrDripExchange, normalizeIbkrOrder } from "./units.ts";
+import { applyFifoPositionCostBasis, readSplitsByTicker } from "../../tickers/fifo.ts";
 import {
   fetchIbkrAccountPerformance,
   type IbkrAccountSnapshot,
@@ -537,108 +538,13 @@ function toPortfolioPosition(
   };
 }
 
-function getPositionOrderKey(ticker: string, currency: string) {
-  return `${ticker.trim().toUpperCase()}:${currency.trim().toUpperCase()}`;
-}
-
-function getOpenLotCostBasis(
-  position: IntegrationPortfolioPosition,
-  orders: IntegrationOrder[],
-) {
-  const matchingOrders = orders
-    .filter(
-      (order) =>
-        getPositionOrderKey(order.ticker, order.currency) ===
-          getPositionOrderKey(position.ticker, position.currency) &&
-        order.price !== null,
-    )
-    .sort((a, b) => a.date.getTime() - b.date.getTime());
-  const lots: { quantity: number; price: number; date: Date }[] = [];
-  const gifted = matchingOrders.some(order => order.receipt === "gift");
-
-  for (const order of matchingOrders) {
-    if (order.quantity > 0) {
-      lots.push({
-        quantity: order.quantity,
-        price: (order.price ?? 0) - (gifted && order.commission?.currency === order.currency ? order.commission.amount / order.quantity : 0),
-        date: order.date,
-      });
-      continue;
-    }
-
-    let remainingSellQuantity = Math.abs(order.quantity);
-    while (remainingSellQuantity > 0 && lots.length > 0) {
-      const lot = lots[0];
-      const consumedQuantity = Math.min(lot.quantity, remainingSellQuantity);
-      lot.quantity -= consumedQuantity;
-      remainingSellQuantity -= consumedQuantity;
-      if (lot.quantity <= 0) {
-        lots.shift();
-      }
-    }
-  }
-
-  const targetQuantity = Math.abs(position.amount);
-  let remainingQuantity = targetQuantity;
-  let totalInput = 0;
-  const openLotDate = lots.reduce(
-    (earliest, lot) =>
-      earliest === null || lot.date.getTime() < earliest.getTime()
-        ? lot.date
-        : earliest,
-    null as Date | null,
-  );
-
-  for (
-    let index = lots.length - 1;
-    index >= 0 && remainingQuantity > 0;
-    index--
-  ) {
-    const lot = lots[index];
-    const usedQuantity = Math.min(lot.quantity, remainingQuantity);
-    totalInput += usedQuantity * lot.price;
-    remainingQuantity -= usedQuantity;
-  }
-
-  if (targetQuantity === 0 || remainingQuantity > 0) {
-    return {
-      averageUnitPrice: null,
-      totalInput: null,
-      openedAt: openLotDate,
-      gifted,
-    };
-  }
-
-  return {
-    averageUnitPrice: totalInput / targetQuantity,
-    totalInput,
-    openedAt: openLotDate,
-    gifted,
-  };
-}
-
 function enrichPortfolioWithOrders(
+  database: Database,
   positions: IbkrPortfolioPosition[],
   orders: IntegrationOrder[],
 ) {
-  if (orders.length === 0) {
-    return positions;
-  }
-
-  return positions.map((position) => {
-    const basis = getOpenLotCostBasis(position, orders);
-    if (!basis) {
-      return position;
-    }
-
-    const giftBasis = basis.gifted && basis.totalInput !== null;
-    return {
-      ...position,
-      averageUnitPrice: giftBasis ? basis.averageUnitPrice : position.averageUnitPrice ?? basis.averageUnitPrice,
-      totalInput: giftBasis ? basis.totalInput : position.totalInput ?? basis.totalInput,
-      ...(giftBasis && position.totalNow !== null ? { unrealizedPnl: position.totalNow - basis.totalInput! } : {}),
-      openedAt: position.openedAt ?? basis.openedAt,
-    };
+  return applyFifoPositionCostBasis(positions, orders, {
+    splitsByTicker: readSplitsByTicker(database, positions),
   });
 }
 
@@ -1342,6 +1248,7 @@ export const ibkrAdapter: IntegrationAdapter = {
       // Identity enrichment mutates the original positions. Copy its fields only
       // after both requests complete so the P/L result retains exchange/ISIN.
       return enrichPortfolioWithOrders(
+        database,
         positionsWithDailyPnl.map((position, index) => ({
           ...positions[index],
           dailyPnl: position.dailyPnl,

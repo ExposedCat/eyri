@@ -1,6 +1,6 @@
 import { deepStrictEqual, equal, match, ok, rejects } from "node:assert/strict";
+import { Database } from "@db/sqlite";
 import type { Integration } from "../../database/integration.ts";
-import type { Database } from "../../database/setup.ts";
 import {
   buildBucketedPortfolioPositions,
   buildIntegratedDailyPerformanceList,
@@ -27,7 +27,7 @@ function required<T>(value: T | null | undefined): T {
   ok(value !== null && value !== undefined);
   return value;
 }
-const db = null as unknown as Database;
+const db = new Database(":memory:");
 const today = "2026-10-06T10:01:00";
 
 async function withApi(
@@ -640,4 +640,41 @@ Deno.test("Freedom24 refuses broken executions or non-advancing pages instead of
       /Conflicting/,
     );
   });
+});
+
+Deno.test("Freedom24 computes FIFO open cost basis after partial sales", async () => {
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (input) => {
+    const command = String(input).split("/").at(-1);
+    const body = command === "getPositionJson"
+      ? {
+        result: {
+          ps: {
+            pos: [{ i: "ACME.US", q: 1, price_a: 5.8, s: 5.8, fv: 100, mkt_price: 6 }],
+          },
+        },
+      }
+      : command === "getOrdersHistory"
+      ? {
+        orders: {
+          order: [
+            { id: 1, instr: "ACME.US", date: "2026-01-01T12:00:00", stat: 21, oper: 1, q: 1, p: 5 },
+            { id: 2, instr: "ACME.US", date: "2026-01-02T12:00:00", stat: 21, oper: 1, q: 4, p: 6 },
+            { id: 3, instr: "ACME.US", date: "2026-01-03T12:00:00", stat: 21, oper: 3, q: 4, p: 6 },
+          ],
+        },
+      }
+      : { result: { q: [{ c: "ACME.US", ltp: 6, marketStatus: "CLOSED" }] } };
+    return Promise.resolve(new Response(JSON.stringify(body)));
+  };
+  try {
+    const [position] = await freedom24Adapter.fetchPortfolio(db, integration);
+    equal(position.amount, 1);
+    equal(position.averageUnitPrice, 6);
+    equal(position.totalInput, 6);
+    equal(position.totalNow, 6);
+    equal(position.unrealizedPnl, 0);
+  } finally {
+    globalThis.fetch = fetch;
+  }
 });

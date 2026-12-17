@@ -14,6 +14,7 @@ import { HistoryMismatchError } from "./history_reconciliation.ts";
 import { formatMoney, formatMoneyChange } from "../../utils/money.ts";
 import { fetchConversionRates } from "../../utils/exchange_rates.ts";
 import { isCfdAllocation } from "./cfd_history.ts";
+import { orderBuyFeeInInstrumentCurrency } from "./fifo.ts";
 import {
   portfolioPositionInCurrency,
   portfolioPositionCurrencies,
@@ -636,6 +637,8 @@ export function buildIntegratedSoldPerformances(
       currency: string;
       quantity: number;
       price: number;
+      walletCurrency: string | null;
+      walletUnitCost: number | null;
       date: Date;
       bucketName: string | null;
     }[]
@@ -652,14 +655,15 @@ export function buildIntegratedSoldPerformances(
     const separateWalletFx = Boolean(order.walletImpact && separateFxIntegrationIds?.has(order.integrationId));
 
     if (order.quantity > 0) {
-      const buyFee = separateWalletFx
-        ? walletTradeFeeInInstrumentCurrency(order)
-        : order.commission?.currency === order.currency ? order.commission.amount : 0;
+      const buyFee = orderBuyFeeInInstrumentCurrency(order);
+      const wallet = separateWalletFx ? undefined : order.walletImpact;
       lots.push({
         ticker: order.ticker,
         currency: order.currency,
         quantity: order.quantity,
         price: (order.price ?? 0) - buyFee / order.quantity,
+        walletCurrency: wallet?.currency ?? null,
+        walletUnitCost: wallet ? wallet.netValue / order.quantity : null,
         date: order.date,
         bucketName: transactionBuckets?.get(getOrderTransactionKey(order)) ??
           null,
@@ -685,14 +689,29 @@ export function buildIntegratedSoldPerformances(
       const sellFee = separateWalletFx
         ? walletTradeFeeInInstrumentCurrency(order)
         : order.commission?.currency === order.currency ? order.commission.amount : 0;
-      const charges = wallet?.taxes.filter((tax) => tax.currency === wallet.currency)
-        .reduce((sum, tax) => sum + tax.quantity, 0) ?? 0;
-      const proceeds = wallet
-        ? (wallet.netValue - charges) * fraction
-        : quantity * (order.price ?? 0) + sellFee * fraction;
-      const realizedPnl = wallet ? wallet.realisedProfitLoss! * fraction
-        : proceeds - quantity * lot.price;
-      const cost = wallet ? proceeds - realizedPnl : quantity * lot.price;
+      let proceeds: number;
+      let cost: number;
+      let realizedPnl: number;
+      if (wallet) {
+        if (lot.walletUnitCost !== null) {
+          proceeds = wallet.netValue * fraction;
+          cost = lot.walletCurrency === wallet.currency
+            ? quantity * lot.walletUnitCost
+            : (quantity * lot.price) / wallet.fxRate;
+          realizedPnl = proceeds - cost;
+        } else {
+          const charges = wallet.taxes
+            .filter((tax) => tax.currency === wallet.currency)
+            .reduce((sum, tax) => sum + tax.quantity, 0);
+          proceeds = (wallet.netValue - charges) * fraction;
+          realizedPnl = wallet.realisedProfitLoss! * fraction;
+          cost = proceeds - realizedPnl;
+        }
+      } else {
+        proceeds = quantity * (order.price ?? 0) + sellFee * fraction;
+        cost = quantity * lot.price;
+        realizedPnl = proceeds - cost;
+      }
       const soldCurrency = wallet?.currency ?? order.currency;
       const displayKey = [
         order.ticker.trim().toUpperCase(),

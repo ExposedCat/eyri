@@ -37,6 +37,7 @@ import {
 import { withChartGifts } from "../tickers/chart_gifts.ts";
 import { readTickerLabelPreferences } from "../tickers/decorations.ts";
 import { accountFxInputs, separateWalletFxIntegrationIds } from "../tickers/account_fx.ts";
+import { readSplitsByTicker } from "../tickers/fifo.ts";
 import {
   fxConversionOrders,
   getElapsedPeriod,
@@ -739,16 +740,7 @@ export async function loadWebOverview(
 
   const nativeByTicker = new Map(sharedView.positions.map(p => [p.ticker.trim().toUpperCase(), p]));
   const market = sharedYahooHistoryCache(db);
-  const splitsByTicker = new Map<string, { date: string; ratio: number }[]>();
-  const readSplits = db.prepare("SELECT date, ratio FROM yahoo_splits WHERE symbol = ? ORDER BY date");
-  for (const position of sharedView.positions) {
-    if (!isStockPosition(position)) continue;
-    const symbol = market.portfolioSymbol(position);
-    const splits = readSplits.all(symbol) as { date: string; ratio: number }[];
-    if (splits.length) {
-      splitsByTicker.set(currentStockTicker(position.ticker, position.currency).trim().toUpperCase(), splits);
-    }
-  }
+  const splitsByTicker = readSplitsByTicker(db, sharedView.positions);
   const lotsByTicker = openPositionLots(sharedView.orders, {
     transactionBuckets: sharedView.transactionBuckets,
     bucketName: sharedView.bucketName,
@@ -1627,10 +1619,7 @@ export function analyzeTickerTrades(
       if (rawOrder.walletImpact) {
         const factor = toReporting(rawOrder.walletImpact.currency);
         if (factor !== null) {
-          const charges = rawOrder.walletImpact.taxes
-            .filter((tax) => tax.currency === rawOrder.walletImpact!.currency)
-            .reduce((sum, tax) => sum + tax.quantity, 0);
-          fullProceeds = (rawOrder.walletImpact.netValue - charges) * factor;
+          fullProceeds = rawOrder.walletImpact.netValue * factor;
         }
       } else if (rawOrder.price !== null && Number.isFinite(rawOrder.price)) {
         const factor = toReporting(rawOrder.currency);
@@ -1663,15 +1652,15 @@ export function analyzeTickerTrades(
         if (lot.selected) {
           selectedQty += used;
           const lotProceeds = fullProceeds !== null ? fullProceeds * fraction : null;
-          const lotPnl = walletPnlFull !== null
-            ? walletPnlFull * fraction
-            : lotProceeds !== null && lot.unitCost !== null
-            ? lotProceeds - used * lot.unitCost
-            : null;
-          const lotCost = walletPnlFull !== null && lotProceeds !== null && lotPnl !== null
-            ? lotProceeds - lotPnl
-            : lot.unitCost !== null
+          const lotCost = lot.unitCost !== null
             ? used * lot.unitCost
+            : walletPnlFull !== null && lotProceeds !== null
+            ? lotProceeds - walletPnlFull * fraction
+            : null;
+          const lotPnl = lotProceeds !== null && lotCost !== null
+            ? lotProceeds - lotCost
+            : walletPnlFull !== null
+            ? walletPnlFull * fraction
             : null;
           if (lotProceeds !== null && lotCost !== null && lotPnl !== null) {
             selectedProceeds += lotProceeds;

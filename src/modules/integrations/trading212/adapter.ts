@@ -20,6 +20,7 @@ import {
   buildCfdHistoryOrders,
   buildCfdPositions,
 } from "../../tickers/cfd_history.ts";
+import { applyFifoPositionCostBasis, readSplitsByTicker } from "../../tickers/fifo.ts";
 
 const HISTORY_PATH = "/api/v0/equity/history/orders";
 const HISTORY_CACHE_MS = 60_000;
@@ -312,11 +313,17 @@ export const trading212Adapter: IntegrationAdapter = {
     if (!Array.isArray(positions)) {
       throw new Error("Invalid Trading 212 portfolio response");
     }
+    const equityPositions = positions.flatMap((position) => {
+      const mapped = toTrading212Position(integration, position);
+      return mapped ? [mapped] : [];
+    });
+    const reconciledEquityPositions = hasTrading212OrderHistory(database, integration.id)
+      ? applyFifoPositionCostBasis(equityPositions, readHistory(database, integration), {
+        splitsByTicker: readSplitsByTicker(database, equityPositions),
+      })
+      : equityPositions;
     return [
-      ...positions.flatMap((position) => {
-        const mapped = toTrading212Position(integration, position);
-        return mapped ? [mapped] : [];
-      }),
+      ...reconciledEquityPositions,
       ...buildCfdPositions(cfdOrders),
     ];
   },
