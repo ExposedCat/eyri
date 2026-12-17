@@ -75,6 +75,7 @@
     personalChartHandle: null,
     heatmapHandle: null,
     subViews: { alltime: "sold", positions: "holdings", worth: "allocation" },
+    tableUnit: "value",
     tableSorts: {
       holdings: { key: "pnl", dir: "desc" },
       sold: { key: "pnl", dir: "desc" },
@@ -1273,6 +1274,8 @@
     return SECTION_SUBVIEWS[state.personalSection].filter((view) => view.key !== "rsu" || hasRsu);
   }
 
+  const TABLE_UNIT_VIEWS = new Set(["holdings", "rsu"]);
+
   function renderSubViewTabs() {
     const views = availableSubViews();
     const head = $("portfolio-subview-tabs");
@@ -1280,17 +1283,36 @@
       state.subViews[state.personalSection] = views[0].key;
     }
     const current = state.subViews[state.personalSection];
-    head.classList.toggle("hidden", views.length === 1);
-    if (views.length === 1) {
+    const showTabs = views.length > 1;
+    const showUnit = TABLE_UNIT_VIEWS.has(current);
+    head.classList.toggle("hidden", !showTabs && !showUnit);
+    if (!showTabs && !showUnit) {
       head.innerHTML = "";
       return;
     }
-    head.innerHTML = `<div class="underline-tabs">${views.map((view) =>
-      `<button class="u-tab ${view.key === current ? "active" : ""}" data-subview="${view.key}">${escapeHtml(view.label)}</button>`
-    ).join("")}</div>`;
+    const tabsHtml = showTabs
+      ? `<div class="underline-tabs">${views.map((view) =>
+        `<button class="u-tab ${view.key === current ? "active" : ""}" data-subview="${view.key}">${escapeHtml(view.label)}</button>`
+      ).join("")}</div>`
+      : "";
+    const unitHtml = showUnit
+      ? `<div class="seg ledger-unit" role="group" aria-label="P&amp;L display unit">
+          <button type="button" class="seg-btn ${state.tableUnit === "value" ? "active" : ""}" data-table-unit="value">${escapeHtml(state.currency)}</button>
+          <button type="button" class="seg-btn ${state.tableUnit === "pct" ? "active" : ""}" data-table-unit="pct">%</button>
+        </div>`
+      : "";
+    head.innerHTML = `${tabsHtml}${unitHtml}`;
     head.querySelectorAll("[data-subview]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.subViews[state.personalSection] = btn.dataset.subview;
+        renderSubViewTabs();
+        renderPortfolioSubView();
+      });
+    });
+    head.querySelectorAll("[data-table-unit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (state.tableUnit === btn.dataset.tableUnit) return;
+        state.tableUnit = btn.dataset.tableUnit;
         renderSubViewTabs();
         renderPortfolioSubView();
       });
@@ -1370,6 +1392,15 @@
     }).join("")}</tr></thead>`;
   }
 
+  function renderDeltaCell(money, pct, bold = false) {
+    const pctPrimary = state.tableUnit === "pct";
+    const primaryVal = pctPrimary ? pct : money;
+    const primaryText = pctPrimary ? formatSignedPct(pct) : formatSignedMoney(money);
+    const subText = pctPrimary ? formatSignedMoney(money) : formatSignedPct(pct);
+    const top = bold ? `<strong>${primaryText}</strong>` : primaryText;
+    return `<td class="num ${signClass(primaryVal)}">${top}<span class="cell-sub">${subText}</span></td>`;
+  }
+
   const HOLDINGS_COLUMNS = [
     { key: "ticker", label: "Ticker", type: "string", defaultDir: "asc", value: (h) => holdingTitle(h), tie: (h) => h.displayTicker || h.ticker, tieType: "string" },
     { key: "amount", label: "Shares", num: true, hideSm: true, value: (h) => h.amount },
@@ -1377,8 +1408,20 @@
     { key: "currentPrice", label: "Price", num: true, value: (h) => h.currentPrice },
     { key: "value", label: "Value", num: true, value: (h) => h.value },
     { key: "weightPct", label: "Weight", num: true, hideSm: true, value: (h) => h.weightPct },
-    { key: "dailyPnl", label: "Today", num: true, value: (h) => h.dailyPnl, tie: (h) => h.dailyPct },
-    { key: "pnl", label: "Total P&L", num: true, value: (h) => h.pnl, tie: (h) => h.returnPct },
+    {
+      key: "dailyPnl",
+      label: "Today",
+      num: true,
+      value: (h) => (state.tableUnit === "pct" ? h.dailyPct : h.dailyPnl),
+      tie: (h) => (state.tableUnit === "pct" ? h.dailyPnl : h.dailyPct),
+    },
+    {
+      key: "pnl",
+      label: "Total P&L",
+      num: true,
+      value: (h) => (state.tableUnit === "pct" ? h.returnPct : h.pnl),
+      tie: (h) => (state.tableUnit === "pct" ? h.pnl : h.returnPct),
+    },
     { key: "held", label: "Held", num: true, hideSm: true, value: (h) => parsePeriodMonths(h.period), tie: (h) => (h.openedAt ? -Date.parse(h.openedAt) : null) },
   ];
 
@@ -1402,7 +1445,13 @@
     { key: "ticker", label: "Ticker", type: "string", defaultDir: "asc", value: (r) => r.ticker },
     { key: "amount", label: "Units", num: true, value: (r) => r.amount },
     { key: "value", label: "Value", num: true, value: (r) => r.value },
-    { key: "pnl", label: "Gain since grant", num: true, value: (r) => r.pnl, tie: (r) => r.returnPct },
+    {
+      key: "pnl",
+      label: "Gain since grant",
+      num: true,
+      value: (r) => (state.tableUnit === "pct" ? r.returnPct : r.pnl),
+      tie: (r) => (state.tableUnit === "pct" ? r.pnl : r.returnPct),
+    },
   ];
 
   const PORTFOLIO_TABLE_COLUMNS = {
@@ -1456,8 +1505,8 @@
                   <td class="num hide-sm">
                     ${isNumber(holding.weightPct) ? `<span class="weight"><span class="weight-bar"><span style="width:${Math.min(100, holding.weightPct).toFixed(1)}%"></span></span><span class="weight-pct">${holding.weightPct.toFixed(1)}%</span></span>` : "—"}
                   </td>
-                  <td class="num ${signClass(holding.dailyPnl)}">${formatSignedMoney(holding.dailyPnl)}<span class="cell-sub">${formatSignedPct(holding.dailyPct)}</span></td>
-                  <td class="num ${signClass(holding.pnl)}"><strong>${formatSignedMoney(holding.pnl)}</strong><span class="cell-sub">${formatSignedPct(holding.returnPct)}</span></td>
+                  ${renderDeltaCell(holding.dailyPnl, holding.dailyPct, false)}
+                  ${renderDeltaCell(holding.pnl, holding.returnPct, true)}
                   <td class="num hide-sm" style="color:var(--text-3)">${escapeHtml(holding.period || "—")}</td>
                 </tr>`;
               }).join("")}
@@ -1572,7 +1621,7 @@
                   <td class="col-ticker"><strong class="cell-title" title="${escapeHtml(row.ticker)}">${escapeHtml(row.ticker)}</strong></td>
                   <td class="num">${isNumber(row.amount) ? row.amount.toLocaleString("en-US") : "—"}</td>
                   <td class="num"><strong>${formatMoney(row.value)}</strong></td>
-                  <td class="num ${signClass(row.pnl)}">${formatSignedMoney(row.pnl)}<span class="cell-sub">${formatSignedPct(row.returnPct)}</span></td>
+                  ${renderDeltaCell(row.pnl, row.returnPct, false)}
                 </tr>`).join("")}
             </tbody>
             ${total ? `
@@ -1582,7 +1631,7 @@
                 <td></td>
                 <td class="num">${rows.reduce((sum, row) => sum + (row.amount ?? 0), 0).toLocaleString("en-US")}</td>
                 <td class="num"><strong>${formatMoney(total.value)}</strong></td>
-                <td class="num ${signClass(total.pnl)}">${formatSignedMoney(total.pnl)}<span class="cell-sub">${formatSignedPct(total.returnPct)}</span></td>
+                ${renderDeltaCell(total.pnl, total.returnPct, false)}
               </tr>
             </tfoot>` : ""}
           </table>

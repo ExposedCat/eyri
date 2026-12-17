@@ -813,20 +813,27 @@ Deno.test("web holdings table sorts by total P&L high-to-low by default and togg
     "holdingTitle",
     "escapeHtml",
     "SORT_ARROW",
+    "signClass",
+    "formatSignedMoney",
+    "formatSignedPct",
     `${slice("function parsePeriodMonths(", "function renderPortfolioSubView(")}
-     return { parsePeriodMonths, sortTableRows, toggleTableSort, HOLDINGS_COLUMNS };`,
+     return { parsePeriodMonths, sortTableRows, toggleTableSort, renderDeltaCell, HOLDINGS_COLUMNS };`,
   );
 
   const state = {
+    tableUnit: "value",
     tableSorts: {
       holdings: { key: "pnl", dir: "desc" },
     },
   };
-  const { parsePeriodMonths, sortTableRows, toggleTableSort, HOLDINGS_COLUMNS } = helpers(
+  const { parsePeriodMonths, sortTableRows, toggleTableSort, renderDeltaCell, HOLDINGS_COLUMNS } = helpers(
     state,
     (h: { label?: string | null; displayTicker?: string; ticker: string }) => h.label || h.displayTicker || h.ticker,
     (value: string) => value,
     "",
+    (v: number | null) => (v == null ? "" : v > 0 ? "pos" : v < 0 ? "neg" : ""),
+    (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : "-"}$${Math.abs(v).toFixed(2)}`),
+    (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`),
   );
 
   equal(parsePeriodMonths("1 year 1.8 month"), 13.8);
@@ -836,7 +843,7 @@ Deno.test("web holdings table sorts by total P&L high-to-low by default and togg
   const rows = [
     { ticker: "VUAA", displayTicker: "VUAA", label: "S&P 500", value: 12238, pnl: 446, returnPct: 3.78, dailyPnl: 271.95, dailyPct: 2.27, period: "1 year 1.8 month", openedAt: "2025-10-20" },
     { ticker: "SPYL", displayTicker: "SPYL", label: "S&P 500", value: 11612, pnl: -611.37, returnPct: -5, dailyPnl: 261.17, dailyPct: 2.3, period: "7.4 month", openedAt: "2026-05-05" },
-    { ticker: "SMH", displayTicker: "SMH", label: "AI ETF", value: 5834, pnl: 60.82, returnPct: 1.05, dailyPnl: 336.62, dailyPct: 6.12, period: "6.3 month", openedAt: "2026-06-08" },
+    { ticker: "SMH", displayTicker: "SMH", label: "AI ETF", value: 5834, pnl: 60.82, returnPct: 12.5, dailyPnl: 336.62, dailyPct: 6.12, period: "6.3 month", openedAt: "2026-06-08" },
     { ticker: "GOOGL", displayTicker: "GOOGL", label: "Alphabet", value: 1025, pnl: null, returnPct: null, dailyPnl: -12.4, dailyPct: -1.19, period: null, openedAt: null },
   ];
 
@@ -844,6 +851,21 @@ Deno.test("web holdings table sorts by total P&L high-to-low by default and togg
     sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
     ["VUAA", "SMH", "SPYL", "GOOGL"],
   );
+  equal(
+    renderDeltaCell(60.82, 12.5, true),
+    '<td class="num pos"><strong>+$60.82</strong><span class="cell-sub">+12.50%</span></td>',
+  );
+
+  state.tableUnit = "pct";
+  deepStrictEqual(
+    sortTableRows(rows, state.tableSorts.holdings, HOLDINGS_COLUMNS).map((r: { ticker: string }) => r.ticker),
+    ["SMH", "VUAA", "SPYL", "GOOGL"],
+  );
+  equal(
+    renderDeltaCell(60.82, 12.5, true),
+    '<td class="num pos"><strong>+12.50%</strong><span class="cell-sub">+$60.82</span></td>',
+  );
+  state.tableUnit = "value";
 
   toggleTableSort("holdings", "pnl", HOLDINGS_COLUMNS);
   deepStrictEqual(state.tableSorts.holdings, { key: "pnl", dir: "asc" });
