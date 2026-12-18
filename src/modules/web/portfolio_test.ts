@@ -1001,9 +1001,15 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
       range: "1d",
       intraday: true,
       previousClose: 220,
+      price: 230.5,
+      change: 10.5,
+      changePct: 4.77,
       regularPrice: 230.5,
       regularChange: 10.5,
       regularChangePct: 4.77,
+      sessionChange: { session: "regular", open: 225.0, price: 230.5, change: 5.5, changePct: 2.44 } as
+        | { session: string; open: number; price: number; change: number; changePct: number }
+        | null,
       extended: null as { session: string; price: number; change: number; changePct: number } | null,
       marketStatus: { state: "REGULAR", label: "Open" },
       stats: { fiftyTwoWeekLow: 180, fiftyTwoWeekHigh: 250 },
@@ -1110,7 +1116,9 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
   renderTickerView();
   equal($("ticker-price").textContent, "230.50");
   equal($("ticker-change-badge").textContent, "+10.50 (+4.77%)");
-  equal($("ticker-session-note").textContent, "");
+  equal($("ticker-extended-pill").className, "hero-extended regular");
+  equal($("ticker-extended-pill").innerHTML.includes("Regular"), true);
+  equal($("ticker-extended-pill").innerHTML.includes("+5.50 (+2.44%)"), true);
   equal(captured.ticker.previousClose, 220);
 
   captured.ticker.onHover({ bar: state.tickerData.bars[0], x: 40, y: 50, width: 400, height: 200 });
@@ -1124,11 +1132,18 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
   equal($("ticker-chart-tooltip").classList.contains("hidden"), true);
 
   state.tickerData.range = "5d";
+  state.tickerData.price = 235.0;
+  state.tickerData.change = 4.5;
+  state.tickerData.changePct = 1.95;
   state.tickerData.marketStatus = { state: "PRE", label: "Pre-Market" };
-  state.tickerData.extended = { session: "pre", price: 235.0, change: 4.5, changePct: 1.95 };
+  state.tickerData.sessionChange = { session: "pre", open: 233.0, price: 235.0, change: 2.0, changePct: 0.86 };
   renderTickerView();
-  equal($("ticker-session-note").textContent, "At close");
-  equal($("ticker-extended-pill").innerHTML.includes("+4.50 (+1.95%)"), true);
+  equal($("ticker-price").textContent, "235.00");
+  equal($("ticker-change-badge").textContent, "+4.50 (+1.95%)");
+  equal($("ticker-extended-pill").className, "hero-extended pre");
+  equal($("ticker-extended-pill").innerHTML.includes("Pre-market"), true);
+  equal($("ticker-extended-pill").innerHTML.includes("+2.00 (+0.86%)"), true);
+  equal($("ticker-extended-pill").innerHTML.includes("235.00"), false);
   equal(captured.ticker.previousClose, null);
 
   renderPersonalChart();

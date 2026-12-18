@@ -693,7 +693,6 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hero-extra:empty { display: none; }
 .hero-extra .pos, .hero-extra .neg { font-weight: var(--font-weight-550); }
 .hero-note { color: var(--text-3); }
-.hero-note:empty { display: none; }
 .hero-bench { color: var(--accent); font-weight: var(--font-weight-500); font-variant-numeric: tabular-nums; }
 .hero-date { color: var(--text-3); font-family: var(--font-mono); font-size: var(--font-size-13); }
 .hero-date:empty { display: none; }
@@ -707,6 +706,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .hero-extended .ext-dot { width: 7px; height: 7px; border-radius: 50%; }
 .hero-extended.pre .ext-dot { background: var(--amber); }
+.hero-extended.regular .ext-dot { background: var(--green); }
 .hero-extended.post .ext-dot { background: var(--indigo); }
 
 .ticker-title-bar {

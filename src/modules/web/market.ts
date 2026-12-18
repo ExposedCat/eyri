@@ -60,6 +60,15 @@ export type TickerSplit = {
   label: string;
 };
 
+export type SessionChange = {
+  session: BarSession;
+  open: number;
+  price: number;
+  change: number | null;
+  changePct: number | null;
+  time: number | null;
+};
+
 export type TickerChartData = {
   symbol: string;
   name: string;
@@ -77,6 +86,7 @@ export type TickerChartData = {
   regularPrice: number;
   regularChange: number | null;
   regularChangePct: number | null;
+  sessionChange?: SessionChange | null;
   extended: {
     session: "pre" | "post";
     price: number;
@@ -145,6 +155,7 @@ export type TickerSnapshot = {
     change?: number | null;
     changePct: number | null;
   } | null;
+  sessionChange?: SessionChange | null;
   marketStatus: MarketStatus | null;
   sparkline: number[];
   regular?: { price: number; change: number | null; changePct: number | null };
@@ -507,16 +518,69 @@ async function yahooJson(url: string, request: typeof fetch, label: string) {
 
 type CacheEntry<T> = { expiresAt: number; value: T };
 const INTRADAY_CACHE_TTL_MS = 15_000;
+const PREV_DAY_CLOSE_TTL_MS = 6 * 3600_000;
 const searchCache = new Map<string, CacheEntry<TickerSearchResult[]>>();
 const chartCache = new Map<string, CacheEntry<Promise<TickerChartData>>>();
+const prevDayCloseCache = new Map<string, CacheEntry<number | null>>();
 const snapshotCache = new Map<string, CacheEntry<TickerSnapshot>>();
 const holdingsCache = new Map<string, CacheEntry<Promise<TickerHoldings>>>();
 
 export function clearMarketCaches() {
   searchCache.clear();
   chartCache.clear();
+  prevDayCloseCache.clear();
   snapshotCache.clear();
   holdingsCache.clear();
+}
+
+export function computeSessionChange(params: {
+  bars: TickerBar[];
+  marketStatus: MarketStatus;
+  currentPrice: number;
+  regularPrice: number;
+  regularOpen: number | null;
+  latestTime?: number | null;
+}): SessionChange | null {
+  const { bars, marketStatus, currentPrice, regularPrice, regularOpen, latestTime = null } = params;
+  if (marketStatus.state === "OPEN_24_7" || !Number.isFinite(currentPrice) || currentPrice <= 0) return null;
+
+  const latestBar = bars.at(-1) ?? null;
+  const latestDate = latestBar?.date ?? null;
+  let session: BarSession;
+  if (marketStatus.state === "PRE") session = "pre";
+  else if (marketStatus.state === "REGULAR") session = "regular";
+  else if (marketStatus.state === "POST") session = "post";
+  else session = latestBar?.session ?? "regular";
+
+  const preStartMs = marketStatus.state === "PRE" ? marketStatus.schedule.pre?.start ?? null : null;
+  const postStartMs = marketStatus.state === "POST" ? marketStatus.schedule.post?.start ?? null : null;
+  const sessionBars = bars.filter((bar) => {
+    if (bar.session !== session) return false;
+    if (latestDate && bar.date !== latestDate) return false;
+    if (session === "pre" && preStartMs !== null && bar.time < preStartMs) return false;
+    if (session === "post" && postStartMs !== null && bar.time < postStartMs) return false;
+    return true;
+  });
+
+  let open: number | null = null;
+  if (session === "pre") {
+    open = sessionBars[0]?.open ?? null;
+  } else if (session === "regular") {
+    open = regularOpen ?? sessionBars[0]?.open ?? null;
+  } else {
+    open = regularPrice > 0 ? regularPrice : (sessionBars[0]?.open ?? null);
+  }
+  if (open === null || open === 0) return null;
+
+  const change = currentPrice - open;
+  return {
+    session,
+    open,
+    price: currentPrice,
+    change,
+    changePct: (change / open) * 100,
+    time: latestTime ?? sessionBars.at(-1)?.time ?? latestBar?.time ?? null,
+  };
 }
 
 function readYahooHoldings(html: string, encodedSymbol: string): TickerHolding[] {
@@ -858,8 +922,6 @@ async function loadYahooChart(symbol: string, range: TickerRange, request: typeo
     ? (regularChange / metaPreviousClose) * 100
     : null;
 
-  // Determine extended-hours quote if available from meta or latest pre/post bar.
-  let extended: TickerChartData["extended"] = null;
   const metaPrePrice = finiteOrNull(meta.preMarketPrice);
   const metaPostPrice = finiteOrNull(meta.postMarketPrice);
   const regularStartSec = finiteOrNull(meta.currentTradingPeriod?.regular?.start);
@@ -868,19 +930,21 @@ async function loadYahooChart(symbol: string, range: TickerRange, request: typeo
     (marketStatus.state === "CLOSED" && metaPrePrice !== null && !metaPostPrice);
   const regularNotOpenedYet = marketStatus.state === "PRE" ||
     (regularStartSec !== null && regularTimeSec !== null && regularTimeSec < regularStartSec);
-  const previousClose = preMarketActive && regularPrice > 0 ? regularPrice : metaPreviousClose;
+  const fallbackPreviousClose = preMarketActive && regularPrice > 0 ? regularPrice : metaPreviousClose;
 
+  // Determine extended-hours quote if available from meta or latest pre/post bar.
+  let extended: TickerChartData["extended"] = null;
   if (preMarketActive) {
     const preStartMs = marketStatus.state === "PRE" ? marketStatus.schedule.pre?.start ?? null : null;
     const lastPreBar = bars.findLast((b) => b.session === "pre" && (preStartMs === null || b.time >= preStartMs));
     const extPrice = metaPrePrice ?? lastPreBar?.close ?? null;
-    if (extPrice !== null && previousClose !== null) {
-      const chg = extPrice - previousClose;
+    if (extPrice !== null && fallbackPreviousClose !== null) {
+      const chg = extPrice - fallbackPreviousClose;
       extended = {
         session: "pre",
         price: extPrice,
         change: chg,
-        changePct: previousClose !== 0 ? (chg / previousClose) * 100 : null,
+        changePct: fallbackPreviousClose !== 0 ? (chg / fallbackPreviousClose) * 100 : null,
         time: finiteOrNull(meta.preMarketTime) ? Number(meta.preMarketTime) * 1000 : lastPreBar?.time ?? null,
       };
     }
@@ -929,6 +993,68 @@ async function loadYahooChart(symbol: string, range: TickerRange, request: typeo
         const session = latestExtended?.session ?? "regular";
         bars.push({ time, date, open: price, high: price, low: price, close: price, volume: null, session });
       }
+    }
+  }
+
+  // Resolve previous trading day's final close (including after-hours for extended-hours instruments).
+  const hasExtendedData = meta.hasPrePostMarketData === true;
+  const currentTradingDate = bars.at(-1)?.date ??
+    (marketStatus.schedule.pre?.start ? formatDateInTz(marketStatus.schedule.pre.start / 1000, timezone) : null);
+  let prevDayFinalClose: number | null = null;
+  if (config.intraday && currentTradingDate) {
+    const priorBarClose = bars.findLast((b) => b.date < currentTradingDate)?.close ?? null;
+    const cacheKey = `${symbol}:${currentTradingDate}`;
+    if (priorBarClose !== null) {
+      prevDayFinalClose = priorBarClose;
+      prevDayCloseCache.set(cacheKey, { expiresAt: nowMs + PREV_DAY_CLOSE_TTL_MS, value: priorBarClose });
+    } else if (range === "1d" && hasExtendedData) {
+      const cachedPrev = prevDayCloseCache.get(cacheKey);
+      if (cachedPrev && cachedPrev.expiresAt > nowMs) {
+        prevDayFinalClose = cachedPrev.value;
+      } else {
+        try {
+          const chart5d = await fetchTickerChart(symbol, "5d", request, nowMs);
+          prevDayFinalClose = chart5d.bars.findLast((b) => b.date < currentTradingDate)?.close ?? null;
+          prevDayCloseCache.set(cacheKey, { expiresAt: nowMs + PREV_DAY_CLOSE_TTL_MS, value: prevDayFinalClose });
+        } catch {
+          // Fall back to regular previous close if 5d lookup fails.
+        }
+      }
+    }
+  }
+
+  let previousClose = prevDayFinalClose ?? fallbackPreviousClose;
+  let currentPrice = (marketStatus.state === "PRE" || marketStatus.state === "POST" || marketStatus.state === "CLOSED") && extended
+    ? extended.price
+    : marketStatus.state === "PRE" && prevDayFinalClose !== null
+    ? prevDayFinalClose
+    : regularPrice;
+  let dayChange = previousClose !== null && previousClose !== 0 ? currentPrice - previousClose : null;
+  let dayChangePct = previousClose !== null && previousClose !== 0 && dayChange !== null
+    ? (dayChange / previousClose) * 100
+    : null;
+  const todayRegularOpen = !regularNotOpenedYet ? finiteOrNull(meta.regularMarketOpen) : null;
+  let sessionChange = computeSessionChange({
+    bars,
+    marketStatus,
+    currentPrice,
+    regularPrice,
+    regularOpen: todayRegularOpen,
+    latestTime: extended?.time ?? (regularTimeSec !== null ? regularTimeSec * 1000 : null),
+  });
+
+  // For non-intraday ranges on extended-hours tickers, overlay live intraday price/deltas so the header stays current.
+  if (!config.intraday && hasExtendedData) {
+    try {
+      const live1d = await fetchTickerChart(symbol, "1d", request, nowMs);
+      currentPrice = live1d.price;
+      previousClose = live1d.previousClose;
+      dayChange = live1d.change;
+      dayChangePct = live1d.changePct;
+      sessionChange = live1d.sessionChange ?? null;
+      extended = live1d.extended;
+    } catch {
+      // Keep non-intraday meta values if live 1d overlay fails.
     }
   }
 
@@ -997,13 +1123,14 @@ async function loadYahooChart(symbol: string, range: TickerRange, request: typeo
     range,
     interval: config.interval,
     intraday: config.intraday,
-    price: marketStatus.isExtendedHours && extended ? extended.price : regularPrice,
+    price: currentPrice,
     previousClose,
-    change: regularChange,
-    changePct: regularChangePct,
+    change: dayChange,
+    changePct: dayChangePct,
     regularPrice,
     regularChange,
     regularChangePct,
+    sessionChange,
     extended,
     stats: {
       open: finiteOrNull(meta.regularMarketOpen) ?? bars.find((b) => b.session === "regular")?.open ?? bars[0]?.open ?? null,
@@ -1069,7 +1196,6 @@ export async function fetchTickerSnapshot(
     const chart = await fetchTickerChart(symbol, "1d", request, nowMs);
     if (!chart.bars.length && chart.regularPrice === 0) throw new Error("No market quote is available.");
     const regularBars = chart.bars.filter((b) => b.session === "regular");
-    const extendedLive = chart.marketStatus.isExtendedHours && chart.extended ? chart.extended : null;
     let sparkBars = chart.marketStatus.isOpenNow || regularBars.length < 2 ? chart.bars : regularBars;
     if (sparkBars.length < 2) {
       try {
@@ -1085,18 +1211,16 @@ export async function fetchTickerSnapshot(
         // A missing sparkline should not block an available quote.
       }
     }
-    const price = extendedLive?.price ?? chart.regularPrice;
-    const change = chart.previousClose !== null && chart.previousClose !== 0 ? price - chart.previousClose : null;
     const snapshot: TickerSnapshot = {
       symbol,
       name: chart.name,
       exchange: chart.exchange,
       currency: chart.currency,
       instrumentType: chart.instrumentType,
-      price,
+      price: chart.price,
       previousClose: chart.previousClose,
-      change,
-      changePct: change !== null ? (change / chart.previousClose!) * 100 : null,
+      change: chart.change,
+      changePct: chart.changePct,
       extended: chart.extended
         ? {
           session: chart.extended.session,
@@ -1105,6 +1229,7 @@ export async function fetchTickerSnapshot(
           changePct: chart.extended.changePct,
         }
         : null,
+      sessionChange: chart.sessionChange ?? null,
       marketStatus: chart.marketStatus,
       sparkline: downsampleSparkline(sparkBars.map((bar) => bar.close)),
       regular: { price: chart.regularPrice, change: chart.regularChange, changePct: chart.regularChangePct },

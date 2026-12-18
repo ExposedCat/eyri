@@ -17,6 +17,7 @@ import { yahooOptionContract } from "../market_data/options.ts";
 import {
   type BarSession,
   computeMarketSession,
+  computeSessionChange,
   downsampleSparkline,
   type MarketStatus,
   type RawTradingPeriods,
@@ -714,17 +715,17 @@ export async function fetchTickerChartViaIbkr(
     const regularBars = bars.filter((b) => b.session === "regular");
     const regularPrice = quote.last ?? regularBars.at(-1)?.close ?? bars.at(-1)?.close ?? 0;
     const preCloseFallback = cfg.intraday && marketStatus.state === "PRE" ? regularBars.at(-1)?.close : undefined;
-    const previousClose = quote.close ?? preCloseFallback ?? (bars.length >= 2 ? bars[bars.length - 2].close : null);
-    const regularChange = previousClose !== null && previousClose !== 0 ? regularPrice - previousClose : null;
-    const regularChangePct = previousClose !== null && previousClose !== 0 && regularChange !== null
-      ? (regularChange / previousClose) * 100
+    const basePreviousClose = quote.close ?? preCloseFallback ?? (bars.length >= 2 ? bars[bars.length - 2].close : null);
+    const regularChange = basePreviousClose !== null && basePreviousClose !== 0 ? regularPrice - basePreviousClose : null;
+    const regularChangePct = basePreviousClose !== null && basePreviousClose !== 0 && regularChange !== null
+      ? (regularChange / basePreviousClose) * 100
       : null;
 
     let extended: TickerChartData["extended"] = null;
     if (cfg.intraday && bars.length) {
       const lastBar = bars[bars.length - 1];
       if (lastBar.session !== "regular") {
-        const ref = lastBar.session === "post" ? regularPrice : (previousClose ?? regularPrice);
+        const ref = lastBar.session === "post" ? regularPrice : (basePreviousClose ?? regularPrice);
         const chg = lastBar.close - ref;
         extended = {
           session: lastBar.session,
@@ -735,6 +736,27 @@ export async function fetchTickerChartViaIbkr(
         };
       }
     }
+
+    const latestDate = bars.at(-1)?.date ?? null;
+    const prevDayFinalClose = cfg.intraday && latestDate
+      ? bars.findLast((b) => b.date < latestDate)?.close ?? null
+      : null;
+    const previousClose = prevDayFinalClose ?? basePreviousClose;
+    const currentPrice = (marketStatus.state === "PRE" || marketStatus.state === "POST" || marketStatus.state === "CLOSED") && extended
+      ? extended.price
+      : regularPrice;
+    const dayChange = previousClose !== null && previousClose !== 0 ? currentPrice - previousClose : null;
+    const dayChangePct = previousClose !== null && previousClose !== 0 && dayChange !== null
+      ? (dayChange / previousClose) * 100
+      : null;
+    const sessionChange = computeSessionChange({
+      bars,
+      marketStatus,
+      currentPrice,
+      regularPrice,
+      regularOpen: marketStatus.state !== "PRE" ? quote.open : null,
+      latestTime: extended?.time ?? bars.at(-1)?.time ?? null,
+    });
 
     let periodHigh: TickerKeyPoint | null = null;
     let periodLow: TickerKeyPoint | null = null;
@@ -767,13 +789,14 @@ export async function fetchTickerChartViaIbkr(
       range,
       interval: String(cfg.barSize),
       intraday: cfg.intraday,
-      price: marketStatus.isExtendedHours && extended ? extended.price : regularPrice,
+      price: currentPrice,
       previousClose,
-      change: regularChange,
-      changePct: regularChangePct,
+      change: dayChange,
+      changePct: dayChangePct,
       regularPrice,
       regularChange,
       regularChangePct,
+      sessionChange,
       extended,
       stats: {
         open: quote.open ?? regularBars[0]?.open ?? bars[0]?.open ?? null,
@@ -821,11 +844,19 @@ export async function fetchContractSnapshotViaIbkr(
     exchange: chart.exchange,
     currency: chart.currency,
     instrumentType: chart.instrumentType,
-    price: chart.regularPrice,
+    price: chart.price,
     previousClose: chart.previousClose,
-    change: chart.regularChange,
-    changePct: chart.regularChangePct,
-    extended: null,
+    change: chart.change,
+    changePct: chart.changePct,
+    extended: chart.extended
+      ? {
+        session: chart.extended.session,
+        price: chart.extended.price,
+        change: chart.extended.change,
+        changePct: chart.extended.changePct,
+      }
+      : null,
+    sessionChange: chart.sessionChange ?? null,
     marketStatus: chart.marketStatus,
     sparkline: downsampleSparkline(chart.bars.map((bar) => bar.close)),
   };
