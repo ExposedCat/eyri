@@ -961,7 +961,7 @@
   }
 
   function isChartWarningNote(note) {
-    return /^(Using cached |Using saved |Live valuation missing|Cash history has gaps)/.test(note) ||
+    return /^(Using cached |Using saved |Live valuation missing|Cash history has gaps|Currency P\/L excluded)/.test(note) ||
       /[Aa]ffected dates are gaps\.?$/.test(note);
   }
 
@@ -1677,6 +1677,28 @@
     setHeroLoading();
   }
 
+  function personalSeriesScope(key) {
+    const params = new URLSearchParams(key);
+    params.delete("benchmark");
+    return params.toString();
+  }
+
+  function isDegradedPersonalChart(data) {
+    return (data?.notes || []).some((note) =>
+      /^(?:Currency P\/L excluded:|Live valuation missing;)/.test(note)
+    );
+  }
+
+  function cachePersonalChart(key, data) {
+    if (isDegradedPersonalChart(data)) return;
+    const scope = personalSeriesScope(key);
+    for (const [otherKey, other] of state.personalCache) {
+      if (otherKey === key || personalSeriesScope(otherKey) !== scope) continue;
+      if (other.updatedAt !== data.updatedAt) state.personalCache.delete(otherKey);
+    }
+    state.personalCache.set(key, data);
+  }
+
   async function loadPersonalChart(force = false, silent = false) {
     if (state.personalSection === "positions") return;
     const key = personalChartKey();
@@ -1698,7 +1720,7 @@
     try {
       const data = await api(`/api/portfolio/chart?${query}`);
       if (!state.user || personalChartLoad !== load) return;
-      state.personalCache.set(key, data);
+      cachePersonalChart(key, data);
       if (personalChartKey() !== key) return;
       state.personalData = data;
       renderPersonalChart();
@@ -3252,7 +3274,7 @@
       const url = `/api/portfolio/chart?${query}${force ? "&refresh=1" : ""}`;
       const request = api(url)
         .then((data) => {
-          state.personalCache.set(query, data);
+          cachePersonalChart(query, data);
           return data;
         })
         .finally(() => pendingComparisonPortfolios.delete(query));

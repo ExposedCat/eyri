@@ -1202,3 +1202,42 @@ Deno.test("ticker title bar keeps market pulse on the same row and ellipsizes lo
   equal($("ticker-symbol").textContent, fullName);
   equal($("ticker-symbol").title, fullName);
 });
+
+Deno.test("web chart treats excluded currency P/L as a warning and evicts stale sibling benchmarks", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (from: string, to: string) => {
+    const start = source.indexOf(from);
+    const end = source.indexOf(to, start);
+    if (start < 0 || end < 0) throw new Error(`Missing block ${from}..${to}`);
+    return source.slice(start, end);
+  };
+  const personalCache = new Map<string, { updatedAt?: string; marker?: string }>();
+  const { isChartWarningNote, cachePersonalChart } = new Function(
+    "state",
+    `${slice("function isChartWarningNote(", "function renderNoticeLines(")}
+     ${slice("function personalSeriesScope(", "async function loadPersonalChart(")}
+     return { isChartWarningNote, cachePersonalChart };`,
+  )({ personalCache });
+
+  equal(isChartWarningNote("Currency P/L excluded: FX history service timed out. Retry."), true);
+  equal(isChartWarningNote("Currency P/L excluded; conversion uses latest known rates."), true);
+  equal(isChartWarningNote("Index hidden: Deposit dates are missing."), false);
+
+  cachePersonalChart("kind=alltime&benchmark=momentum", { updatedAt: "2026-12-18T15:45:03.000Z", marker: "no-fx" });
+  cachePersonalChart("kind=alltime&benchmark=sp500", { updatedAt: "2026-12-18T15:45:03.000Z", marker: "same-snapshot" });
+  cachePersonalChart("kind=worth&benchmark=sp500", { updatedAt: "2026-12-18T15:40:00.000Z", marker: "other-kind" });
+  equal(personalCache.size, 3);
+
+  cachePersonalChart("kind=alltime&benchmark=sp500", { updatedAt: "2026-12-18T15:46:08.000Z", marker: "with-fx" });
+  equal(personalCache.has("kind=alltime&benchmark=momentum"), false);
+  equal(personalCache.get("kind=alltime&benchmark=sp500")?.marker, "with-fx");
+  equal(personalCache.get("kind=worth&benchmark=sp500")?.marker, "other-kind");
+
+  cachePersonalChart("kind=alltime&benchmark=momentum", {
+    updatedAt: "2026-12-18T15:47:00.000Z",
+    marker: "degraded",
+    notes: ["Currency P/L excluded: FX history service timed out. Retry."],
+  });
+  equal(personalCache.has("kind=alltime&benchmark=momentum"), false);
+  equal(personalCache.get("kind=alltime&benchmark=sp500")?.marker, "with-fx");
+});

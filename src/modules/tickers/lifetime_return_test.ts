@@ -321,12 +321,18 @@ Deno.test("CZK account and index share the funding basis, including an excluded 
         get: () => Promise.resolve({ symbol: "IUMO.L", currency: "USD", instrumentType: "ETF", splits: [], bars: [{ date: "2024-12-31", close: 100 }] }),
       }));
       near(switched[0].benchmark!.points.at(-1)!.gain, dataset.benchmark!.points.at(-1)!.gain);
-      const fallback = await loadAllTimeDataset(db, args, 1, "Test", cache as never, async url =>
+      const cachedFallback = await loadAllTimeDataset(db, args, 1, "Test", cache as never, async url =>
         new URL(String(url)).pathname === "/v2/rates" ? new Response(null, { status: 503 }) : request(url));
-      ok(fallback.benchmark);
-      near(fallback.points.at(-1)!.gain, 0);
-      near(fallback.benchmark.points.at(-1)!.gain, 0);
-      ok(fallback.notes!.some(note => /Currency P.L excluded/.test(note)));
+      near(cachedFallback.points.at(-1)!.gain, dataset.points.at(-1)!.gain);
+      const coldDb = new Database(":memory:");
+      try {
+        const fallback = await loadAllTimeDataset(coldDb, args, 1, "Test", cache as never, async url =>
+          new URL(String(url)).pathname === "/v2/rates" ? new Response(null, { status: 503 }) : request(url));
+        ok(fallback.benchmark);
+        near(fallback.points.at(-1)!.gain, 0);
+        near(fallback.benchmark.points.at(-1)!.gain, 0);
+        ok(fallback.notes!.some(note => /Currency P.L excluded/.test(note)));
+      } finally { coldDb.close(); }
     } finally { db.close(); }
   }
 });

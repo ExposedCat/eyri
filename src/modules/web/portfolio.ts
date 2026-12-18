@@ -162,10 +162,13 @@ type ViewCacheEntry = {
   inFlight?: boolean;
 };
 
+type CachedFxResponse = { status: number; body: string; contentType: string };
+
 type CacheBucket = {
   views: Map<string, ViewCacheEntry>;
   datasets: Map<string, { createdAt: number; expiresAt: number; promise: Promise<AllTimeDataset> }>;
   fxResponses: Map<string, { expiresAt: number; status: number; body: string }>;
+  fxInFlight: Map<string, Promise<CachedFxResponse>>;
   customBenchmarks: Map<string, { expiresAt: number; promise: Promise<NonNullable<AllTimeDataset["benchmark"]>> }>;
 };
 
@@ -191,7 +194,14 @@ function readPersistentChartCache(
   if (!row) return null;
   try {
     const dataset = JSON.parse(row.dataset_json) as AllTimeDataset;
-    if (!dataset || dataset.fundingReturnVersion !== 6 || (dataset.kind === "worth" && !dataset.worthPositionsOnly) || !Array.isArray(dataset.points) || !Array.isArray(dataset.saleDates)) {
+    if (
+      !dataset ||
+      dataset.fundingReturnVersion !== 6 ||
+      (dataset.kind === "worth" && !dataset.worthPositionsOnly) ||
+      !Array.isArray(dataset.points) ||
+      !Array.isArray(dataset.saleDates) ||
+      isTransientlyDegradedDataset(dataset)
+    ) {
       return null;
     }
     const ts = Date.parse(row.updated_at);
@@ -256,7 +266,8 @@ function readTelegramSavedChartDataset(
         (d.kind ?? "alltime") === kind &&
         (d.filter ?? undefined) === filter &&
         Array.isArray(d.points) &&
-        d.points.length > 0
+        d.points.length > 0 &&
+        !isTransientlyDegradedDataset(d)
       );
       if (match) return match;
     }
@@ -266,6 +277,13 @@ function readTelegramSavedChartDataset(
   return null;
 }
 
+const TRANSIENT_DEGRADED_CHART_NOTE =
+  /^(?:Currency P\/L excluded:.*(?:timed out|connection failed|HTTP \d+|rate request failed|reply is not JSON|sent a |conversion rate missing)|Live valuation missing;)/;
+
+function isTransientlyDegradedDataset(dataset: AllTimeDataset): boolean {
+  return (dataset.notes ?? []).some((note) => TRANSIENT_DEGRADED_CHART_NOTE.test(note));
+}
+
 function getDbCache(db: Database): CacheBucket {
   let bucket = dbCaches.get(db);
   if (!bucket) {
@@ -273,6 +291,7 @@ function getDbCache(db: Database): CacheBucket {
       views: new Map(),
       datasets: new Map(),
       fxResponses: new Map(),
+      fxInFlight: new Map(),
       customBenchmarks: new Map(),
     };
     dbCaches.set(db, bucket);
@@ -293,7 +312,9 @@ export function clearUserPortfolioCaches(db: Database, userId: number, now = Dat
 }
 
 function createCachedFxFetch(db: Database, baseFetch: typeof fetch): typeof fetch {
-  const cache = getDbCache(db).fxResponses;
+  const bucket = getDbCache(db);
+  const cache = bucket.fxResponses;
+  const inFlight = bucket.fxInFlight;
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const urlStr = typeof input === "string"
       ? input
@@ -311,16 +332,26 @@ function createCachedFxFetch(db: Database, baseFetch: typeof fetch): typeof fetc
         headers: { "Content-Type": "application/json" },
       });
     }
-    const res = await baseFetch(input, init);
-    if (res.ok) {
-      const body = await res.text();
-      cache.set(urlStr, { expiresAt: now + FX_CACHE_TTL_MS, status: res.status, body });
-      return new Response(body, {
-        status: res.status,
-        headers: { "Content-Type": "application/json" },
+    let pending = inFlight.get(urlStr);
+    if (!pending) {
+      pending = (async () => {
+        const res = await baseFetch(input, init);
+        const body = await res.text();
+        const contentType = res.headers.get("Content-Type") ?? "application/json";
+        if (res.ok) {
+          cache.set(urlStr, { expiresAt: Date.now() + FX_CACHE_TTL_MS, status: res.status, body });
+        }
+        return { status: res.status, body, contentType };
+      })().finally(() => {
+        if (inFlight.get(urlStr) === pending) inFlight.delete(urlStr);
       });
+      inFlight.set(urlStr, pending);
     }
-    return res;
+    const result = await pending;
+    return new Response(result.body, {
+      status: result.status,
+      headers: { "Content-Type": result.contentType },
+    });
   }) as typeof fetch;
 }
 
@@ -1099,7 +1130,7 @@ export async function loadWebPersonalChart(
       undefined,
       request,
     );
-    if (useCache) {
+    if (useCache && !isTransientlyDegradedDataset(built)) {
       writePersistentChartCache(db, datasetKey, userId, built);
     }
     return built;
@@ -1150,11 +1181,13 @@ export async function loadWebPersonalChart(
           running.set(datasetKey, job);
           job
             .then((fresh) => {
-              datasetCache.set(datasetKey, {
-                createdAt: Date.now(),
-                expiresAt: Date.now() + DATASET_CACHE_TTL_MS,
-                promise: Promise.resolve(fresh),
-              });
+              if (!isTransientlyDegradedDataset(fresh)) {
+                datasetCache.set(datasetKey, {
+                  createdAt: Date.now(),
+                  expiresAt: Date.now() + DATASET_CACHE_TTL_MS,
+                  promise: Promise.resolve(fresh),
+                });
+              }
             })
             .catch((err) => {
               console.warn(`Background personal chart refresh failed (${datasetKey}):`, err);
@@ -1183,6 +1216,9 @@ export async function loadWebPersonalChart(
         dataset = await buildPromise;
       } catch (error) {
         return chartLoadError(error);
+      }
+      if (useCache && isTransientlyDegradedDataset(dataset) && datasetCache.get(datasetKey)?.promise === buildPromise) {
+        datasetCache.delete(datasetKey);
       }
       updatedAt = new Date().toISOString();
     }
@@ -1214,7 +1250,14 @@ export async function loadWebPersonalChart(
       if (switched) {
         dataset = switched;
         const datasetTime = updatedAt ? Date.parse(updatedAt) : NaN;
-        if (useCache && !refreshing && Number.isFinite(datasetTime) && datasetCache.get(datasetKey) === cachedEntry) {
+        if (
+          useCache &&
+          cachedEntry &&
+          !refreshing &&
+          !isTransientlyDegradedDataset(dataset) &&
+          Number.isFinite(datasetTime) &&
+          datasetCache.get(datasetKey) === cachedEntry
+        ) {
           datasetCache.set(datasetKey, {
             createdAt: datasetTime,
             expiresAt: datasetTime + DATASET_CACHE_TTL_MS,
