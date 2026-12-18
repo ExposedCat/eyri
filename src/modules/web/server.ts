@@ -77,6 +77,9 @@ const ASSETS = {
   css: await Deno.readTextFile(new URL("./assets/styles.css", import.meta.url)),
   chartsJs: await Deno.readTextFile(new URL("./assets/charts.js", import.meta.url)),
   appJs: await Deno.readTextFile(new URL("./assets/app.js", import.meta.url)),
+  faviconSvg: await Deno.readTextFile(new URL("./assets/favicon.svg", import.meta.url)),
+  faviconIco: await Deno.readFile(new URL("./assets/favicon.ico", import.meta.url)),
+  appleTouchIcon: await Deno.readFile(new URL("./assets/apple-touch-icon.png", import.meta.url)),
 };
 
 const CSP_HEADER = [
@@ -113,17 +116,18 @@ function jsonResponse(
   });
 }
 
-function textResponse(
-  body: string,
+function assetResponse(
+  body: BodyInit,
   contentType: string,
   cacheControl = "no-cache",
+  headOnly = false,
 ): Response {
   const headers = new Headers({
     "Content-Type": contentType,
     "Cache-Control": cacheControl,
   });
   applySecurityHeaders(headers);
-  return new Response(body, { status: 200, headers });
+  return new Response(headOnly ? null : body, { status: 200, headers });
 }
 
 function clientRateKey(request: Request): string {
@@ -292,17 +296,28 @@ export function createWebHttpHandler(
       return jsonResponse({ ok: true });
     }
 
-    if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-      return textResponse(ASSETS.html, "text/html; charset=utf-8", "no-cache");
+    const isReadAsset = method === "GET" || method === "HEAD";
+    const headOnly = method === "HEAD";
+    if (isReadAsset && (pathname === "/" || pathname === "/index.html")) {
+      return assetResponse(ASSETS.html, "text/html; charset=utf-8", "no-cache", headOnly);
     }
-    if (method === "GET" && pathname === "/assets/styles.css") {
-      return textResponse(ASSETS.css, "text/css; charset=utf-8", "no-cache");
+    if (isReadAsset && pathname === "/assets/styles.css") {
+      return assetResponse(ASSETS.css, "text/css; charset=utf-8", "no-cache", headOnly);
     }
-    if (method === "GET" && pathname === "/assets/charts.js") {
-      return textResponse(ASSETS.chartsJs, "application/javascript; charset=utf-8", "no-cache");
+    if (isReadAsset && pathname === "/assets/charts.js") {
+      return assetResponse(ASSETS.chartsJs, "application/javascript; charset=utf-8", "no-cache", headOnly);
     }
-    if (method === "GET" && pathname === "/assets/app.js") {
-      return textResponse(ASSETS.appJs, "application/javascript; charset=utf-8", "no-cache");
+    if (isReadAsset && pathname === "/assets/app.js") {
+      return assetResponse(ASSETS.appJs, "application/javascript; charset=utf-8", "no-cache", headOnly);
+    }
+    if (isReadAsset && pathname === "/favicon.svg") {
+      return assetResponse(ASSETS.faviconSvg, "image/svg+xml; charset=utf-8", "no-cache", headOnly);
+    }
+    if (isReadAsset && pathname === "/favicon.ico") {
+      return assetResponse(ASSETS.faviconIco, "image/x-icon", "no-cache", headOnly);
+    }
+    if (isReadAsset && pathname === "/apple-touch-icon.png") {
+      return assetResponse(ASSETS.appleTouchIcon, "image/png", "no-cache", headOnly);
     }
 
     if (method === "GET" && pathname === "/api/auth/session") {

@@ -966,7 +966,7 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
     return el;
   };
   const pctBtn = makeEl();
-  const captured: Record<string, { onHover: (info: unknown) => void }> = {};
+  const captured: Record<string, { previousClose?: number | null; onHover: (info: unknown) => void }> = {};
   const state = {
     currency: "USD",
     mainView: "ticker",
@@ -998,12 +998,13 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
       exchange: "NASDAQ",
       instrumentType: "EQUITY",
       currency: "USD",
-      intraday: false,
+      range: "1d",
+      intraday: true,
       previousClose: 220,
       regularPrice: 230.5,
       regularChange: 10.5,
       regularChangePct: 4.77,
-      extended: null,
+      extended: null as { session: string; price: number; change: number; changePct: number } | null,
       marketStatus: { state: "REGULAR", label: "Open" },
       stats: { fiftyTwoWeekLow: 180, fiftyTwoWeekHigh: 250 },
       bars: [
@@ -1069,9 +1070,9 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
           captured.personal = cfg;
           return { update: () => {}, destroy: () => {} };
         },
-        createTickerChart: (_canvas: unknown, cfg: { onHover: (info: unknown) => void }) => {
+        createTickerChart: (_canvas: unknown, cfg: { previousClose?: number | null; onHover: (info: unknown) => void }) => {
           captured.ticker = cfg;
-          return { update: () => {}, destroy: () => {} };
+          return { update: (next: { previousClose?: number | null; onHover: (info: unknown) => void }) => { captured.ticker = next; }, destroy: () => {} };
         },
       },
     },
@@ -1109,6 +1110,8 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
   renderTickerView();
   equal($("ticker-price").textContent, "230.50");
   equal($("ticker-change-badge").textContent, "+10.50 (+4.77%)");
+  equal($("ticker-session-note").textContent, "");
+  equal(captured.ticker.previousClose, 220);
 
   captured.ticker.onHover({ bar: state.tickerData.bars[0], x: 40, y: 50, width: 400, height: 200 });
   equal($("ticker-price").textContent, "230.50");
@@ -1119,6 +1122,14 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
   captured.ticker.onHover(null);
   equal($("ticker-price").textContent, "230.50");
   equal($("ticker-chart-tooltip").classList.contains("hidden"), true);
+
+  state.tickerData.range = "5d";
+  state.tickerData.marketStatus = { state: "PRE", label: "Pre-Market" };
+  state.tickerData.extended = { session: "pre", price: 235.0, change: 4.5, changePct: 1.95 };
+  renderTickerView();
+  equal($("ticker-session-note").textContent, "At close");
+  equal($("ticker-extended-pill").innerHTML.includes("+4.50 (+1.95%)"), true);
+  equal(captured.ticker.previousClose, null);
 
   renderPersonalChart();
   equal($("personal-hero-value").textContent, "$1120.00");

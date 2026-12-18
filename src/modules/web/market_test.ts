@@ -379,3 +379,130 @@ Deno.test("iShares Momentum holdings use the issuer's equity count and percentag
   };
   assertEquals(await fetchTickerHoldings("IUMO.L", fallback, 900_000), { holdings: [], complete: false });
 });
+
+Deno.test("pre-market change and daily baseline reference yesterday's regular close instead of prior-day previousClose", async () => {
+  clearMarketCaches();
+  const prevPreStart = Date.UTC(2026, 11, 17, 9, 0, 0) / 1000;
+  const prevRegEnd = Date.UTC(2026, 11, 17, 21, 0, 0) / 1000;
+  const preStart = Date.UTC(2026, 11, 18, 9, 0, 0) / 1000;
+  const regStart = Date.UTC(2026, 11, 18, 14, 30, 0) / 1000;
+  const regEnd = Date.UTC(2026, 11, 18, 21, 0, 0) / 1000;
+  const postEnd = Date.UTC(2026, 11, 19, 1, 0, 0) / 1000;
+  const nowPreMs = Date.UTC(2026, 11, 18, 11, 50, 0);
+
+  const mockFetch = ((input: string | URL | Request) => {
+    const url = new URL(String(input));
+    const range = url.searchParams.get("range");
+    const is5d = range === "5d";
+    const payload = {
+      chart: {
+        result: [{
+          meta: {
+            symbol: "ANT",
+            longName: "Anthropic, PBC",
+            fullExchangeName: "NasdaqGS",
+            instrumentType: "EQUITY",
+            currency: "USD",
+            exchangeTimezoneName: "America/New_York",
+            regularMarketPrice: 137.5,
+            regularMarketTime: prevRegEnd + 1,
+            previousClose: 131.4,
+            chartPreviousClose: is5d ? 121.64 : 131.4,
+            currentTradingPeriod: {
+              pre: { start: preStart, end: regStart },
+              regular: { start: regStart, end: regEnd },
+              post: { start: regEnd, end: postEnd },
+            },
+            tradingPeriods: {
+              pre: is5d
+                ? [[{ start: prevPreStart, end: prevPreStart + 19_800 }], [{ start: preStart, end: regStart }]]
+                : [[{ start: preStart, end: regStart }]],
+              regular: [[{ start: regStart, end: regEnd }]],
+              post: [[{ start: regEnd, end: postEnd }]],
+            },
+          },
+          timestamp: is5d ? [prevPreStart + 900, preStart + 10_200] : [preStart + 10_200],
+          indicators: {
+            quote: [{
+              open: is5d ? [135.0, 139.8] : [139.8],
+              high: is5d ? [135.5, 140.2] : [140.2],
+              low: is5d ? [134.8, 139.7] : [139.7],
+              close: is5d ? [135.4, 140.13] : [140.13],
+              volume: is5d ? [10_000, 20_000] : [20_000],
+            }],
+          },
+        }],
+      },
+    };
+    return Promise.resolve(Response.json(payload));
+  }) as typeof fetch;
+
+  const [chart1d, chart5d, snapshot] = await Promise.all([
+    fetchTickerChart("ANT", "1d", mockFetch, nowPreMs),
+    fetchTickerChart("ANT", "5d", mockFetch, nowPreMs),
+    fetchTickerSnapshot("ANT", mockFetch, nowPreMs),
+  ]);
+
+  assertEquals(chart1d.marketStatus.state, "PRE");
+  assertEquals(chart1d.regularPrice, 137.5);
+  assert(Math.abs((chart1d.regularChange ?? 0) - 6.1) < 1e-9);
+  assert(Math.abs((chart1d.regularChangePct ?? 0) - (6.1 / 131.4) * 100) < 1e-9);
+  assertEquals(chart1d.previousClose, 137.5);
+  assertEquals(chart1d.stats.periodOpen, 137.5);
+  assertEquals(chart1d.extended?.session, "pre");
+  assertEquals(chart1d.extended?.price, 140.13);
+  assert(Math.abs((chart1d.extended?.change ?? 0) - 2.63) < 1e-9);
+  assert(Math.abs((chart1d.extended?.changePct ?? 0) - (2.63 / 137.5) * 100) < 1e-9);
+
+  assertEquals(chart5d.extended?.price, 140.13);
+  assert(Math.abs((chart5d.extended?.changePct ?? 0) - (2.63 / 137.5) * 100) < 1e-9);
+
+  assertEquals(snapshot.price, 140.13);
+  assertEquals(snapshot.previousClose, 137.5);
+  assert(Math.abs((snapshot.change ?? 0) - 2.63) < 1e-9);
+  assert(Math.abs((snapshot.changePct ?? 0) - (2.63 / 137.5) * 100) < 1e-9);
+  assertEquals(snapshot.regular?.price, 137.5);
+  assert(Math.abs((snapshot.extended?.change ?? 0) - 2.63) < 1e-9);
+
+  // If today's pre-market has not printed a bar yet on 5d, yesterday's pre-market bar must not leak in.
+  clearMarketCaches();
+  const noTodayPreFetch = (() =>
+    Promise.resolve(Response.json({
+      chart: {
+        result: [{
+          meta: {
+            symbol: "ANT",
+            instrumentType: "EQUITY",
+            currency: "USD",
+            exchangeTimezoneName: "America/New_York",
+            regularMarketPrice: 137.5,
+            regularMarketTime: prevRegEnd + 1,
+            previousClose: 131.4,
+            currentTradingPeriod: {
+              pre: { start: preStart, end: regStart },
+              regular: { start: regStart, end: regEnd },
+              post: { start: regEnd, end: postEnd },
+            },
+            tradingPeriods: {
+              pre: [[{ start: prevPreStart, end: prevPreStart + 19_800 }], [{ start: preStart, end: regStart }]],
+              regular: [[{ start: regStart, end: regEnd }]],
+              post: [[{ start: regEnd, end: postEnd }]],
+            },
+          },
+          timestamp: [prevPreStart + 900],
+          indicators: { quote: [{ close: [135.4] }] },
+        }],
+      },
+    }))) as typeof fetch;
+
+  const emptyPre5d = await fetchTickerChart("ANT", "5d", noTodayPreFetch, nowPreMs);
+  assertEquals(emptyPre5d.extended, null);
+  assertEquals(emptyPre5d.previousClose, 137.5);
+
+  // Overnight CLOSED (before pre-market starts) keeps regular previousClose so completed-day change is preserved.
+  clearMarketCaches();
+  const closedSnap = await fetchTickerSnapshot("ANT", noTodayPreFetch, Date.UTC(2026, 11, 18, 7, 0, 0));
+  assertEquals(closedSnap.marketStatus?.state, "CLOSED");
+  assertEquals(closedSnap.previousClose, 131.4);
+  assert(Math.abs((closedSnap.change ?? 0) - 6.1) < 1e-9);
+});

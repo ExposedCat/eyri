@@ -2130,6 +2130,7 @@
     $("ticker-currency").textContent = "";
     $("ticker-change-badge").innerHTML = skeleton("120px", 16);
     $("ticker-change-badge").className = "hero-delta";
+    $("ticker-session-note").textContent = "";
     $("ticker-extended-pill").classList.add("hidden");
     $("market-state-pill").className = "pulse-head";
     $("market-state-label").innerHTML = skeleton("96px");
@@ -2281,15 +2282,21 @@
     const badge = $("ticker-change-badge");
     badge.textContent = `${isNumber(regular.change) ? (regular.change >= 0 ? "+" : "") + formatPrice(regular.change) : "—"} (${formatSignedPct(regular.changePct)})`;
     badge.className = `hero-delta ${signClass(regular.changePct)}`;
+    const msState = snapshot.marketStatus?.state;
+    $("ticker-session-note").textContent = msState === "PRE" || msState === "POST" || msState === "CLOSED" ? "At close" : "";
     const extEl = $("ticker-extended-pill");
     extEl.classList.toggle("hidden", !snapshot.extended || !snapshot.regular);
     if (snapshot.extended && snapshot.regular) {
-      extEl.className = `hero-extended ${snapshot.extended.session}`;
+      const ext = snapshot.extended;
+      const extDelta = isNumber(ext.change)
+        ? `${ext.change >= 0 ? "+" : ""}${formatPrice(ext.change)} (${formatSignedPct(ext.changePct)})`
+        : formatSignedPct(ext.changePct);
+      extEl.className = `hero-extended ${ext.session}`;
       extEl.innerHTML = `
         <span class="ext-dot"></span>
-        <span>${snapshot.extended.session === "pre" ? "Pre-market" : "After-hours"}</span>
-        <strong>${formatPrice(snapshot.extended.price)}</strong>
-        <span class="${signClass(snapshot.extended.changePct)}">${formatSignedPct(snapshot.extended.changePct)}</span>`;
+        <span>${ext.session === "pre" ? "Pre-market" : "After-hours"}</span>
+        <strong>${formatPrice(ext.price)}</strong>
+        <span class="${signClass(ext.changePct)}">${extDelta}</span>`;
     }
     $("ticker-meta").textContent = renderTickerIdentity(
       snapshot.name !== snapshot.symbol ? snapshot.name : null,
@@ -2419,15 +2426,20 @@
     const badge = $("ticker-change-badge");
     badge.textContent = `${isNumber(chart.regularChange) ? (chart.regularChange >= 0 ? "+" : "") + formatPrice(chart.regularChange) : "—"} (${formatSignedPct(chart.regularChangePct)})`;
     badge.className = `hero-delta ${signClass(chart.regularChangePct)}`;
+    $("ticker-session-note").textContent = ms && (ms.state === "PRE" || ms.state === "POST" || ms.state === "CLOSED") ? "At close" : "";
 
     const extEl = $("ticker-extended-pill");
     if (chart.extended) {
-      extEl.className = `hero-extended ${chart.extended.session}`;
+      const ext = chart.extended;
+      const extDelta = isNumber(ext.change)
+        ? `${ext.change >= 0 ? "+" : ""}${formatPrice(ext.change)} (${formatSignedPct(ext.changePct)})`
+        : formatSignedPct(ext.changePct);
+      extEl.className = `hero-extended ${ext.session}`;
       extEl.innerHTML = `
         <span class="ext-dot"></span>
-        <span>${chart.extended.session === "pre" ? "Pre-market" : "After-hours"}</span>
-        <strong>${formatPrice(chart.extended.price)}</strong>
-        <span class="${signClass(chart.extended.changePct)}">${formatSignedPct(chart.extended.changePct)}</span>`;
+        <span>${ext.session === "pre" ? "Pre-market" : "After-hours"}</span>
+        <strong>${formatPrice(ext.price)}</strong>
+        <span class="${signClass(ext.changePct)}">${extDelta}</span>`;
     } else {
       extEl.classList.add("hidden");
     }
@@ -2445,7 +2457,7 @@
       const config = {
         bars: chart.bars,
         intraday: chart.intraday,
-        previousClose: chart.previousClose,
+        previousClose: chart.range === "1d" ? chart.previousClose : null,
         showKeyPoints: state.tickerShowKp,
         showExtended: state.tickerShowExt,
         showTrades: state.tickerShowTrades,

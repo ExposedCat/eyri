@@ -96,7 +96,7 @@ Deno.test("Web HTTP server enforces Telegram OAuth, security headers, watchlist 
     now: () => nowMs,
   });
 
-  // 1. Landing HTML has strict security headers
+  // 1. Landing HTML has strict security headers and favicon assets
   const indexRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/"));
   assertEquals(indexRes.status, 200);
   assertEquals(indexRes.headers.get("x-frame-options"), "DENY");
@@ -104,6 +104,33 @@ Deno.test("Web HTTP server enforces Telegram OAuth, security headers, watchlist 
   const csp = indexRes.headers.get("content-security-policy") ?? "";
   assert(csp.includes("script-src 'self'"));
   assert(csp.includes("frame-src 'none'"));
+  const indexHtml = await indexRes.text();
+  assert(indexHtml.includes('href="/favicon.svg"'));
+  assert(indexHtml.includes('href="/favicon.ico"'));
+  assert(indexHtml.includes('href="/apple-touch-icon.png"'));
+
+  const svgRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/favicon.svg"));
+  assertEquals(svgRes.status, 200);
+  assertEquals(svgRes.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  assertEquals(svgRes.headers.get("x-content-type-options"), "nosniff");
+  assert((await svgRes.text()).includes("<svg"));
+
+  const svgHeadRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/favicon.svg", { method: "HEAD" }));
+  assertEquals(svgHeadRes.status, 200);
+  assertEquals(svgHeadRes.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  assertEquals(await svgHeadRes.text(), "");
+
+  const icoRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/favicon.ico"));
+  assertEquals(icoRes.status, 200);
+  assertEquals(icoRes.headers.get("content-type"), "image/x-icon");
+  const icoBytes = new Uint8Array(await icoRes.arrayBuffer());
+  assertEquals([...icoBytes.slice(0, 4)], [0x00, 0x00, 0x01, 0x00]);
+
+  const appleIconRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/apple-touch-icon.png"));
+  assertEquals(appleIconRes.status, 200);
+  assertEquals(appleIconRes.headers.get("content-type"), "image/png");
+  const pngBytes = new Uint8Array(await appleIconRes.arrayBuffer());
+  assertEquals([...pngBytes.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
 
   const unauthSessRes = await handler(new Request("https://eyri.mercat-pumpkinseed.ts.net/api/auth/session"));
   assertEquals(unauthSessRes.status, 200);

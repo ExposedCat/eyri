@@ -713,7 +713,8 @@ export async function fetchTickerChartViaIbkr(
 
     const regularBars = bars.filter((b) => b.session === "regular");
     const regularPrice = quote.last ?? regularBars.at(-1)?.close ?? bars.at(-1)?.close ?? 0;
-    const previousClose = quote.close ?? (bars.length >= 2 ? bars[bars.length - 2].close : null);
+    const preCloseFallback = cfg.intraday && marketStatus.state === "PRE" ? regularBars.at(-1)?.close : undefined;
+    const previousClose = quote.close ?? preCloseFallback ?? (bars.length >= 2 ? bars[bars.length - 2].close : null);
     const regularChange = previousClose !== null && previousClose !== 0 ? regularPrice - previousClose : null;
     const regularChangePct = previousClose !== null && previousClose !== 0 && regularChange !== null
       ? (regularChange / previousClose) * 100
