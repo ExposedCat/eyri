@@ -694,6 +694,18 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hero-extra .pos, .hero-extra .neg { font-weight: var(--font-weight-550); }
 .hero-note { color: var(--text-3); }
 .hero-bench { color: var(--accent); font-weight: var(--font-weight-500); font-variant-numeric: tabular-nums; }
+.hero-bench-diff { font-weight: var(--font-weight-550); margin-left: 4px; }
+.hero-fx {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: var(--font-size-13-5);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.hero-fx strong { font-weight: var(--font-weight-550); }
+.hero-sep { color: var(--text-3); }
 .hero-date { color: var(--text-3); font-family: var(--font-mono); font-size: var(--font-size-13); }
 .hero-date:empty { display: none; }
 .hero-extended {
@@ -837,7 +849,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .tt-row { display: flex; justify-content: space-between; gap: 14px; margin: 3px 0; }
 .tt-row span:first-child { color: var(--text-2); }
-.tt-row strong { font-variant-numeric: tabular-nums; font-weight: var(--font-weight-600); }
+.tt-row strong { font-variant-numeric: tabular-nums; font-weight: var(--font-weight-600); white-space: nowrap; }
+.tt-sep { height: 1px; background: var(--line); margin: 6px 0; }
 
 .chart-loader, .chart-empty { position: absolute; inset: 0; background: var(--bg); }
 .chart-empty .empty-view { height: 100%; }

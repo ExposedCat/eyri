@@ -8,8 +8,13 @@ export async function buildReportSnapshot(
 ) {
   if (kind === "alltime") {
     const report = await buildIntegratedAllTimeReport(args);
-    return { value: report?.total.change ?? 0, percentage: report?.totalReturnPercentage ?? null,
-      tickers: report?.performances.map(item => item.ticker) ?? [] };
+    return {
+      value: report?.total.change ?? 0,
+      percentage: report?.totalReturnPercentage ?? null,
+      fx: args.ignoreFx || report?.fxNote ? null : (report?.accountAdjustment ?? null),
+      capital: report?.contributedCapital ?? null,
+      tickers: report?.performances.map(item => item.ticker) ?? [],
+    };
   }
   const report = await buildIntegratedPositionReport(args, kind === "dpnl");
   return {

@@ -524,7 +524,7 @@ Deno.test("portfolio comparison series rebases across daily, aligned, intraday, 
   };
   const buildPortfolioComparisonPoints = new Function(
     "isNumber",
-    `${slice("function filterPersonalPointsByRange(", "function exFxHtml(")}
+    `${slice("function filterPersonalPointsByRange(", "function currencyTotalSummary(")}
      ${slice("function buildPortfolioComparisonPoints(", "async function loadComparisonView(")}
      return buildPortfolioComparisonPoints;`,
   )((value: unknown): value is number => typeof value === "number" && Number.isFinite(value));
@@ -1048,7 +1048,6 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
     "formatEps",
     "filterPersonalPointsByRange",
     "rebasePersonalPoints",
-    "exFxHtml",
     "renderPersonalAlert",
     "isChartWarningNote",
     "renderNoticeLines",
@@ -1064,7 +1063,7 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
     "OCC_PATTERN",
     "LOCAL_TZ",
     `${slice("function setHero(", "const POSITION_PERF_TTL_MS =")}
-     ${slice("function renderPersonalChart(", "function snapshotSymbols(")}
+     ${slice("function currencyTotalSummary(", "function snapshotSymbols(")}
      ${slice("function renderTickerView(", "function summarizeBarTrades(")}
      return { renderPersonalChart, renderTickerView };`,
   )(
@@ -1096,7 +1095,6 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
     (v: number) => v.toFixed(2),
     (pts: unknown[]) => pts,
     (pts: unknown[]) => pts,
-    () => "",
     () => {},
     () => false,
     () => {},
@@ -1149,14 +1147,15 @@ Deno.test("chart hover updates only the tooltip while keeping top header prices 
   renderPersonalChart();
   equal($("personal-hero-value").textContent, "$1120.00");
   equal($("personal-hero-date").textContent, "2026-01-02 – 2026-01-05");
-  equal($("personal-bench-readout").textContent, "S&P 500 $1050.00");
+  equal($("personal-bench-readout").innerHTML, 'S&P 500 $1050.00 <span class="hero-bench-diff pos">(+$70.00)</span>');
 
   captured.personal.onHover({ point: state.personalData.points[0], x: 40, y: 50, width: 400, height: 200 });
   equal($("personal-hero-value").textContent, "$1120.00");
   equal($("personal-hero-date").textContent, "2026-01-02 – 2026-01-05");
-  equal($("personal-bench-readout").textContent, "S&P 500 $1050.00");
+  equal($("personal-bench-readout").innerHTML, 'S&P 500 $1050.00 <span class="hero-bench-diff pos">(+$70.00)</span>');
   equal($("personal-chart-tooltip").classList.contains("hidden"), false);
   equal($("personal-chart-tooltip").innerHTML.includes("$1000.00"), true);
+  equal($("personal-chart-tooltip").innerHTML.includes("Difference"), true);
 
   captured.personal.onHover(null);
   equal($("personal-hero-value").textContent, "$1120.00");
@@ -1240,4 +1239,307 @@ Deno.test("web chart treats excluded currency P/L as a warning and evicts stale 
   });
   equal(personalCache.has("kind=alltime&benchmark=momentum"), false);
   equal(personalCache.get("kind=alltime&benchmark=sp500")?.marker, "with-fx");
+});
+
+Deno.test("loadWebPersonalChart strips currency FX from both portfolio and benchmark P&L while keeping fx separate", async () => {
+  const db = new Database(":memory:");
+  try {
+    ensureSchema(db);
+    ensureWebSchema(db);
+    db.exec("INSERT INTO users(user_id) VALUES (1)");
+    createIntegration({
+      database: db,
+      userId: 1,
+      kind: "ibkr",
+      credentials: { instanceUrl: "http://127.0.0.1:5000" },
+    });
+
+    const fxRequest: typeof fetch = () => Promise.resolve(Response.json({ base: "USD", quote: "USD", rate: 1 }));
+    const stubView = () =>
+      Promise.resolve({
+        positions: [{
+          integrationId: 1,
+          integrationKind: "ibkr" as const,
+          account: "U1",
+          ticker: "NVDA",
+          currency: "USD",
+          assetCategory: "STK",
+          amount: 10,
+          averageUnitPrice: 100,
+          currentPrice: 95,
+          totalInput: 1000,
+          totalNow: 950,
+          unrealizedPnl: -50,
+          realizedPnl: 0,
+          dailyPnl: 0,
+          dailyPnlPercentage: 0,
+          dailyPnlBaseline: 950,
+          openedAt: new Date("2026-01-02T00:00:00Z"),
+        }],
+        orders: [],
+        transactionBuckets: new Map<string, string>(),
+        bucketName: null,
+        accountPerformances: [],
+      });
+
+    const datasetLoader = (_db: Database, args: { kind?: string; filter?: string }) =>
+      Promise.resolve({
+        fundingReturnVersion: 6 as const,
+        kind: (args.kind ?? "alltime") as "alltime" | "worth",
+        userId: 1,
+        label: "1",
+        bucketName: null,
+        purchaseDates: ["2026-01-02"],
+        saleDates: [],
+        notes: [],
+        points: args.filter
+          ? [
+            { date: "2026-01-01", gain: 0, percentage: null, fx: null, capital: null },
+            { date: "2026-01-02", gain: -50, percentage: null, fx: null, capital: null },
+          ]
+          : [
+            { date: "2026-01-01", gain: 0, percentage: 0, fx: 0, capital: 0 },
+            // Total P&L +250 = -50 investment + +300 FX on 1000 contributed capital.
+            { date: "2026-01-02", gain: 250, percentage: 25, fx: 300, capital: 1000 },
+          ],
+        benchmarkIndex: "sp500" as const,
+        benchmarkInputsReady: true,
+        // Deposited foreign currency converted to $1,000 USD on 2026-01-02; CSPX grew +$100 in USD ($1,100 value),
+        // while FX added +$300 so total benchmark gain with FX is +$400.
+        benchmarkPurchases: [{ date: "2026-01-02", amountUsd: 1000, contributionUsd: 700, valuationCurrency: "CZK" }],
+        benchmark: {
+          label: "If S&P 500 (CSPX.L)",
+          symbol: "CSPX.L",
+          asOf: "2026-01-02",
+          points: [
+            { date: "2026-01-01", gain: 0, value: 0, percentage: 0, depositsUsd: 0, contributedCapitalUsd: 0 },
+            { date: "2026-01-02", gain: 400, value: 1100, percentage: 40, depositsUsd: 700, contributedCapitalUsd: 1000 },
+          ],
+        },
+      });
+
+    const chart = await loadWebPersonalChart(db, 1, {
+      kind: "alltime",
+      benchmark: "sp500",
+      request: fxRequest,
+      viewLoader: stubView as never,
+      datasetLoader: datasetLoader as never,
+    });
+    const last = chart.points.at(-1)!;
+    equal(last.value, -50);
+    equal(last.returnPct, -5);
+    equal(last.fx, 300);
+    equal(last.capital, 1000);
+    equal(last.benchmarkValue, 100);
+    equal(last.benchmarkReturnPct, 10);
+
+    // Filtered views keep pure investment P&L in value and expose account FX separately.
+    const stocksChart = await loadWebPersonalChart(db, 1, {
+      kind: "alltime",
+      filter: "stocks",
+      benchmark: "sp500",
+      request: fxRequest,
+      viewLoader: stubView as never,
+      datasetLoader: datasetLoader as never,
+    });
+    const lastStock = stocksChart.points.at(-1)!;
+    equal(lastStock.value, -50);
+    equal(lastStock.fx, 300);
+    equal(lastStock.benchmarkValue, 100);
+    equal(lastStock.benchmarkReturnPct, 10);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("personal chart hero and tooltip show benchmark difference plus separate Currency and Total", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/app.js", import.meta.url));
+  const slice = (startMarker: string, endMarker: string) => {
+    const from = source.indexOf(startMarker);
+    const to = source.indexOf(endMarker, from);
+    if (from < 0 || to < 0) throw new Error(`Missing marker: ${startMarker} -> ${endMarker}`);
+    return source.slice(from, to);
+  };
+
+  type StubEl = {
+    textContent: string;
+    innerHTML: string;
+    className: string;
+    disabled: boolean;
+    offsetWidth: number;
+    offsetHeight: number;
+    style: Record<string, string>;
+    classes: Set<string>;
+    classList: {
+      add: (...names: string[]) => void;
+      remove: (...names: string[]) => void;
+      toggle: (name: string, force?: boolean) => void;
+      contains: (name: string) => boolean;
+    };
+  };
+  const makeEl = (): StubEl => {
+    const classes = new Set<string>();
+    return {
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      disabled: false,
+      offsetWidth: 180,
+      offsetHeight: 110,
+      style: {},
+      classes,
+      classList: {
+        add: (...names: string[]) => names.forEach((name) => classes.add(name)),
+        remove: (...names: string[]) => names.forEach((name) => classes.delete(name)),
+        toggle: (name: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains: (name: string) => classes.has(name),
+      },
+    };
+  };
+  const elements = new Map<string, StubEl>();
+  const $ = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = makeEl();
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const pctBtn = makeEl();
+  let capturedPersonal: { onHover: (info: unknown) => void; points: Record<string, number | string | null>[] } | null = null;
+  const state = {
+    personalSection: "alltime",
+    personalRange: "max",
+    personalUnit: "value",
+    personalShowKp: true,
+    personalShowBuys: true,
+    personalShowSells: true,
+    personalChartHandle: null as { update: (cfg: typeof capturedPersonal) => void; destroy: () => void } | null,
+    personalData: {
+      currency: "USD",
+      refreshing: false,
+      hasBenchmark: true,
+      benchmarkLabel: "If S&P 500 (CSPX.L)",
+      points: [
+        { date: "2025-10-21", value: 0, returnPct: 0, benchmarkValue: 0, benchmarkReturnPct: 0, fx: 0, capital: 0 },
+        { date: "2026-12-22", value: -570.9, returnPct: -1.46, benchmarkValue: 379.57, benchmarkReturnPct: 0.97, fx: 3160.13, capital: 39171.41 },
+      ],
+      purchaseDates: [],
+      saleDates: [],
+      notes: [],
+    },
+    overview: { summary: { contributedCapital: 39171.41 } },
+  };
+
+  const { renderPersonalChart, rebasePersonalPoints } = new Function(
+    "$",
+    "document",
+    "window",
+    "state",
+    "isNumber",
+    "escapeHtml",
+    "signClass",
+    "formatMoney",
+    "formatSignedMoney",
+    "formatCompactMoney",
+    "formatSignedPct",
+    "renderPersonalAlert",
+    "isChartWarningNote",
+    `${slice("function setHero(", "const POSITION_PERF_TTL_MS =")}
+     ${slice("function filterPersonalPointsByRange(", "function snapshotSymbols(")}
+     return { renderPersonalChart, rebasePersonalPoints };`,
+  )(
+    $,
+    { querySelector: () => pctBtn, querySelectorAll: () => [] },
+    {
+      EyriCharts: {
+        createPersonalChart: (_canvas: unknown, cfg: typeof capturedPersonal) => {
+          capturedPersonal = cfg;
+          return { update: (next: typeof capturedPersonal) => { capturedPersonal = next; }, destroy: () => {} };
+        },
+      },
+    },
+    state,
+    (v: unknown): v is number => typeof v === "number" && Number.isFinite(v),
+    (s: string) => String(s),
+    (v: number | null) => (v == null || Math.round(v * 100) === 0 ? "" : v > 0 ? "pos" : "neg"),
+    (v: number | null) => (v == null ? "—" : `$${v.toFixed(2)}`),
+    (v: number | null) => (v == null ? "—" : `${v > 0 ? "+" : v < 0 ? "-" : ""}$${Math.abs(v).toFixed(2)}`),
+    (v: number | null) => (v == null ? "—" : `$${(v / 1000).toFixed(1)}K`),
+    (v: number | null) => (v == null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(2)}%`),
+    () => {},
+    () => false,
+  );
+
+  // USD mode with FX
+  renderPersonalChart();
+  equal($("personal-hero-value").textContent, "-$570.90");
+  equal($("personal-hero-delta").textContent, "-1.46%");
+  equal($("personal-hero-delta").className, "hero-delta neg");
+  equal($("personal-hero-extra").textContent, "on $39.2K invested");
+  equal(
+    $("personal-bench-readout").innerHTML,
+    'If S&P 500 (CSPX.L) +$379.57 <span class="hero-bench-diff neg">(-$950.47)</span>',
+  );
+  equal($("personal-hero-fx").classList.contains("hidden"), false);
+  equal(
+    $("personal-hero-fx").innerHTML,
+    '<span>Currency <strong class="pos">+$3160.13</strong></span><span class="hero-sep" aria-hidden="true">·</span><span>Total <strong class="pos">+$2589.23 (+6.61%)</strong></span>',
+  );
+
+  capturedPersonal!.onHover({ point: capturedPersonal!.points[1], x: 100, y: 80, width: 400, height: 260 });
+  const usdTip = $("personal-chart-tooltip").innerHTML;
+  equal(usdTip.includes("P&amp;L</span><strong class=\"neg\">-$570.90</strong>"), true);
+  equal(usdTip.includes("Return</span><strong class=\"neg\">-1.46%</strong>"), true);
+  equal(usdTip.includes("If S&P 500 (CSPX.L)</span><strong style=\"color:var(--accent)\">+$379.57</strong>"), true);
+  equal(usdTip.includes("Difference</span><strong class=\"neg\">-$950.47</strong>"), true);
+  equal(usdTip.includes('<div class="tt-sep"></div>'), true);
+  equal(usdTip.includes("Currency</span><strong class=\"pos\">+$3160.13</strong>"), true);
+  equal(usdTip.includes("Total</span><strong class=\"pos\">+$2589.23 (+6.61%)</strong>"), true);
+
+  // Percent mode with FX
+  state.personalUnit = "pct";
+  renderPersonalChart();
+  equal($("personal-hero-value").textContent, "-1.46%");
+  equal($("personal-hero-delta").textContent, "-$570.90");
+  equal(
+    $("personal-bench-readout").innerHTML,
+    'If S&P 500 (CSPX.L) +0.97% <span class="hero-bench-diff neg">(-2.43%)</span>',
+  );
+  equal(
+    $("personal-hero-fx").innerHTML,
+    '<span>Currency <strong class="pos">+8.07% (+$3160.13)</strong></span><span class="hero-sep" aria-hidden="true">·</span><span>Total <strong class="pos">+6.61% (+$2589.23)</strong></span>',
+  );
+  capturedPersonal!.onHover({ point: capturedPersonal!.points[1], x: 100, y: 80, width: 400, height: 260 });
+  const pctTip = $("personal-chart-tooltip").innerHTML;
+  equal(pctTip.includes("Difference</span><strong class=\"neg\">-2.43%</strong>"), true);
+  equal(pctTip.includes("Currency</span><strong class=\"pos\">+8.07%</strong>"), true);
+  equal(pctTip.includes("Total</span><strong class=\"pos\">+6.61% (+$2589.23)</strong>"), true);
+
+  // Without FX, the Currency/Total row and tooltip separator are hidden.
+  state.personalUnit = "value";
+  state.personalData.points[1].fx = 0;
+  renderPersonalChart();
+  equal($("personal-hero-fx").classList.contains("hidden"), true);
+  capturedPersonal!.onHover({ point: capturedPersonal!.points[1], x: 100, y: 80, width: 400, height: 260 });
+  equal($("personal-chart-tooltip").innerHTML.includes("Currency"), false);
+  equal($("personal-chart-tooltip").innerHTML.includes("tt-sep"), false);
+
+  // Rebase preserves total starting worth (capital + base.value + base.fx) as the basis.
+  const rebased = rebasePersonalPoints([
+    { date: "2026-06-01", value: -500, returnPct: -5, benchmarkValue: 100, benchmarkReturnPct: 1, fx: 2000, capital: 10000 },
+    { date: "2026-07-01", value: -200, returnPct: -2, benchmarkValue: 250, benchmarkReturnPct: 2.5, fx: 2500, capital: 10000 },
+  ]);
+  equal(rebased[1].basis, 11500);
+  equal(rebased[1].value, 300);
+  equal(rebased[1].fx, 500);
+  equal(rebased[1].benchmarkValue, 150);
+  equal(Math.round(rebased[1].returnPct * 100) / 100, Math.round((300 / 11500) * 10000) / 100);
+  equal(Math.round(rebased[1].benchmarkReturnPct * 100) / 100, Math.round((150 / 11500) * 10000) / 100);
 });

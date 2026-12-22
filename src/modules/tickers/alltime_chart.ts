@@ -809,7 +809,7 @@ export async function loadAllTimeDataset(
   const ignoreFx = fx.ignoreFx;
   notes.push(...(args.accountPerformances ?? []).flatMap(account => account.fxUnavailableReason ? [account.fxUnavailableReason] : []));
   const fingerprint = await hash({
-    version: 19,
+    version: 20,
     args: {
       ...args,
       separateFxIntegrationIds: [...(args.separateFxIntegrationIds ?? [])].sort((a, b) => a - b),
@@ -837,7 +837,12 @@ export async function loadAllTimeDataset(
   }
   try {
     const snapshot = await buildReportSnapshot({ ...reportArgs, positions: args.positions, currency: "USD", request: fx.request, ignoreFx }, kind);
-    points[points.length - 1] = { ...points.at(-1)!, gain: snapshot.value, percentage: snapshot.percentage };
+    points[points.length - 1] = {
+      ...points.at(-1)!,
+      gain: snapshot.value,
+      percentage: snapshot.percentage,
+      ...(kind === "alltime" && "fx" in snapshot ? { fx: snapshot.fx, capital: snapshot.capital } : {}),
+    };
   } catch (error) {
     if (!(error instanceof Error) || !/Cannot build report: .*unavailable|incomplete valuation|Currency conversion unavailable|Could not load USD exchange rate|chart_rate/.test(error.message) &&
       !(error instanceof UserFacingError && error.code === "chart_rate")) throw error;

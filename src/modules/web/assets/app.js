@@ -1060,6 +1060,9 @@
     $("personal-hero-extra").textContent = "";
     $("personal-hero-date").textContent = "";
     $("personal-bench-readout").classList.add("hidden");
+    const fxEl = $("personal-hero-fx");
+    fxEl.innerHTML = "";
+    fxEl.classList.add("hidden");
   }
 
   function setHero(value, delta, deltaClass, extra = "", date = "") {
@@ -1069,6 +1072,9 @@
     deltaEl.className = `hero-delta ${deltaClass}`;
     $("personal-hero-extra").textContent = extra;
     $("personal-hero-date").textContent = date;
+    const fxEl = $("personal-hero-fx");
+    fxEl.innerHTML = "";
+    fxEl.classList.add("hidden");
   }
 
   const POSITION_PERF_TTL_MS = 5 * 60_000;
@@ -1774,8 +1780,9 @@
   function rebasePersonalPoints(points) {
     const base = points.find((point) => isNumber(point.value)) ?? points[0];
     const diff = (value, from) => isNumber(value) && isNumber(from) ? value - from : null;
+    const baseTotal = isNumber(base.value) ? base.value + (isNumber(base.fx) ? base.fx : 0) : null;
     return points.map((point) => {
-      const basis = isNumber(point.capital) && isNumber(base.value) ? point.capital + base.value : null;
+      const basis = isNumber(point.capital) && baseTotal !== null ? point.capital + baseTotal : null;
       const pct = (change) => change !== null && basis !== null && basis > 0 ? (change / basis) * 100 : null;
       const value = diff(point.value, base.value);
       const benchmarkValue = diff(point.benchmarkValue, base.benchmarkValue);
@@ -1791,14 +1798,28 @@
     });
   }
 
-  /** "−$1,562 −4.40% (ex. +$2,261 FX)": the result without currency P&L on cash. */
-  function exFxHtml(point, currency) {
-    if (!isNumber(point.fx) || !isNumber(point.value) || Math.abs(point.fx) < 0.005) return "";
-    const exValue = point.value - point.fx;
+  function currencyTotalSummary(point) {
+    if (!isNumber(point.fx) || !isNumber(point.value) || Math.abs(point.fx) < 0.005) return null;
+    const total = point.value + point.fx;
     const basis = isNumber(point.basis) ? point.basis : point.capital;
-    const exPct = isNumber(basis) && basis > 0 ? (exValue / basis) * 100 : null;
-    return `<span class="${signClass(exValue)}">${escapeHtml([formatSignedMoney(exValue, currency), exPct === null ? "" : formatSignedPct(exPct)].filter(Boolean).join(" "))}</span>` +
-      ` <span class="hero-note">(ex. ${escapeHtml(formatSignedMoney(point.fx, currency))} FX)</span>`;
+    const pct = (value) => isNumber(basis) && basis > 0 ? (value / basis) * 100 : null;
+    return { fx: point.fx, fxPct: pct(point.fx), total, totalPct: pct(total) };
+  }
+
+  function currencyTotalHtml(point, currency, mode) {
+    const summary = currencyTotalSummary(point);
+    if (!summary) return "";
+    const moneyText = (value) => escapeHtml(formatSignedMoney(value, currency));
+    const pctText = (value) => escapeHtml(formatSignedPct(value));
+    const fxText = mode === "pct" && summary.fxPct !== null
+      ? `${pctText(summary.fxPct)} (${moneyText(summary.fx)})`
+      : moneyText(summary.fx);
+    const totalText = mode === "pct" && summary.totalPct !== null
+      ? `${pctText(summary.totalPct)} (${moneyText(summary.total)})`
+      : `${moneyText(summary.total)}${summary.totalPct === null ? "" : ` (${pctText(summary.totalPct)})`}`;
+    return `<span>Currency <strong class="${signClass(summary.fx)}">${fxText}</strong></span>` +
+      `<span class="hero-sep" aria-hidden="true">·</span>` +
+      `<span>Total <strong class="${signClass(summary.total)}">${totalText}</strong></span>`;
   }
 
   function renderPersonalChart() {
@@ -1853,17 +1874,28 @@
       const contributed = state.personalRange === "max" && isNumber(summary?.contributedCapital)
         ? `on ${formatCompactMoney(summary.contributedCapital, data.currency)} invested`
         : "";
-      const exFx = exFxHtml(last, data.currency);
-      if (mode === "pct") setHero(formatSignedPct(last.returnPct), formatSignedMoney(last.value, data.currency), signClass(last.value), exFx ? "" : contributed, dateRange);
-      else setHero(formatSignedMoney(last.value, data.currency), formatSignedPct(last.returnPct), signClass(last.value), exFx ? "" : contributed, dateRange);
-      if (exFx) $("personal-hero-extra").innerHTML = exFx;
+      if (mode === "pct") setHero(formatSignedPct(last.returnPct), formatSignedMoney(last.value, data.currency), signClass(last.value), contributed, dateRange);
+      else setHero(formatSignedMoney(last.value, data.currency), formatSignedPct(last.returnPct), signClass(last.value), contributed, dateRange);
+      const fxHtml = currencyTotalHtml(last, data.currency, mode);
+      const fxEl = $("personal-hero-fx");
+      fxEl.innerHTML = fxHtml;
+      fxEl.classList.toggle("hidden", !fxHtml);
     }
 
     const benchEl = $("personal-bench-readout");
     const benchValue = mode === "pct" ? last.benchmarkReturnPct : last.benchmarkValue;
     benchEl.classList.toggle("hidden", !(data.hasBenchmark && isNumber(benchValue)));
     if (data.hasBenchmark && isNumber(benchValue)) {
-      benchEl.textContent = `${data.benchmarkLabel || "Benchmark"} ${mode === "pct" ? formatSignedPct(benchValue) : money(benchValue)}`;
+      const actualValue = mode === "pct" ? last.returnPct : last.value;
+      const benchDiff = isNumber(actualValue) ? actualValue - benchValue : null;
+      const benchFormatted = mode === "pct" ? formatSignedPct(benchValue) : money(benchValue);
+      const diffFormatted = benchDiff === null
+        ? ""
+        : mode === "pct"
+        ? formatSignedPct(benchDiff)
+        : formatSignedMoney(benchDiff, data.currency);
+      benchEl.innerHTML = `${escapeHtml(`${data.benchmarkLabel || "Benchmark"} ${benchFormatted}`)}` +
+        (diffFormatted ? ` <span class="hero-bench-diff ${signClass(benchDiff)}">(${escapeHtml(diffFormatted)})</span>` : "");
     }
 
     renderPersonalAlert();
@@ -1900,12 +1932,28 @@
         if (!worth && point.returnPct !== null) {
           rows.push(`<div class="tt-row"><span>Return</span><strong class="${signClass(point.returnPct)}">${formatSignedPct(point.returnPct)}</strong></div>`);
         }
-        if (!worth && isNumber(point.fx) && Math.abs(point.fx) >= 0.005) {
-          rows.push(`<div class="tt-row"><span>Currency</span><strong class="${signClass(point.fx)}">${money(point.fx)}</strong></div>`);
-        }
         if (data.hasBenchmark && (point.benchmarkValue !== null || point.benchmarkReturnPct !== null)) {
-          const benchText = mode === "pct" ? formatSignedPct(point.benchmarkReturnPct) : money(point.benchmarkValue);
+          const benchValue = mode === "pct" ? point.benchmarkReturnPct : point.benchmarkValue;
+          const actualValue = mode === "pct" ? point.returnPct : point.value;
+          const benchText = mode === "pct" ? formatSignedPct(benchValue) : money(benchValue);
           rows.push(`<div class="tt-row"><span>${escapeHtml(data.benchmarkLabel || "Benchmark")}</span><strong style="color:var(--accent)">${benchText}</strong></div>`);
+          if (isNumber(actualValue) && isNumber(benchValue)) {
+            const diffValue = actualValue - benchValue;
+            const diffText = mode === "pct" ? formatSignedPct(diffValue) : formatSignedMoney(diffValue, data.currency);
+            rows.push(`<div class="tt-row"><span>Difference</span><strong class="${signClass(diffValue)}">${diffText}</strong></div>`);
+          }
+        }
+        const fxSummary = worth ? null : currencyTotalSummary(point);
+        if (fxSummary) {
+          const fxText = mode === "pct" && fxSummary.fxPct !== null
+            ? formatSignedPct(fxSummary.fxPct)
+            : formatSignedMoney(fxSummary.fx, data.currency);
+          const totalText = mode === "pct" && fxSummary.totalPct !== null
+            ? `${formatSignedPct(fxSummary.totalPct)} (${formatSignedMoney(fxSummary.total, data.currency)})`
+            : `${formatSignedMoney(fxSummary.total, data.currency)}${fxSummary.totalPct === null ? "" : ` (${formatSignedPct(fxSummary.totalPct)})`}`;
+          rows.push(`<div class="tt-sep"></div>`);
+          rows.push(`<div class="tt-row"><span>Currency</span><strong class="${signClass(fxSummary.fx)}">${fxText}</strong></div>`);
+          rows.push(`<div class="tt-row"><span>Total</span><strong class="${signClass(fxSummary.total)}">${totalText}</strong></div>`);
         }
         tooltip.innerHTML = rows.join("");
         tooltip.classList.remove("hidden");

@@ -75,7 +75,7 @@ export type PersonalChartPoint = {
   returnPct: number | null;
   benchmarkValue: number | null;
   benchmarkReturnPct: number | null;
-  // Currency P/L on cash included in `value`, and the capital behind `returnPct`.
+  // Currency P/L on cash kept separate from `value`, and the capital behind `returnPct`.
   fx: number | null;
   capital: number | null;
 };
@@ -1283,20 +1283,43 @@ export async function loadWebPersonalChart(
     await fetchConversionRates(["USD"], currency, request),
   );
 
-  const benchByDate = new Map<string, { value: number | null; pct: number | null }>();
+  const benchByDate = new Map<string, { value: number | null; pct: number | null; exFx: boolean; capitalUsd: number | null }>();
   const activeBenchmark = benchmarkOption === "none" ? undefined : dataset.benchmark;
   if (activeBenchmark) {
+    const canStripBenchmarkFx = kind === "alltime" && Array.isArray(dataset.benchmarkPurchases);
+    const buys = canStripBenchmarkFx
+      ? dataset.benchmarkPurchases!
+        .filter((purchase) => purchase.amountUsd !== 0)
+        .sort((a, b) => a.date.localeCompare(b.date))
+      : [];
+    let buyIndex = 0;
+    let netInvestedUsd = 0;
     for (const bp of activeBenchmark.points) {
-      const rawVal = kind === "worth" ? (bp.value ?? bp.gain) : bp.gain;
+      while (buyIndex < buys.length && buys[buyIndex].date <= bp.date) {
+        netInvestedUsd += buys[buyIndex++].amountUsd;
+      }
+      const stripFx = canStripBenchmarkFx && typeof bp.value === "number" && Number.isFinite(bp.value);
+      const rawVal = stripFx
+        ? bp.value! - netInvestedUsd
+        : kind === "worth"
+        ? (bp.value ?? bp.gain)
+        : bp.gain;
+      const capitalUsd = typeof bp.contributedCapitalUsd === "number" && Number.isFinite(bp.contributedCapitalUsd)
+        ? bp.contributedCapitalUsd
+        : typeof bp.depositsUsd === "number" && Number.isFinite(bp.depositsUsd)
+        ? bp.depositsUsd
+        : null;
       benchByDate.set(bp.date, {
         value: typeof rawVal === "number" && Number.isFinite(rawVal) ? rawVal * rate : null,
         pct: typeof bp.percentage === "number" && Number.isFinite(bp.percentage) ? bp.percentage : null,
+        exFx: stripFx,
+        capitalUsd,
       });
     }
   }
 
-  // Stock or option selections still count the account's currency P/L on cash,
-  // taken from the whole-portfolio series.
+  // Stock or option selections keep account currency P/L available separately
+  // from the filtered investment P/L series.
   let accountFx: { date: string; fx: number }[] | null = null;
   if (kind === "alltime" && filter) {
     try {
@@ -1324,15 +1347,38 @@ export async function loadWebPersonalChart(
   const points: PersonalChartPoint[] = dataset.points.map((p) => {
     const bench = benchByDate.get(p.date);
     const fx = accountFx ? fxAt(p.date) : typeof p.fx === "number" && Number.isFinite(p.fx) ? p.fx * rate : null;
-    const gain = p.gain === null ? null : p.gain * rate;
+    const rawGain = p.gain === null ? null : p.gain * rate;
+    const capital = typeof p.capital === "number" && Number.isFinite(p.capital) ? p.capital * rate : null;
+    const stripPortfolioFx = kind === "alltime" && !filter && fx !== null;
+    const value = rawGain === null ? null : stripPortfolioFx ? rawGain - fx : rawGain;
+    const returnPct = stripPortfolioFx
+      ? (p.percentage === null || value === null
+        ? null
+        : capital !== null && capital > 0
+        ? (value / capital) * 100
+        : value === 0 ? 0 : null)
+      : p.percentage;
+    let benchmarkReturnPct = bench?.pct ?? null;
+    if (bench?.exFx) {
+      const benchCapital = kind === "alltime" && !filter && capital !== null && capital > 0
+        ? capital
+        : bench.capitalUsd !== null
+        ? bench.capitalUsd * rate
+        : null;
+      benchmarkReturnPct = bench.value === null
+        ? null
+        : benchCapital !== null && benchCapital > 0
+        ? (bench.value / benchCapital) * 100
+        : bench.value === 0 ? 0 : null;
+    }
     return {
       date: p.date,
-      value: gain === null ? null : accountFx ? gain + fx! : gain,
-      returnPct: p.percentage,
+      value,
+      returnPct,
       benchmarkValue: bench?.value ?? null,
-      benchmarkReturnPct: bench?.pct ?? null,
+      benchmarkReturnPct,
       fx,
-      capital: typeof p.capital === "number" && Number.isFinite(p.capital) ? p.capital * rate : null,
+      capital,
     };
   });
 
