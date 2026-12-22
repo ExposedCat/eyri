@@ -791,6 +791,7 @@ export async function loadAllTimeDataset(
         ...(!isDisplayableOrder(order) ? order.ticker.split(/[./]/).filter(code => /^[A-Z]{3}$/.test(code)) : [])]),
       benchmarkAccounts.map(account => account.currency),
       benchmarkAccounts.flatMap(account => nativeFundingFlows(account).map(flow => flow.nativeCurrency)),
+      benchmarkAccounts.flatMap(account => account.cashHistory?.map(event => event.currency) ?? []),
       provisionalOrders.flatMap(order => [order.currency, ...(order.commission ? [order.commission.currency] : [])]),
     );
   const historyStart = [...selected.map(order => dateOf(order.date)),
@@ -932,7 +933,6 @@ export async function loadAllTimeDataset(
       }
       benchmarkGifts = buildChartGifts(giftReceipts, histories, historicalRates,
         args.benchmarkSource?.positions ?? args.positions, rates, points[0].date, points.at(-1)!.date);
-      const basisCurrencies = [...new Set(accounts.flatMap(account => [account.currency, ...nativeFundingFlows(account).map(flow => flow.nativeCurrency)]))];
       const dailyBasis = createDailyFundingTracker(accounts);
       const basisRateCursors = new Map<string, number>();
       const basisFactor = (currency: string, date: string) => {
@@ -940,6 +940,7 @@ export async function loadAllTimeDataset(
         const rows = historicalRates.get(currency);
         if (rows?.length) {
           let cursor = basisRateCursors.get(currency) ?? 0;
+          if (rows[cursor].date > date) cursor = 0;
           while (cursor + 1 < rows.length && rows[cursor + 1].date <= date) cursor++;
           basisRateCursors.set(currency, cursor);
           const row = rows[cursor];
@@ -950,8 +951,7 @@ export async function loadAllTimeDataset(
         return historicalUsdFactor(historicalRates, currency, date);
       };
       for (let date = points[0].date; date <= points.at(-1)!.date; date = dayAfter(date)) {
-        const dayRates = new Map(basisCurrencies.map(currency => [currency, basisFactor(currency, date)]));
-        const fundingOnDate = dailyBasis(date, dayRates);
+        const fundingOnDate = dailyBasis(date, (currency) => basisFactor(currency, date));
         benchmarkFundingBasis.push({
           date,
           contributedCapital: fundingOnDate.contributedCapital ?? 0,

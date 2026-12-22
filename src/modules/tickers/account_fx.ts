@@ -358,7 +358,10 @@ export function createDailyFundingTracker(accounts: FxAccount[]) {
     flowDays = [...byDate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, bucket]) => bucket);
   };
 
-  return (date: string, rates: ReadonlyMap<string, number>) => {
+  return (
+    date: string,
+    ratesOrLookup: ReadonlyMap<string, number> | ((currency: string) => number),
+  ) => {
     let dirty = !initialized;
     while (eventCursor < sortedDates.length && sortedDates[eventCursor] <= date) {
       eventCursor++;
@@ -368,13 +371,16 @@ export function createDailyFundingTracker(accounts: FxAccount[]) {
       initialized = true;
       refresh(date);
     }
+    const rateOf = typeof ratesOrLookup === "function"
+      ? (currency: string) => currency === "USD" ? 1 : ratesOrLookup(currency)
+      : (currency: string) => currency === "USD" ? 1 : conversionFactor(currency, ratesOrLookup);
     let deposits = 0;
     for (const [currency, amount] of topupDeposits) {
-      deposits += amount * (currency === "USD" ? 1 : conversionFactor(currency, rates));
+      deposits += amount * rateOf(currency);
     }
     let withdrawals = 0;
     for (const [currency, amount] of topupWithdrawals) {
-      withdrawals += amount * (currency === "USD" ? 1 : conversionFactor(currency, rates));
+      withdrawals += amount * rateOf(currency);
     }
     let contributedCapital: number | null;
     if (!allDated) {
@@ -382,7 +388,7 @@ export function createDailyFundingTracker(accounts: FxAccount[]) {
     } else if (!hasWithdrawals) {
       contributedCapital = 0;
       for (const [currency, amount] of flowCapitalByCurrency) {
-        contributedCapital += amount * (currency === "USD" ? 1 : conversionFactor(currency, rates));
+        contributedCapital += amount * rateOf(currency);
       }
     } else {
       let withdrawnBalance = 0;
@@ -390,7 +396,7 @@ export function createDailyFundingTracker(accounts: FxAccount[]) {
       for (const bucket of flowDays) {
         let dayDeposits = 0, dayWithdrawals = 0, dayAllocations = 0;
         for (const [currency, entry] of bucket.entries) {
-          const factor = currency === "USD" ? 1 : conversionFactor(currency, rates);
+          const factor = rateOf(currency);
           dayDeposits += entry.deposits * factor;
           dayWithdrawals += entry.withdrawals * factor;
           dayAllocations += entry.allocations * factor;

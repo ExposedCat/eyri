@@ -299,8 +299,9 @@ export function buildHistoricalReportSeries(
       catch { ignoreFx = true; note("Currency P/L excluded: FX data could not be read."); }
       gain = openValue - openCost + value(realized, date) + fxPnl;
       let deposits = 0;
-      if (dailyFunding) try { deposits = dailyFunding(date, dayRates).contributedCapital ?? 0; }
-      catch (error) {
+      if (dailyFunding) try {
+        deposits = dailyFunding(date, (currency) => dayRates.get(currency) ?? factor(currency, date)).contributedCapital ?? 0;
+      } catch (error) {
         if (!(error instanceof Error) || !/Currency conversion unavailable/.test(error.message)) throw error;
       }
       percentage = fundingReason ? null : deposits > 0 ? gain / deposits * 100 : gain === 0 ? 0 : null;

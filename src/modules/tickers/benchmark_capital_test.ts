@@ -269,3 +269,70 @@ Deno.test("perf benchmarks assume today's gross buys are new cash and replace th
     deepStrictEqual(covered.benchmarkPurchases, recovered.benchmarkPurchases);
   } finally { db.close(); }
 });
+
+Deno.test("benchmarkFundingBasis resolves native prefix currencies even when full-history funding falls back to account currency", async () => {
+  const db = new Database(":memory:");
+  // Day 1 has matched EUR cashHistory + CZK fundingHistory; Day 2 adds a second CZK funding
+  // entry without a matching cashHistory row, so full-history nativeFundingFlows falls back to CZK
+  // while Day 1's dated prefix still emits EUR top-ups.
+  const funded: IntegrationAccountPerformance = {
+    ...account(50000),
+    currency: "CZK",
+    deposits: 50000,
+    totalValue: 50000,
+    fundingHistory: [
+      { date: "2025-01-01", amount: 25000 },
+      { date: "2025-01-02", amount: 25000 },
+    ],
+    cashHistory: [
+      { date: "2025-01-01", currency: "EUR", amount: 1000, type: "Deposit" },
+    ],
+  };
+  const stock: IntegrationPortfolioPosition = {
+    integrationId: 1, integrationKind: "ibkr", account: "A", ticker: "STOCK", assetCategory: "STK",
+    currency: "USD", amount: 1, averageUnitPrice: 1000, currentPrice: 1000, totalInput: 1000, totalNow: 1000,
+    unrealizedPnl: 0, realizedPnl: 0, dailyPnl: 0, dailyPnlPercentage: 0, dailyPnlBaseline: 1000,
+    openedAt: new Date("2025-01-01"),
+  };
+  const cache = {
+    resolve: (source: { ticker: string }) => Promise.resolve(source.ticker),
+    get: (symbol: string) => Promise.resolve({
+      symbol, currency: "USD", splits: [], instrumentType: symbol === "STOCK" ? "EQUITY" : "ETF",
+      bars: ["2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03"].map((date) => ({ date, close: 100 })),
+    }),
+  };
+  const request: typeof fetch = (url) => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === "/v2/rates") {
+      return Promise.resolve(Response.json(
+        ["2024-12-31", "2025-01-01", "2025-01-02", "2025-01-03"].flatMap((date) => [
+          { date, base: "USD", quote: "CZK", rate: 25 },
+          { date, base: "USD", quote: "EUR", rate: 1 },
+        ]),
+      ));
+    }
+    const quote = parsed.pathname.split("/").at(-1)!.toUpperCase();
+    return Promise.resolve(Response.json({ base: "USD", quote, rate: quote === "CZK" ? 25 : 1 }));
+  };
+  try {
+    const dataset = await loadAllTimeDataset(
+      db,
+      {
+        positions: [stock],
+        orders: [order("STOCK", 1, 1000, 1)],
+        transactionBuckets: new Map(),
+        bucketName: null,
+        accountPerformances: [funded],
+        kind: "alltime",
+        now: new Date("2025-01-03"),
+      },
+      1,
+      "Test",
+      cache as never,
+      request,
+    );
+    ok(dataset.benchmark, dataset.notes?.join(" "));
+    near(dataset.benchmarkFundingBasis!.find((p) => p.date === "2025-01-01")!.deposits, 1000);
+    near(dataset.benchmarkFundingBasis!.find((p) => p.date === "2025-01-02")!.deposits, 2000);
+  } finally { db.close(); }
+});
