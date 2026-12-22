@@ -1,6 +1,7 @@
 import { deepStrictEqual, equal, ok } from "node:assert/strict";
 import type { IntegrationAccountPerformance, IntegrationOrder } from "../integrations/types.ts";
-import { accountFxInputs, accountFxPnl, accountTopups, proportionalCurrencyReturns } from "./account_fx.ts";
+import { accountFxInputs, accountFxPnl, accountFxPnlAtDate, accountTopups, createDailyFundingTracker, createDailyFxTracker, datedFxAccounts, proportionalCurrencyReturns } from "./account_fx.ts";
+import { accountFunding } from "./account_return.ts";
 import { buildIntegratedAllTimeReport, buildIntegratedAllTimePerformanceList } from "./portfolio.ts";
 import { buildTrading212Ledger } from "../integrations/trading212/ledger.ts";
 import { buildHistoricalReportSeries } from "./historical_report.ts";
@@ -410,5 +411,96 @@ Deno.test("conservation of money holds across arbitrary multi-currency Trading 2
       histories, new Map([["USD", 1], ["EUR", rate]]), new Map([["EUR", rateRows]]), "alltime",
     );
     ok(Math.abs(series.at(-1)!.gain! - expectedPnlUsd) < 1e-6, `trial ${trial} hist: ${series.at(-1)!.gain} != ${expectedPnlUsd}`);
+  }
+});
+
+Deno.test("incremental daily FX and funding trackers match naive per-day recomputation across randomized multi-currency flows", () => {
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const days: string[] = [];
+  for (let d = 1; d <= 90; d++) {
+    days.push(new Date(Date.UTC(2026, 0, d)).toISOString().slice(0, 10));
+  }
+  const currencies = ["EUR", "CZK", "USD"] as const;
+
+  for (let trial = 0; trial < 15; trial++) {
+    const fundingHistory: { date: string; amount: number; allocation?: boolean }[] = [];
+    const cashHistory: { date: string; currency: string; amount: number; type: string; kind?: "funding" | "fx" }[] = [];
+    const fxOrders: IntegrationOrder[] = [];
+    let balance = 0;
+
+    for (let i = 0; i < days.length; i++) {
+      const date = days[i];
+      const r = rand();
+      if (r < 0.18 || i === 0) {
+        const cur = currencies[Math.floor(rand() * currencies.length)];
+        const amt = Math.round((100 + rand() * 900) * 100) / 100;
+        fundingHistory.push({ date, amount: amt });
+        cashHistory.push({ date, currency: cur, amount: amt, type: "Deposit", kind: "funding" });
+        balance += amt;
+      } else if (r < 0.25 && balance > 250) {
+        const cur = currencies[Math.floor(rand() * currencies.length)];
+        const amt = Math.round((50 + rand() * 150) * 100) / 100;
+        fundingHistory.push({ date, amount: -amt });
+        cashHistory.push({ date, currency: cur, amount: -amt, type: "Withdrawal", kind: "funding" });
+        balance -= amt;
+      }
+      if (rand() < 0.22) {
+        const qty = Math.round((50 + rand() * 300) * 100) / 100;
+        const dir = rand() < 0.5 ? 1 : -1;
+        fxOrders.push({
+          integrationId: 1,
+          integrationKind: "ibkr",
+          account: "A",
+          ticker: rand() < 0.5 ? "EUR.USD" : "USD.CZK",
+          currency: "USD",
+          assetCategory: "CASH",
+          quantity: dir * qty,
+          price: 1.05 + rand() * 0.2,
+          date: new Date(`${date}T12:00:00Z`),
+        });
+      }
+    }
+
+    const deposits = fundingHistory.filter((f) => f.allocation || f.amount > 0).reduce((s, f) => s + f.amount, 0);
+    const withdrawals = -fundingHistory.filter((f) => !f.allocation && f.amount < 0).reduce((s, f) => s + f.amount, 0);
+    const acc: IntegrationAccountPerformance = {
+      ...account,
+      deposits,
+      withdrawals,
+      fundingHistory,
+      cashHistory,
+    };
+
+    const fastFx = createDailyFxTracker([acc], fxOrders);
+    const fastFunding = createDailyFundingTracker([acc]);
+
+    for (let i = 0; i < days.length; i++) {
+      const date = days[i];
+      const dayRates = new Map([
+        ["USD", 1],
+        ["EUR", 1.05 + Math.sin(i / 7 + trial) * 0.08],
+        ["CZK", 0.042 + Math.cos(i / 5 + trial) * 0.004],
+      ]);
+      const expectedFx = accountFxPnlAtDate([acc], fxOrders, dayRates, date).reduce((s, x) => s + x.pnl, 0);
+      const actualFx = fastFx(date, dayRates);
+      ok(Math.abs(actualFx - expectedFx) < 1e-9, `trial ${trial} ${date} fx: ${actualFx} != ${expectedFx}`);
+
+      const dated = datedFxAccounts([acc], date);
+      const expectedFunding = accountFunding(dated, new Set([1]), dayRates);
+      const topups = accountTopups(dated);
+      const expectedDeposits = topups.reduce((s, t) => s + t.deposits * dayRates.get(t.currency)!, 0);
+      const expectedWithdrawals = topups.reduce((s, t) => s + t.withdrawals * dayRates.get(t.currency)!, 0);
+      const actualFunding = fastFunding(date, dayRates);
+      ok(Math.abs(actualFunding.deposits - expectedDeposits) < 1e-9, `trial ${trial} ${date} deposits`);
+      ok(Math.abs(actualFunding.withdrawals - expectedWithdrawals) < 1e-9, `trial ${trial} ${date} withdrawals`);
+      ok(
+        Math.abs((actualFunding.contributedCapital ?? 0) - (expectedFunding.contributedCapital ?? 0)) < 1e-9,
+        `trial ${trial} ${date} capital: ${actualFunding.contributedCapital} != ${expectedFunding.contributedCapital}`,
+      );
+    }
   }
 });

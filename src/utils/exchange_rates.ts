@@ -58,6 +58,25 @@ export async function fetchHistoricalUsdConversionRates(
 	});
 }
 
+export function findLastRowOnOrBefore<T extends { date: string }>(
+	rows: readonly T[],
+	date: string,
+): T | undefined {
+	let lo = 0;
+	let hi = rows.length - 1;
+	let best = -1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >>> 1;
+		if (rows[mid].date <= date) {
+			best = mid;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return best >= 0 ? rows[best] : undefined;
+}
+
 export function historicalUsdFactor(
 	rates: ReadonlyMap<string, { date: string; factor: number }[]>,
 	currency: string,
@@ -65,8 +84,8 @@ export function historicalUsdFactor(
 ): number {
 	if (currency === "USD") return 1;
 	const rows = rates.get(currency) ?? [];
-	const row = rows.findLast(row => row.date <= date);
-	if (!row || Date.parse(date) - Date.parse(row.date) > 7 * 86_400_000) {
+	const row = findLastRowOnOrBefore(rows, date);
+	if (!row || (row.date !== date && Date.parse(date) - Date.parse(row.date) > 7 * 86_400_000)) {
 		throw new UserFacingError(`${currency}: ${row ? `last rate is ${row.date}` : "no earlier rate"} for ${date}. Retry; if unchanged, ask admin.`,
 			{ detail: `Historical USD exchange rate unavailable for ${currency} on ${date}` });
 	}

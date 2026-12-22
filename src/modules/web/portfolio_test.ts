@@ -258,18 +258,32 @@ Deno.test("loadWebOverview reconciles open lots across excluded buckets, multi-s
       ],
     };
     const fx = () => Promise.resolve(Response.json({ base: "USD", quote: "EUR", rate: 1 }));
+    const portfolioCallsByOwner = new Map<number, number>();
+    const orderCallsByOwner = new Map<number, number>();
     const view: typeof fetchPortfolioView = (database, uid, bucket, options) =>
       fetchPortfolioView(database, uid, bucket, options, {
         request: fx,
-        portfolio: (_db, ownerId) => Promise.resolve(portfoliosByUser[ownerId] ?? []),
-        orders: (_db, ownerId) => Promise.resolve(ordersByUser[ownerId] ?? []),
-        history: (_db, ownerId) => Promise.resolve(ordersByUser[ownerId] ?? []),
+        portfolio: (_db, ownerId) => {
+          portfolioCallsByOwner.set(ownerId, (portfolioCallsByOwner.get(ownerId) ?? 0) + 1);
+          return Promise.resolve(portfoliosByUser[ownerId] ?? []);
+        },
+        orders: (_db, ownerId) => {
+          orderCallsByOwner.set(ownerId, (orderCallsByOwner.get(ownerId) ?? 0) + 1);
+          return Promise.resolve(ordersByUser[ownerId] ?? []);
+        },
+        history: (_db, ownerId) => {
+          orderCallsByOwner.set(ownerId, (orderCallsByOwner.get(ownerId) ?? 0) + 1);
+          return Promise.resolve(ordersByUser[ownerId] ?? []);
+        },
         accounts: async () => [],
       });
     const runtime = { view, request: fx, chart: loadAllTimeDataset, rsuQuotes: fetchIntegratedIbkrStockQuotes };
 
     const overview = await loadWebOverview(db, 1, { runtime });
     const byTicker = new Map(overview.holdings.map((h) => [h.ticker, h]));
+
+    equal(portfolioCallsByOwner.get(2), 1);
+    equal(orderCallsByOwner.get(2), 1);
 
     equal(byTicker.get("SMH")?.amount, 4);
     deepStrictEqual(byTicker.get("SMH")?.lots, [{ date: "2026-07-03", quantity: 4, price: 100 }]);

@@ -28,6 +28,7 @@ const SELL_OPERATION = 3;
 const BUY_ON_MARGIN_OPERATION = 2;
 const SELL_SHORT_OPERATION = 4;
 const HISTORY_PAGE_SIZE = 1000;
+const pendingOrderHistoryRequests = new WeakMap<Database, Map<string, Promise<Freedom24Order[]>>>();
 type HistoricalExecution = IntegrationOrder & { executionId?: string };
 
 type QuotePrices = {
@@ -350,50 +351,100 @@ function hasTradedToday(quote: Freedom24Quote) {
   );
 }
 
+function fetchCoalescedOrderHistoryResponse(
+  database: Database,
+  integration: Integration,
+): Promise<Freedom24Order[]> {
+  let pending = pendingOrderHistoryRequests.get(database);
+  if (!pending) {
+    pending = new Map();
+    pendingOrderHistoryRequests.set(database, pending);
+  }
+  const credentials = parseFreedom24Credentials(integration.credentials);
+  const key = JSON.stringify([integration.id, credentials.apiKey, credentials.historyYears]);
+  const existing = pending.get(key);
+  if (existing) return existing;
+  const request = fetchOrderHistoryResponse(integration).finally(() => {
+    if (pending.get(key) === request) pending.delete(key);
+  });
+  pending.set(key, request);
+  return request;
+}
+
+function extractQuotes(response: Freedom24QuotesResponse): Freedom24Quote[] {
+  if (!response.result?.q) return [];
+  return Array.isArray(response.result.q) ? response.result.q : Object.values(response.result.q);
+}
+
 async function fetchQuotePrices(
   integration: Integration,
   positions: Freedom24PortfolioPosition[],
 ): Promise<Map<string, QuotePrices>> {
   const credentials = parseFreedom24Credentials(integration.credentials);
   const prices = new Map<string, QuotePrices>();
+  if (!positions.length) return prices;
 
-  await Promise.all(
-    positions.map(async (position) => {
-      const ticker = getPositionTicker(position);
-      try {
-        const response = await makeTradernetApiRequest<Freedom24QuotesResponse>(
-          credentials.apiKey,
-          credentials.secretKey,
-          "getStockQuotesJson",
-          { tickers: ticker },
-        );
-        const quotes = response.result?.q
-          ? Array.isArray(response.result.q)
-            ? response.result.q
-            : Object.values(response.result.q)
-          : [];
-        const quote = quotes.find((item) => item.c === ticker);
-        if (quote) {
-          prices.set(ticker, {
-            currentPrice: getQuoteCurrentPrice(
-              quote,
-              normalizeTradernetNumber(position.q) ?? 0,
-            ),
-            previousClose: getQuotePreviousClose(quote),
-            tradedToday: hasTradedToday(quote),
-          });
+  const amountByTicker = new Map<string, number>();
+  for (const position of positions) {
+    const ticker = getPositionTicker(position);
+    if (!amountByTicker.has(ticker)) {
+      amountByTicker.set(ticker, normalizeTradernetNumber(position.q) ?? 0);
+    }
+  }
+  const uniqueTickers = [...amountByTicker.keys()];
+
+  const recordQuote = (ticker: string, quote: Freedom24Quote) => {
+    prices.set(ticker, {
+      currentPrice: getQuoteCurrentPrice(quote, amountByTicker.get(ticker) ?? 0),
+      previousClose: getQuotePreviousClose(quote),
+      tradedToday: hasTradedToday(quote),
+    });
+  };
+
+  try {
+    const response = await makeTradernetApiRequest<Freedom24QuotesResponse>(
+      credentials.apiKey,
+      credentials.secretKey,
+      "getStockQuotesJson",
+      { tickers: uniqueTickers.join(",") },
+    );
+    const quoteByTicker = new Map<string, Freedom24Quote>();
+    for (const quote of extractQuotes(response)) {
+      if (quote.c) quoteByTicker.set(quote.c, quote);
+    }
+    for (const ticker of uniqueTickers) {
+      const quote = quoteByTicker.get(ticker);
+      if (quote) recordQuote(ticker, quote);
+    }
+  } catch (error) {
+    console.error("Failed to fetch batched Freedom24 quotes:", error);
+  }
+
+  const missing = uniqueTickers.length > 1 ? uniqueTickers.filter((ticker) => !prices.has(ticker)) : [];
+  if (missing.length) {
+    await Promise.all(
+      missing.map(async (ticker) => {
+        try {
+          const response = await makeTradernetApiRequest<Freedom24QuotesResponse>(
+            credentials.apiKey,
+            credentials.secretKey,
+            "getStockQuotesJson",
+            { tickers: ticker },
+          );
+          const quote = extractQuotes(response).find((item) => item.c === ticker);
+          if (quote) recordQuote(ticker, quote);
+        } catch (error) {
+          console.error(`Failed to fetch Freedom24 quote for ${ticker}:`, error);
         }
-      } catch (error) {
-        console.error(`Failed to fetch Freedom24 quote for ${ticker}:`, error);
-      }
-    }),
-  );
+      }),
+    );
+  }
 
   return prices;
 }
 
-async function fetchIntegrationOrderHistory(integration: Integration) {
-  const orders = await fetchOrderHistoryResponse(integration);
+async function fetchIntegrationOrderHistory(database: Database, integration: Integration) {
+  const orders = await fetchCoalescedOrderHistoryResponse(database, integration);
   return mapIntegrationOrderHistory(integration, orders);
 }
 
@@ -432,7 +483,7 @@ export const freedom24Adapter: IntegrationAdapter = {
   async fetchPortfolio(database: Database, integration: Integration) {
     const [portfolioResponse, rawOrders] = await Promise.all([
       fetchPortfolioResponse(integration),
-      fetchOrderHistoryResponse(integration),
+      fetchCoalescedOrderHistoryResponse(database, integration),
     ]);
     const orders = mapIntegrationOrderHistory(integration, rawOrders);
     const rawPositions = portfolioResponse.result?.ps?.pos ?? [];
@@ -447,8 +498,8 @@ export const freedom24Adapter: IntegrationAdapter = {
     }).sort((a, b) => a.ticker.localeCompare(b.ticker));
   },
 
-  fetchOrderHistory(_database: Database, integration: Integration) {
-    return fetchIntegrationOrderHistory(integration);
+  fetchOrderHistory(database: Database, integration: Integration) {
+    return fetchIntegrationOrderHistory(database, integration);
   },
 
   async probe(integration: Integration) {

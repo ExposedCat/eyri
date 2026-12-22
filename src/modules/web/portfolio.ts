@@ -46,7 +46,10 @@ import {
   isDisplayableOrder,
   isOptionPosition,
   isStockPosition,
+  positionPerformancesInCurrency,
+  summarizePositionPerformances,
 } from "../tickers/portfolio.ts";
+import { requireReportNumber } from "../../utils/report_value.ts";
 import {
   fetchPortfolioView,
   hasPortfolioViewIntegrations,
@@ -655,14 +658,16 @@ export async function loadWebOverview(
 
   const pending = importing || Boolean(sharedView.exportPending);
   const historyUnavailable = pending || Boolean(sharedView.fundingErrors?.length);
-  const settled = await Promise.allSettled([
-    runReport(db, "worth", reportArgs, fastRuntime),
-    runReport(db, "dpnl", reportArgs, fastRuntime),
-    runReport(db, "perf", reportArgs, fastRuntime),
+  const matchesFilter = filter === "stocks"
+    ? isStockPosition
+    : filter === "options"
+    ? isOptionPosition
+    : () => true;
+  const filteredPositions = sharedView.positions.filter(matchesFilter);
+  const now = new Date();
+  const [convertedPositionsRes, alltimeRes, soldRes, historyRes, rsuRes] = await Promise.allSettled([
+    positionPerformancesInCurrency(filteredPositions, now, cachedFetch, undefined, currency),
     (importing || historyUnavailable && !filter) ? null : runReport(db, "alltime", reportArgs, fastRuntime),
-    runReport(db, "stocks", reportArgs, fastRuntime),
-    runReport(db, "options", reportArgs, fastRuntime),
-    runReport(db, "portfolio", reportArgs, fastRuntime),
     importing ? null : runReport(db, "sold", reportArgs, fastRuntime),
     importing ? null : runReport(db, "history", reportArgs, fastRuntime),
     runReport(db, "rsu", { userId }, fastRuntime),
@@ -679,16 +684,22 @@ export async function loadWebOverview(
     "quotes",
   );
   if (cachedWarning) errors.push(cachedWarning);
-  const unwrap = <T>(index: number, label: string): T | null => {
-    const res = settled[index];
+  const unwrap = <T>(res: PromiseSettledResult<unknown>, label: string): T | null => {
     if (res.status === "fulfilled") return res.value as T;
     const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
     errors.push(`${label}: ${msg}`);
     return null;
   };
+  const trySync = <T>(fn: () => T, label: string): T | null => {
+    try {
+      return fn();
+    } catch (error) {
+      errors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  };
 
   type WorthReport = {
-    positions?: { ticker: string; value: number | null; returnPct: number | null; period: string | null }[];
     total?: { value: number | null; returnPct: number | null; period: string | null } | null;
   };
   type DpnlReport = {
@@ -696,7 +707,6 @@ export async function loadWebOverview(
     total?: { pnl: number | null; returnPct: number | null; incomplete?: boolean; cached?: boolean } | null;
   };
   type PerfReport = {
-    positions?: { ticker: string; pnl: number | null; returnPct: number | null; period: string | null }[];
     total?: { pnl: number | null; returnPct: number | null; period: string | null } | null;
   };
   type AllTimeReport = {
@@ -739,16 +749,127 @@ export async function loadWebOverview(
     total?: number | null;
   };
 
-  const worth = unwrap<WorthReport>(0, "Net worth");
-  const dpnl = unwrap<DpnlReport>(1, "Daily P/L");
-  const perf = unwrap<PerfReport>(2, "Performance");
-  const alltime = unwrap<AllTimeReport>(3, "All-time");
-  const stocks = unwrap<DetailedReport>(4, "Stocks");
-  const optionsReport = unwrap<DetailedReport>(5, "Options");
-  const allocationReport = unwrap<PortfolioAllocReport>(6, "Allocation");
-  const soldReport = unwrap<SoldReport>(7, "Sold");
-  const historyReport = unwrap<HistoryReport>(8, "History");
-  const rsuReport = unwrap<Record<string, unknown>>(9, "RSU");
+  const toDetailedPositions = (items: ReturnType<typeof summarizePositionPerformances>["performances"]) =>
+    items.map((p) => ({
+      ticker: p.position.ticker,
+      pnl: p.totalChange,
+      returnPct: p.totalPercentageChange,
+      period: p.elapsedPeriod.days === null ? null : p.elapsedPeriod.label,
+      amount: p.position.amount,
+      averagePrice: p.averageUnitPrice,
+      currentPrice: p.currentPrice,
+      cost: p.totalInput,
+      value: p.totalNow,
+      monthlyPnl: p.totalChange === null || p.elapsedPeriod.months === null ? null : p.totalChange / p.elapsedPeriod.months,
+      monthlyReturnPct: p.totalPercentageChange === null || p.elapsedPeriod.months === null
+        ? null
+        : p.totalPercentageChange / p.elapsedPeriod.months,
+    }));
+
+  let worth: WorthReport | null = null;
+  let dpnl: DpnlReport | null = null;
+  let perf: PerfReport | null = null;
+  let stocks: DetailedReport | null = null;
+  let optionsReport: DetailedReport | null = null;
+  let allocationReport: PortfolioAllocReport | null = null;
+
+  if (convertedPositionsRes.status === "rejected") {
+    const msg = convertedPositionsRes.reason instanceof Error
+      ? convertedPositionsRes.reason.message
+      : String(convertedPositionsRes.reason);
+    for (const label of ["Net worth", "Daily P/L", "Performance", "Stocks", "Options", "Allocation"]) {
+      errors.push(`${label}: ${msg}`);
+    }
+  } else {
+    const converted = convertedPositionsRes.value;
+    let fullPosReport: ReturnType<typeof summarizePositionPerformances> | null = null;
+    try {
+      fullPosReport = summarizePositionPerformances(converted, now, false);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      errors.push(`Net worth: ${msg}`, `Performance: ${msg}`);
+    }
+    if (fullPosReport) {
+      const worthValue = converted.length ? trySync(() => requireReportNumber(fullPosReport.currentValue, "current value"), "Net worth") : null;
+      worth = {
+        total: !converted.length ? null : {
+          value: worthValue,
+          returnPct: fullPosReport.totals.totalPercentageChange,
+          period: fullPosReport.totals.elapsedPeriod.days === null ? null : fullPosReport.totals.elapsedPeriod.label,
+        },
+      };
+      perf = {
+        total: !converted.length ? null : {
+          pnl: fullPosReport.totals.totalChange,
+          returnPct: fullPosReport.totals.totalPercentageChange,
+          period: fullPosReport.totals.elapsedPeriod.days === null ? null : fullPosReport.totals.elapsedPeriod.label,
+        },
+      };
+    }
+
+    dpnl = trySync(() => {
+      const report = summarizePositionPerformances(converted, now, true);
+      return {
+        positions: report.performances.map(({ position: p }) => ({
+          ticker: p.ticker,
+          pnl: p.dailyPnl,
+          returnPct: p.dailyPnl === null ? null : p.dailyPnlPercentage,
+          ...(p.dailyPnlCached ? { cached: true } : {}),
+        })),
+        total: !converted.length ? null : {
+          pnl: report.totals.dailyChange,
+          returnPct: report.totals.dailyPercentageChange,
+          ...(report.totals.dailyIncomplete ? { incomplete: true } : {}),
+          ...(report.totals.dailyCached ? { cached: true } : {}),
+        },
+      };
+    }, "Daily P/L");
+
+    const stockPerfItems = converted.filter((p) => isStockPosition(p.position));
+    const optionPerfItems = converted.filter((p) => isOptionPosition(p.position));
+    stocks = trySync(() => ({
+      positions: toDetailedPositions(summarizePositionPerformances(stockPerfItems, now, false).performances),
+    }), "Stocks");
+    optionsReport = trySync(() => ({
+      positions: toDetailedPositions(summarizePositionPerformances(optionPerfItems, now, false).performances),
+    }), "Options");
+
+    allocationReport = trySync(() => {
+      const entries = new Map<string, { value: number; cost: number; change: number }>();
+      for (const item of stockPerfItems) {
+        if (item.position.amount === 0) continue;
+        const ticker = item.position.ticker.trim().toUpperCase();
+        const value = item.currentValue;
+        if (value === null || !Number.isFinite(value)) throw new Error(`Current price unavailable for ${ticker}.`);
+        const cost = requireReportNumber(item.totalInput, `${ticker} purchase cost`);
+        const change = requireReportNumber(item.totalChange, `${ticker} P/L`);
+        const existing = entries.get(ticker);
+        entries.set(ticker, existing
+          ? { value: existing.value + value, cost: existing.cost + Math.abs(cost), change: existing.change + change }
+          : { value, cost: Math.abs(cost), change });
+      }
+      const grouped = [...entries].sort(([aTicker, a], [bTicker, b]) =>
+        Math.abs(b.value) - Math.abs(a.value) || aTicker.localeCompare(bTicker)
+      );
+      const grossValue = grouped.reduce((sum, [, h]) => sum + Math.abs(h.value), 0);
+      if (grossValue === 0) return { total: null, holdings: [] };
+      return {
+        total: grouped.reduce((sum, [, h]) => sum + h.value, 0),
+        holdings: grouped.map(([ticker, h]) => ({
+          ticker,
+          weightPct: (Math.abs(h.value) / grossValue) * 100,
+          value: h.value,
+          pnl: h.change,
+          returnPct: h.cost === 0 ? 0 : (h.change / h.cost) * 100,
+        })),
+      };
+    }, "Allocation");
+  }
+
+  const alltime = unwrap<AllTimeReport>(alltimeRes, "All-time");
+  const soldReport = unwrap<SoldReport>(soldRes, "Sold");
+  const historyReport = unwrap<HistoryReport>(historyRes, "History");
+  const rsuReport = unwrap<Record<string, unknown>>(rsuRes, "RSU");
 
   const dpnlByTicker = new Map<string, { pnl: number | null; returnPct: number | null; cached?: boolean }>();
   for (const p of dpnl?.positions ?? []) {
@@ -1864,35 +1985,37 @@ async function findTickerPosition(
   matchesSymbol: (ticker: string) => boolean,
   runtime?: ReportRuntime,
 ): Promise<UserTickerContext["position"]> {
-  const fastRuntime: ReportRuntime = {
-    view: () => Promise.resolve(sharedView),
-    request: createCachedFxFetch(db, runtime?.request ?? fetch),
-    rsuQuotes: runtime?.rsuQuotes ?? fetchIntegratedIbkrStockQuotes,
-    chart: runtime?.chart ?? loadAllTimeDataset,
-  };
-  const [stocksRes, optionsRes, dpnlRes] = await Promise.allSettled([
-    runReport(db, "stocks", { userId }, fastRuntime),
-    runReport(db, "options", { userId }, fastRuntime),
-    runReport(db, "dpnl", { userId }, fastRuntime),
-  ]);
-  const reportPositions = (result: PromiseSettledResult<unknown>) =>
-    result.status === "fulfilled" ? (result.value as { positions?: Record<string, unknown>[] }).positions ?? [] : [];
-  const found = [...reportPositions(stocksRes), ...reportPositions(optionsRes)]
-    .find((item) => typeof item.ticker === "string" && matchesSymbol(item.ticker));
+  const matched = sharedView.positions.filter((p) => matchesSymbol(p.ticker));
+  if (!matched.length) return null;
+  const user = readUser(db, userId);
+  if (!user) return null;
+  const currency = user.currency ?? "USD";
+  const now = new Date();
+  let converted: Awaited<ReturnType<typeof positionPerformancesInCurrency>>;
+  try {
+    converted = await positionPerformancesInCurrency(
+      matched,
+      now,
+      createCachedFxFetch(db, runtime?.request ?? fetch),
+      undefined,
+      currency,
+    );
+  } catch {
+    return null;
+  }
+  const found = converted[0];
   if (!found) return null;
-  const daily = reportPositions(dpnlRes).find((item) => typeof item.ticker === "string" && matchesSymbol(item.ticker));
-  const numberOrNull = (value: unknown) => typeof value === "number" ? value : null;
   return {
-    ticker: String(found.ticker),
-    amount: Number(found.amount ?? 0),
-    averagePrice: numberOrNull(found.averagePrice),
-    currentPrice: numberOrNull(found.currentPrice),
-    cost: numberOrNull(found.cost),
-    value: numberOrNull(found.value),
-    pnl: numberOrNull(found.pnl),
-    returnPct: numberOrNull(found.returnPct),
-    dailyPnl: numberOrNull(daily?.pnl),
-    dailyPct: numberOrNull(daily?.returnPct),
-    period: typeof found.period === "string" ? found.period : null,
+    ticker: found.position.ticker,
+    amount: found.position.amount,
+    averagePrice: found.averageUnitPrice,
+    currentPrice: found.currentPrice,
+    cost: found.totalInput,
+    value: found.totalNow,
+    pnl: found.totalChange,
+    returnPct: found.totalPercentageChange,
+    dailyPnl: found.position.dailyPnl,
+    dailyPct: found.position.dailyPnl === null ? null : found.position.dailyPnlPercentage,
+    period: found.elapsedPeriod.days === null ? null : found.elapsedPeriod.label,
   };
 }

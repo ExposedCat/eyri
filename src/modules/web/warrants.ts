@@ -97,7 +97,13 @@ function loadPoints(issuer: Issuer, isin: string, kind: "day" | "week" | "daily"
   }, () => {
     if (cache.get(key)?.promise === promise) cache.delete(key);
   });
-  cache.set(key, { expiresAt: nowMs + (kind === "daily" ? 10 * 60_000 : 20_000), promise });
+  const intradayTtl = () => {
+    const status = tradingStatus(nowMs);
+    if (status.state !== "CLOSED") return 20_000;
+    const untilOpen = status.nextTransitionAt !== null ? status.nextTransitionAt - nowMs : 10 * 60_000;
+    return Math.min(10 * 60_000, Math.max(20_000, untilOpen));
+  };
+  cache.set(key, { expiresAt: nowMs + (kind === "daily" ? 10 * 60_000 : intradayTtl()), promise });
   if (cache.size > 300) cache.delete(cache.keys().next().value!);
   return promise;
 }

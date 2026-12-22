@@ -8,9 +8,9 @@ import type { ReportKind } from "./performance_command.ts";
 import { accountFunding } from "./account_return.ts";
 import {
   accountFxInputs,
-  accountFxPnlAtDate,
   accountTopups,
-  datedFxAccounts,
+  createDailyFundingTracker,
+  createDailyFxTracker,
   separateWalletFxIntegrationIds,
   walletTradeFeeInInstrumentCurrency,
 } from "./account_fx.ts";
@@ -107,14 +107,30 @@ export function buildHistoricalReportSeries(
     ]) : [])].sort();
   if (!dates.length) throw new Error("No dated portfolio history to chart.");
   const first = dayAfter(dates[0], -1), last = dateOf(args.now ?? new Date());
+  const rateCursors = new Map<string, number>();
   const factor = (currency: string, date: string) => {
     if (currency === "USD") return 1;
-    try { if (!args.ignoreFx) return historicalUsdFactor(historicalRates, currency, date); }
-    catch { /* Use a known conversion rate, never assume currencies are equal. */ }
+    if (!args.ignoreFx) {
+      const rows = historicalRates.get(currency);
+      if (rows?.length) {
+        let cursor = rateCursors.get(currency) ?? 0;
+        if (rows[cursor].date > date) cursor = 0;
+        while (cursor + 1 < rows.length && rows[cursor + 1].date <= date) cursor++;
+        rateCursors.set(currency, cursor);
+        const row = rows[cursor];
+        if (row.date <= date && (row.date === date || Date.parse(date) - Date.parse(row.date) <= 7 * 86_400_000)) {
+          return row.factor;
+        }
+      }
+      try { return historicalUsdFactor(historicalRates, currency, date); }
+      catch { /* Use a known conversion rate, never assume currencies are equal. */ }
+    }
     const known = currentRates.get(currency);
     if (known !== undefined && Number.isFinite(known) && known > 0) return known;
     throw new UserFacingError(`${currency} conversion rate is missing. Affected dates are gaps.`, { code: "chart_rate" });
   };
+  const dailyFxPnl = kind === "alltime" ? createDailyFxTracker(accounts, fxOrders) : null;
+  const dailyFunding = kind === "alltime" ? createDailyFundingTracker(fundingAccounts) : null;
   const value = (cash: Cash, date: string) => [...cash].reduce((sum, [currency, amount]) =>
     sum + (amount === 0 ? 0 : amount * factor(currency, date)), 0);
   type Lot = {
@@ -130,24 +146,67 @@ export function buildHistoricalReportSeries(
     atCost: boolean;
   };
   const lots = new Map<string, Lot[]>(), prices = new Map<string, number>();
-  const barIndices = new Map<string, number>(), splitIndices = new Map<string, number>();
+  const historyEntries = [...histories.entries()].map(([instrument, history]) => ({
+    instrument,
+    history,
+    barIndex: 0,
+    splitIndex: 0,
+  }));
+  type OpenHolding = {
+    instrument: string;
+    history: PriceHistory | undefined;
+    quantity: number;
+    multiplier: number;
+    atCost: boolean;
+    costByCurrency: Map<string, number>;
+  };
+  let openHoldingsDirty = false;
+  let openHoldings: OpenHolding[] = [];
+  const rebuildOpenHoldings = () => {
+    const grouped = new Map<string, OpenHolding>();
+    for (const list of lots.values()) {
+      for (const lot of list) {
+        if (!lot.selected || lot.quantity < 1e-7) continue;
+        const groupKey = `${lot.instrument}\0${lot.multiplier}\0${lot.atCost ? 1 : 0}`;
+        let holding = grouped.get(groupKey);
+        if (!holding) {
+          holding = {
+            instrument: lot.instrument,
+            history: histories.get(lot.instrument),
+            quantity: 0,
+            multiplier: lot.multiplier,
+            atCost: lot.atCost,
+            costByCurrency: new Map(),
+          };
+          grouped.set(groupKey, holding);
+        }
+        holding.quantity += lot.quantity;
+        holding.costByCurrency.set(
+          lot.currency,
+          (holding.costByCurrency.get(lot.currency) ?? 0) + lot.quantity * lot.unitCost,
+        );
+      }
+    }
+    openHoldings = [...grouped.values()];
+    openHoldingsDirty = false;
+  };
   const realized = new Map<string, number>();
   const points: ChartPoint[] = [];
   let orderIndex = 0;
   const replayStart = [first, ...orders.map(order => dateOf(order.date))].sort()[0];
   for (let date = replayStart; date <= last; date = dayAfter(date)) {
-    for (const [instrument, history] of histories) {
-      let index = barIndices.get(instrument) ?? 0;
-      while (index < history.bars.length && history.bars[index].date <= date) prices.set(instrument, history.bars[index++].close);
-      barIndices.set(instrument, index);
-      let splitIndex = splitIndices.get(instrument) ?? 0;
-      while (splitIndex < history.splits.length && history.splits[splitIndex].date <= date) {
-        const split = history.splits[splitIndex++];
+    for (const entry of historyEntries) {
+      const { instrument, history } = entry;
+      while (entry.barIndex < history.bars.length && history.bars[entry.barIndex].date <= date) {
+        prices.set(instrument, history.bars[entry.barIndex++].close);
+      }
+      while (entry.splitIndex < history.splits.length && history.splits[entry.splitIndex].date <= date) {
+        const split = history.splits[entry.splitIndex++];
         for (const list of lots.values()) for (const lot of list) if (lot.instrument === instrument) {
           lot.quantity *= split.ratio; lot.unitCost /= split.ratio; lot.nativeUnitCost /= split.ratio;
+          if (lot.selected) openHoldingsDirty = true;
         }
       }
-      splitIndices.set(instrument, splitIndex);
     }
     while (orderIndex < orders.length && dateOf(orders[orderIndex].date) <= date) {
       const order = orders[orderIndex++];
@@ -176,6 +235,7 @@ export function buildHistoricalReportSeries(
           hasWallet: Boolean(wallet),
           currency: wallet?.currency ?? order.currency, selected: included,
           multiplier: historicalQuoteMultiplier(args.positions.find(position => key(position) === instrument) ?? order), atCost: isCfdAllocation(order) });
+        if (included) openHoldingsDirty = true;
       } else {
         let left = -order.quantity;
         const separateWalletFx = Boolean(order.walletImpact && nativeFxIds.has(order.integrationId));
@@ -185,6 +245,7 @@ export function buildHistoricalReportSeries(
         while (left > 1e-7 && list.length) {
           const lot = list[0], quantity = Math.min(left, lot.quantity), fraction = quantity / -order.quantity;
           if (lot.selected) {
+            openHoldingsDirty = true;
             const wallet = separateWalletFx ? undefined : order.walletImpact;
             if (wallet) {
               const proceeds = wallet.netValue * fraction;
@@ -211,15 +272,18 @@ export function buildHistoricalReportSeries(
       lots.set(id, list);
     }
     if (date < first) continue;
+    if (openHoldingsDirty) rebuildOpenHoldings();
     try {
     let openValue = 0, openCost = 0;
-    for (const list of lots.values()) for (const lot of list) {
-      if (!lot.selected || lot.quantity < 1e-7) continue;
-      const history = histories.get(lot.instrument), close = prices.get(lot.instrument);
-      const cost = lot.quantity * lot.unitCost * factor(lot.currency, date);
-      if (!lot.atCost && (close === undefined || !history || history.missing?.some(range => range.start <= date && date < range.end))) throw new UserFacingError(
-        `${JSON.parse(lot.instrument)[0]} prices missing; affected dates are gaps.`, { code: "chart_price" });
-      const marked = lot.atCost ? cost : lot.quantity * close! * lot.multiplier * factor(history!.currency, date);
+    for (const holding of openHoldings) {
+      const history = holding.history, close = prices.get(holding.instrument);
+      let cost = 0;
+      for (const [currency, nativeCost] of holding.costByCurrency) {
+        cost += nativeCost * factor(currency, date);
+      }
+      if (!holding.atCost && (close === undefined || !history || history.missing?.some(range => range.start <= date && date < range.end))) throw new UserFacingError(
+        `${JSON.parse(holding.instrument)[0]} prices missing; affected dates are gaps.`, { code: "chart_price" });
+      const marked = holding.atCost ? cost : holding.quantity * close! * holding.multiplier * factor(history!.currency, date);
       openValue += marked; openCost += cost;
     }
     let gain: number, percentage: number | null;
@@ -231,12 +295,11 @@ export function buildHistoricalReportSeries(
       for (const currency of fxCurrencies) try { dayRates.set(currency, factor(currency, date)); }
       catch { ignoreFx = true; note("Currency P/L excluded: conversion rate missing."); }
       let fxPnl = 0;
-      if (!ignoreFx) try { fxPnl = accountFxPnlAtDate(accounts, fxOrders, dayRates, date).reduce((sum, account) => sum + account.pnl, 0); }
+      if (!ignoreFx && dailyFxPnl) try { fxPnl = dailyFxPnl(date, dayRates); }
       catch { ignoreFx = true; note("Currency P/L excluded: FX data could not be read."); }
       gain = openValue - openCost + value(realized, date) + fxPnl;
       let deposits = 0;
-      try { deposits = accountFunding(datedFxAccounts(fundingAccounts, date),
-        new Set([...purchases, ...args.positions].map(item => item.integrationId)), dayRates).contributedCapital ?? 0; }
+      if (dailyFunding) try { deposits = dailyFunding(date, dayRates).contributedCapital ?? 0; }
       catch (error) {
         if (!(error instanceof Error) || !/Currency conversion unavailable/.test(error.message)) throw error;
       }

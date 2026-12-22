@@ -1,8 +1,7 @@
 import {
   accountFxInputs,
   accountFxPnlAtDate,
-  accountTopups,
-  datedFxAccounts,
+  createDailyFundingTracker,
   nativeFundingFlows,
   separateWalletFxIntegrationIds,
   walletTradeFeeInInstrumentCurrency,
@@ -933,16 +932,32 @@ export async function loadAllTimeDataset(
       }
       benchmarkGifts = buildChartGifts(giftReceipts, histories, historicalRates,
         args.benchmarkSource?.positions ?? args.positions, rates, points[0].date, points.at(-1)!.date);
+      const basisCurrencies = [...new Set(accounts.flatMap(account => [account.currency, ...nativeFundingFlows(account).map(flow => flow.nativeCurrency)]))];
+      const dailyBasis = createDailyFundingTracker(accounts);
+      const basisRateCursors = new Map<string, number>();
+      const basisFactor = (currency: string, date: string) => {
+        if (currency === "USD") return 1;
+        const rows = historicalRates.get(currency);
+        if (rows?.length) {
+          let cursor = basisRateCursors.get(currency) ?? 0;
+          while (cursor + 1 < rows.length && rows[cursor + 1].date <= date) cursor++;
+          basisRateCursors.set(currency, cursor);
+          const row = rows[cursor];
+          if (row.date <= date && (row.date === date || Date.parse(date) - Date.parse(row.date) <= 7 * 86_400_000)) {
+            return row.factor;
+          }
+        }
+        return historicalUsdFactor(historicalRates, currency, date);
+      };
       for (let date = points[0].date; date <= points.at(-1)!.date; date = dayAfter(date)) {
-        const dated = datedFxAccounts(accounts, date);
-        const topups = accountTopups(dated);
-        const basisCurrencies = [...new Set(dated.flatMap(account => [account.currency, ...nativeFundingFlows(account).map(flow => flow.nativeCurrency)]))];
-        const dayRates = new Map(basisCurrencies.map(currency => [currency, historicalUsdFactor(historicalRates, currency, date)]));
-        const capital = accountFunding(dated, new Set(dated.map(account => account.integrationId)), dayRates).contributedCapital;
-        benchmarkFundingBasis.push({ date,
-          contributedCapital: capital ?? 0,
-          deposits: topups.reduce((sum, topup) => sum + topup.deposits * historicalUsdFactor(historicalRates, topup.currency, date), 0),
-          withdrawals: topups.reduce((sum, topup) => sum + topup.withdrawals * historicalUsdFactor(historicalRates, topup.currency, date), 0) });
+        const dayRates = new Map(basisCurrencies.map(currency => [currency, basisFactor(currency, date)]));
+        const fundingOnDate = dailyBasis(date, dayRates);
+        benchmarkFundingBasis.push({
+          date,
+          contributedCapital: fundingOnDate.contributedCapital ?? 0,
+          deposits: fundingOnDate.deposits,
+          withdrawals: fundingOnDate.withdrawals,
+        });
       }
       benchmarkInputsReady = true;
       benchmark = await loadChartBenchmark(purchases, points[0].date, points.at(-1)!.date, cache, "sp500", benchmarkValuations);

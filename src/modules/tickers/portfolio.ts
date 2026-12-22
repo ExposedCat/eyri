@@ -483,7 +483,7 @@ function positionPerformanceInCurrency(
   );
 }
 
-async function positionPerformancesInCurrency(
+export async function positionPerformancesInCurrency(
   positions: IntegrationPortfolioPosition[],
   now: Date,
   request: typeof fetch | undefined,
@@ -836,24 +836,13 @@ function buildIntegratedSoldTotals(performances: IntegratedSoldPerformance[]) {
 }
 
 // Shared numerical reports keep Telegram and MCP on the same calculations.
-export async function buildIntegratedPositionReport(
-  {
-    positions,
-    request,
-    currency = "USD",
-    priceOverrides,
-  }: BuildIntegratedTickerListArgs,
+export function summarizePositionPerformances(
+  rawPerformances: IntegratedPositionPerformance[],
+  now: Date,
   daily = false,
 ) {
-  const now = new Date();
   const performances = getSortedIntegratedPerformances(
-    await positionPerformancesInCurrency(
-      positions,
-      now,
-      request,
-      priceOverrides,
-      currency,
-    ),
+    rawPerformances,
     daily ? (performance) => performance.position.dailyPnl : undefined,
   );
   for (const performance of performances) {
@@ -882,6 +871,29 @@ export async function buildIntegratedPositionReport(
     0,
   );
   return { performances, totals, currentValue };
+}
+
+export async function buildIntegratedPositionReport(
+  {
+    positions,
+    request,
+    currency = "USD",
+    priceOverrides,
+  }: BuildIntegratedTickerListArgs,
+  daily = false,
+) {
+  const now = new Date();
+  return summarizePositionPerformances(
+    await positionPerformancesInCurrency(
+      positions,
+      now,
+      request,
+      priceOverrides,
+      currency,
+    ),
+    now,
+    daily,
+  );
 }
 
 export async function buildIntegratedTickerList({

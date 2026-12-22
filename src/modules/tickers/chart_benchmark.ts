@@ -1,7 +1,6 @@
 import type { PriceHistory } from "../market_data/history.ts";
 import { dayAfter } from "../market_data/history.ts";
 import { UserFacingError } from "../../utils/user_error.ts";
-import { contributedCapital } from "./contributed_capital.ts";
 
 export const CHART_BENCHMARK_SYMBOL = "CSPX.L";
 export const CHART_BENCHMARKS = {
@@ -98,9 +97,17 @@ export function buildChartBenchmark(
   }
   const points: ChartBenchmark["points"] = [];
   let barIndex = 0, buyIndex = 0, cost = 0, withdrawals = 0;
+  let hasWithdrawal = false;
   const shares = new Map<string, number>();
   const bookCosts = new Map<string, number>();
   const costs = new Map<string, number>(), withdrawn = new Map<string, number>();
+  const valuationCursors = new Map<string, number>();
+  const currentFactors = new Map<string, number>([["USD", 1]]);
+  type FlowDayBucket = {
+    date: string;
+    entries: Map<string, { deposits: number; withdrawals: number; allocations: number }>;
+  };
+  const flowDays: FlowDayBucket[] = [];
   const first = buys.length && buys[0].date < start ? buys[0].date : start;
   for (let date = first; date <= end; date = dayAfter(date)) {
     while (barIndex + 1 < bars.length && bars[barIndex + 1].date <= date) barIndex++;
@@ -110,10 +117,24 @@ export function buildChartBenchmark(
       const currency = purchase.valuationCurrency ?? "USD";
       cashFlows.set(currency, (cashFlows.get(currency) ?? 0) + purchase.amountUsd);
       const contribution = purchase.contributionUsd ?? purchase.amountUsd;
-      if (purchase.allocation || purchase.amountUsd > 0) cost += contribution;
-      else withdrawals -= contribution;
-      if (purchase.allocation || purchase.amountUsd > 0) costs.set(currency, (costs.get(currency) ?? 0) + contribution);
-      else withdrawn.set(currency, (withdrawn.get(currency) ?? 0) - contribution);
+      if (purchase.allocation || purchase.amountUsd > 0) {
+        cost += contribution;
+        costs.set(currency, (costs.get(currency) ?? 0) + contribution);
+      } else {
+        withdrawals -= contribution;
+        withdrawn.set(currency, (withdrawn.get(currency) ?? 0) - contribution);
+        hasWithdrawal = true;
+      }
+      let bucket = flowDays.at(-1);
+      if (!bucket || bucket.date !== purchase.date) {
+        bucket = { date: purchase.date, entries: new Map() };
+        flowDays.push(bucket);
+      }
+      const entry = bucket.entries.get(currency) ?? { deposits: 0, withdrawals: 0, allocations: 0 };
+      if (purchase.allocation) entry.allocations += contribution;
+      else if (contribution < 0) entry.withdrawals -= contribution;
+      else entry.deposits += contribution;
+      bucket.entries.set(currency, entry);
     }
     for (const [currency, cashFlow] of cashFlows) {
       const previous = shares.get(currency) ?? 0;
@@ -133,24 +154,44 @@ export function buildChartBenchmark(
     for (const [currency, quantity] of shares) {
       let factor = 1;
       if (currency !== "USD") {
-        const row = valuations[currency]?.findLast(row => row.date <= date);
-        if (!row || Date.parse(date) - Date.parse(row.date) > 7 * 86_400_000) {
+        const rows = valuations[currency];
+        let cursor = valuationCursors.get(currency) ?? 0;
+        while (rows && cursor + 1 < rows.length && rows[cursor + 1].date <= date) cursor++;
+        valuationCursors.set(currency, cursor);
+        const row = rows && rows[cursor]?.date <= date ? rows[cursor] : undefined;
+        if (!row || (row.date !== date && Date.parse(date) - Date.parse(row.date) > 7 * 86_400_000)) {
           throw new Error(`${name} benchmark valuation FX unavailable for ${currency} on ${date}.`);
         }
         factor = row.factor;
+        currentFactors.set(currency, factor);
       }
       value += quantity * bars[barIndex].close;
       dailyCost += (costs.get(currency) ?? 0) / factor;
       dailyWithdrawals += (withdrawn.get(currency) ?? 0) / factor;
     }
     const gain = value + dailyWithdrawals - dailyCost;
-    const capital = contributedCapital(buys.filter(flow => flow.date <= date).map(flow => {
-      const currency = flow.valuationCurrency ?? "USD";
-      const factor = currency === "USD" ? 1 : valuations[currency].findLast(row => row.date <= date)!.factor;
-      return { date: flow.date, allocation: flow.allocation, amount: (flow.contributionUsd ?? flow.amountUsd) / factor };
-    })).capital;
-    points.push({ date, percentage: capital > 0 ? gain / capital * 100 : 0, gain, value, depositsUsd: dailyCost, contributedCapitalUsd: capital,
-      openCostUsd: [...bookCosts.values()].reduce((sum, cost) => sum + cost, 0) });
+    let capital = dailyCost;
+    if (hasWithdrawal) {
+      let withdrawnBalance = 0;
+      capital = 0;
+      for (const bucket of flowDays) {
+        let dayDeposits = 0, dayWithdrawals = 0, dayAllocations = 0;
+        for (const [currency, entry] of bucket.entries) {
+          const factor = currentFactors.get(currency)!;
+          dayDeposits += entry.deposits / factor;
+          dayWithdrawals += entry.withdrawals / factor;
+          dayAllocations += entry.allocations / factor;
+        }
+        withdrawnBalance -= dayWithdrawals;
+        withdrawnBalance += dayDeposits;
+        if (withdrawnBalance > 1e-8) { capital += withdrawnBalance; withdrawnBalance = 0; }
+        if (Math.abs(withdrawnBalance) < 1e-8) withdrawnBalance = 0;
+        capital += dayAllocations;
+      }
+    }
+    let openCostUsd = 0;
+    for (const openCost of bookCosts.values()) openCostUsd += openCost;
+    points.push({ date, percentage: capital > 0 ? gain / capital * 100 : 0, gain, value, depositsUsd: dailyCost, contributedCapitalUsd: capital, openCostUsd });
   }
   return {
     label: preset ? `If ${name} (${symbol})` : `If ${name}`,

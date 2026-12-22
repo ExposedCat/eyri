@@ -678,3 +678,53 @@ Deno.test("Freedom24 computes FIFO open cost basis after partial sales", async (
     globalThis.fetch = fetch;
   }
 });
+
+Deno.test("Freedom24 batches quote requests and coalesces concurrent order history fetches", async () => {
+  const freshDb = new Database(":memory:");
+  const originalFetch = globalThis.fetch;
+  const calls: { cmd: string; tickers: string | null }[] = [];
+  globalThis.fetch = (input, init) => {
+    const cmd = String(input).split("/").at(-1)!;
+    const params = new URLSearchParams(String(init?.body));
+    calls.push({ cmd, tickers: params.get("params[tickers]") });
+    const body = cmd === "getPositionJson"
+      ? {
+        result: {
+          ps: {
+            pos: [
+              { i: "AAPL.US", q: 2, s: 200, fv: 100 },
+              { i: "MSFT.US", q: 1, s: 300, fv: 100 },
+              { i: "+SMCI.15JAN2027.C50", q: 1, s: 500, fv: 10000 },
+            ],
+          },
+        },
+      }
+      : cmd === "getOrdersHistory"
+      ? { orders: { order: [] } }
+      : {
+        result: {
+          q: params.get("params[tickers]") === "+SMCI.15JAN2027.C50"
+            ? [{ c: "+SMCI.15JAN2027.C50", ltp: 6 }]
+            : [{ c: "AAPL.US", ltp: 110 }, { c: "MSFT.US", ltp: 310 }],
+        },
+      };
+    return Promise.resolve(new Response(JSON.stringify(body)));
+  };
+  try {
+    const [positions, orders] = await Promise.all([
+      freedom24Adapter.fetchPortfolio(freshDb, integration),
+      freedom24Adapter.fetchOrderHistory(freshDb, integration),
+    ]);
+    equal(orders.length, 0);
+    equal(positions.length, 3);
+    equal(positions.find((p) => p.ticker === "+SMCI.15JAN2027.C50")?.currentPrice, 600);
+    equal(calls.filter((c) => c.cmd === "getOrdersHistory").length, 1);
+    deepStrictEqual(
+      calls.filter((c) => c.cmd === "getStockQuotesJson").map((c) => c.tickers),
+      ["AAPL.US,MSFT.US,+SMCI.15JAN2027.C50", "+SMCI.15JAN2027.C50"],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    freshDb.close();
+  }
+});

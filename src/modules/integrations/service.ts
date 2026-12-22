@@ -29,6 +29,10 @@ const pendingPortfolios = new WeakMap<
   Database,
   Map<string, Promise<IntegrationPortfolioPosition[]>>
 >();
+const pendingOrderHistories = new WeakMap<
+  Database,
+  Map<string, Promise<IntegrationOrder[]>>
+>();
 const warrantQuoteCaches = new WeakMap<Database, VontobelQuoteCache>();
 
 function getAdapter(integration: Integration) {
@@ -252,12 +256,30 @@ function getWarrantQuoteCache(database: Database) {
   return cache;
 }
 
-export async function fetchIntegrationOrderHistory(
+export function fetchIntegrationOrderHistory(
   database: Database,
   integration: Integration,
+  options?: { refresh?: boolean; recent?: boolean },
 ) {
-  const adapter = getAdapter(integration);
-  return await adapter.fetchOrderHistory(database, integration);
+  let pending = pendingOrderHistories.get(database);
+  if (!pending) {
+    pending = new Map();
+    pendingOrderHistories.set(database, pending);
+  }
+  const key = JSON.stringify([
+    integration.id,
+    integration.kind,
+    integration.credentials,
+    Boolean(options?.refresh),
+    Boolean(options?.recent),
+  ]);
+  const existing = pending.get(key);
+  if (existing) return existing;
+  const request = Promise.resolve()
+    .then(() => getAdapter(integration).fetchOrderHistory(database, integration, options))
+    .finally(() => pending.delete(key));
+  pending.set(key, request);
+  return request;
 }
 
 export async function fetchIntegratedOrderHistory(
@@ -270,7 +292,7 @@ export async function fetchIntegratedOrderHistory(
   const orders = await mapIntegrationData(
     database,
     integrations,
-    (adapter, db, integration) => adapter.fetchOrderHistory(db, integration, options),
+    (_adapter, db, integration) => fetchIntegrationOrderHistory(db, integration, options),
     report,
   );
 

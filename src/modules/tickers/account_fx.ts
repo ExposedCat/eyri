@@ -222,3 +222,187 @@ export function datedFxAccounts(accounts: FxAccount[], date: string) {
       deposits, withdrawals, fundingHistory, cashHistory: account.cashHistory?.filter(event => event.date <= date) };
   });
 }
+
+// Reuses the exact `accountFxInputs` / `datedFxAccounts` semantics while only
+// refreshing conversion totals on dates where a funding, cash, or FX event occurs.
+export function createDailyFxTracker(accounts: FxAccount[], fxOrders: IntegrationOrder[]) {
+  const eventDates = new Set<string>();
+  for (const account of accounts) {
+    for (const flow of account.fundingHistory ?? []) eventDates.add(flow.date);
+    for (const event of account.cashHistory ?? []) eventDates.add(event.date);
+  }
+  const datedOrders = fxOrders.map((order) => ({ date: order.date.toISOString().slice(0, 10), order }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  for (const item of datedOrders) eventDates.add(item.date);
+  const sortedDates = [...eventDates].sort();
+
+  let eventCursor = 0;
+  let orderCursor = 0;
+  let initialized = false;
+  let activeOrders: IntegrationOrder[] = [];
+  let netByCurrency = new Map<string, number>();
+
+  return (date: string, rates: ReadonlyMap<string, number>) => {
+    let dirty = !initialized;
+    while (eventCursor < sortedDates.length && sortedDates[eventCursor] <= date) {
+      eventCursor++;
+      dirty = true;
+    }
+    if (dirty) {
+      initialized = true;
+      while (orderCursor < datedOrders.length && datedOrders[orderCursor].date <= date) {
+        activeOrders.push(datedOrders[orderCursor++].order);
+      }
+      const inputs = accountFxInputs(datedFxAccounts(accounts, date), activeOrders);
+      const next = new Map<string, number>();
+      for (const input of inputs) {
+        for (const event of input.conversions) {
+          const amount = requireReportNumber(event.amount, "currency cash flow");
+          next.set(event.currency, (next.get(event.currency) ?? 0) + amount);
+        }
+      }
+      netByCurrency = next;
+    }
+    let total = 0;
+    for (const [currency, amount] of netByCurrency) {
+      total += amount * conversionFactor(currency, rates);
+    }
+    return total;
+  };
+}
+
+// Recomputes funding buckets only on dates with a funding/cash event; daily
+// valuation against changing FX rates runs in O(currencies) (or O(flowDays) when withdrawals exist).
+export function createDailyFundingTracker(accounts: FxAccount[]) {
+  const eventDates = new Set<string>();
+  for (const account of accounts) {
+    for (const flow of account.fundingHistory ?? []) eventDates.add(flow.date);
+    for (const event of account.cashHistory ?? []) eventDates.add(event.date);
+  }
+  const sortedDates = [...eventDates].sort();
+
+  type DayBucket = {
+    entries: Map<string, { deposits: number; withdrawals: number; allocations: number }>;
+  };
+
+  let eventCursor = 0;
+  let initialized = false;
+  let topupDeposits = new Map<string, number>();
+  let topupWithdrawals = new Map<string, number>();
+  let flowCapitalByCurrency = new Map<string, number>();
+  let flowDays: DayBucket[] = [];
+  let allDated = true;
+  let hasWithdrawals = false;
+
+  const refresh = (date: string) => {
+    const dated = datedFxAccounts(accounts, date);
+    const ids = new Set<number>();
+    for (const account of dated) {
+      if (ids.has(account.integrationId)) {
+        throw new Error(`Duplicate account reconciliation for ${account.integrationId}`);
+      }
+      ids.add(account.integrationId);
+      const contributed = requireReportNumber(account.deposits, "account deposits");
+      const withdrawn = requireReportNumber(account.withdrawals, "account withdrawals");
+      if (contributed < 0 || withdrawn < 0) {
+        throw new Error(`Account deposits and withdrawals must be nonnegative`);
+      }
+    }
+    const nextDeposits = new Map<string, number>();
+    const nextWithdrawals = new Map<string, number>();
+    for (const topup of accountTopups(dated)) {
+      nextDeposits.set(topup.currency, (nextDeposits.get(topup.currency) ?? 0) + topup.deposits);
+      nextWithdrawals.set(topup.currency, (nextWithdrawals.get(topup.currency) ?? 0) + topup.withdrawals);
+    }
+    topupDeposits = nextDeposits;
+    topupWithdrawals = nextWithdrawals;
+
+    allDated = dated.every((account) => {
+      if (!account.fundingHistory) return account.deposits === 0 && account.withdrawals === 0;
+      const gross = account.fundingHistory.filter((f) => f.allocation || f.amount > 0).reduce((s, f) => s + f.amount, 0);
+      const withdrawn = -account.fundingHistory.filter((f) => !f.allocation && f.amount < 0).reduce((s, f) => s + f.amount, 0);
+      return Math.abs(gross - account.deposits) <= 0.02 && Math.abs(withdrawn - account.withdrawals) <= 0.02;
+    });
+    hasWithdrawals = dated.some((account) => account.withdrawals > 0);
+
+    const nextFlowCapital = new Map<string, number>();
+    const byDate = new Map<string, DayBucket>();
+    if (allDated) {
+      for (const account of dated) {
+        for (const flow of nativeFundingFlows(account)) {
+          const parsed = Date.parse(flow.date);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(flow.date) || !Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== flow.date) {
+            throw new Error(`Funding date "${flow.date}" is invalid.`);
+          }
+          if (!Number.isFinite(flow.nativeAmount)) {
+            throw new Error(`Funding amount on ${flow.date} is not a number.`);
+          }
+          nextFlowCapital.set(
+            flow.nativeCurrency,
+            (nextFlowCapital.get(flow.nativeCurrency) ?? 0) + flow.nativeAmount,
+          );
+          let bucket = byDate.get(flow.date);
+          if (!bucket) {
+            bucket = { entries: new Map() };
+            byDate.set(flow.date, bucket);
+          }
+          const entry = bucket.entries.get(flow.nativeCurrency) ?? { deposits: 0, withdrawals: 0, allocations: 0 };
+          if (flow.allocation) entry.allocations += flow.nativeAmount;
+          else if (flow.nativeAmount < 0) entry.withdrawals -= flow.nativeAmount;
+          else entry.deposits += flow.nativeAmount;
+          bucket.entries.set(flow.nativeCurrency, entry);
+        }
+      }
+    }
+    flowCapitalByCurrency = nextFlowCapital;
+    flowDays = [...byDate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, bucket]) => bucket);
+  };
+
+  return (date: string, rates: ReadonlyMap<string, number>) => {
+    let dirty = !initialized;
+    while (eventCursor < sortedDates.length && sortedDates[eventCursor] <= date) {
+      eventCursor++;
+      dirty = true;
+    }
+    if (dirty) {
+      initialized = true;
+      refresh(date);
+    }
+    let deposits = 0;
+    for (const [currency, amount] of topupDeposits) {
+      deposits += amount * (currency === "USD" ? 1 : conversionFactor(currency, rates));
+    }
+    let withdrawals = 0;
+    for (const [currency, amount] of topupWithdrawals) {
+      withdrawals += amount * (currency === "USD" ? 1 : conversionFactor(currency, rates));
+    }
+    let contributedCapital: number | null;
+    if (!allDated) {
+      contributedCapital = hasWithdrawals ? null : deposits;
+    } else if (!hasWithdrawals) {
+      contributedCapital = 0;
+      for (const [currency, amount] of flowCapitalByCurrency) {
+        contributedCapital += amount * (currency === "USD" ? 1 : conversionFactor(currency, rates));
+      }
+    } else {
+      let withdrawnBalance = 0;
+      let capital = 0;
+      for (const bucket of flowDays) {
+        let dayDeposits = 0, dayWithdrawals = 0, dayAllocations = 0;
+        for (const [currency, entry] of bucket.entries) {
+          const factor = currency === "USD" ? 1 : conversionFactor(currency, rates);
+          dayDeposits += entry.deposits * factor;
+          dayWithdrawals += entry.withdrawals * factor;
+          dayAllocations += entry.allocations * factor;
+        }
+        withdrawnBalance -= dayWithdrawals;
+        withdrawnBalance += dayDeposits;
+        if (withdrawnBalance > 1e-8) { capital += withdrawnBalance; withdrawnBalance = 0; }
+        if (Math.abs(withdrawnBalance) < 1e-8) withdrawnBalance = 0;
+        capital += dayAllocations;
+      }
+      contributedCapital = capital;
+    }
+    return { deposits, withdrawals, contributedCapital };
+  };
+}

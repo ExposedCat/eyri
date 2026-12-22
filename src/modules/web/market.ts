@@ -205,10 +205,28 @@ export function sanitizeSymbol(raw: string): string | null {
   return cleaned;
 }
 
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const timeFormatters = new Map<string, Intl.DateTimeFormat>();
+const tzShortFormatters = new Map<string, Intl.DateTimeFormat>();
+const weekdayFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getFormatter(
+  cache: Map<string, Intl.DateTimeFormat>,
+  locale: string,
+  timezone: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  let formatter = cache.get(timezone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone: timezone });
+    cache.set(timezone, formatter);
+  }
+  return formatter;
+}
+
 function formatDateInTz(unixSeconds: number, timezone: string): string {
   try {
-    return new Intl.DateTimeFormat("en-CA", {
-      timeZone: timezone,
+    return getFormatter(dateFormatters, "en-CA", timezone, {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -220,8 +238,7 @@ function formatDateInTz(unixSeconds: number, timezone: string): string {
 
 function formatTimeInTz(unixMs: number, timezone: string): string {
   try {
-    return new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
+    return getFormatter(timeFormatters, "en-US", timezone, {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
@@ -233,8 +250,7 @@ function formatTimeInTz(unixMs: number, timezone: string): string {
 
 function timezoneShortName(unixMs: number, timezone: string): string {
   try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
+    const parts = getFormatter(tzShortFormatters, "en-US", timezone, {
       timeZoneName: "short",
     }).formatToParts(new Date(unixMs));
     return parts.find((p) => p.type === "timeZoneName")?.value ?? timezone;
@@ -243,22 +259,22 @@ function timezoneShortName(unixMs: number, timezone: string): string {
   }
 }
 
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
 function weekdayInTz(unixMs: number, timezone: string): number {
   try {
-    const name = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
+    const name = getFormatter(weekdayFormatters, "en-US", timezone, {
       weekday: "short",
     }).format(new Date(unixMs));
-    const map: Record<string, number> = {
-      Sun: 0,
-      Mon: 1,
-      Tue: 2,
-      Wed: 3,
-      Thu: 4,
-      Fri: 5,
-      Sat: 6,
-    };
-    return map[name] ?? new Date(unixMs).getUTCDay();
+    return WEEKDAY_MAP[name] ?? new Date(unixMs).getUTCDay();
   } catch {
     return new Date(unixMs).getUTCDay();
   }
@@ -803,6 +819,14 @@ export async function searchTickers(
   return results;
 }
 
+const CLOSED_MARKET_CACHE_TTL_MS = 5 * 60_000;
+
+function intradayCacheTtlMs(marketStatus: MarketStatus | null, nowMs: number): number {
+  if (marketStatus?.state !== "CLOSED") return INTRADAY_CACHE_TTL_MS;
+  const untilOpen = marketStatus.nextTransitionAt !== null ? marketStatus.nextTransitionAt - nowMs : CLOSED_MARKET_CACHE_TTL_MS;
+  return Math.min(CLOSED_MARKET_CACHE_TTL_MS, Math.max(INTRADAY_CACHE_TTL_MS, untilOpen));
+}
+
 export async function fetchTickerChart(
   rawSymbol: string,
   range: TickerRange = "1d",
@@ -823,12 +847,12 @@ export async function fetchTickerChart(
     if (oldestKey) chartCache.delete(oldestKey);
   }
   try {
-    return await entry.value;
+    const data = await entry.value;
+    entry.expiresAt = nowMs + (config.intraday ? intradayCacheTtlMs(data.marketStatus, nowMs) : 120_000);
+    return data;
   } catch (error) {
     if (chartCache.get(cacheKey) === entry) chartCache.delete(cacheKey);
     throw error;
-  } finally {
-    entry.expiresAt = nowMs + (config.intraday ? INTRADAY_CACHE_TTL_MS : 120_000);
   }
 }
 
@@ -1234,7 +1258,7 @@ export async function fetchTickerSnapshot(
       sparkline: downsampleSparkline(sparkBars.map((bar) => bar.close)),
       regular: { price: chart.regularPrice, change: chart.regularChange, changePct: chart.regularChangePct },
     };
-    snapshotCache.set(symbol, { expiresAt: nowMs + INTRADAY_CACHE_TTL_MS, value: snapshot });
+    snapshotCache.set(symbol, { expiresAt: nowMs + intradayCacheTtlMs(chart.marketStatus, nowMs), value: snapshot });
     return snapshot;
   } catch (error) {
     return {

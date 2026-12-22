@@ -163,6 +163,34 @@ async function loadPortfolioView(
   options: Options = {},
   fetchers: Runtime = runtime,
 ) {
+  const ownerPositionsCache = new Map<number, Promise<IntegrationPortfolioPosition[]>>();
+  const ownerOrdersCache = new Map<number, Promise<ReturnType<typeof applyBucketAllocations>>>();
+  const loadOwnerPositions = (ownerId: number) => {
+    let promise = ownerPositionsCache.get(ownerId);
+    if (!promise) {
+      promise = (async () => {
+        const fetched = await fetchers.portfolio(db, ownerId, false, options.warrantQuotes, options.gatewayRecovery);
+        return options.dailyPnl && fetchers.dailyPnl
+          ? await fetchers.dailyPnl(db, fetched)
+          : fetched;
+      })();
+      ownerPositionsCache.set(ownerId, promise);
+    }
+    return promise;
+  };
+  const loadOwnerOrders = (ownerId: number) => {
+    let promise = ownerOrdersCache.get(ownerId);
+    if (!promise) {
+      promise = (options.displayHistory && !options.refreshHistory ? fetchers.history : fetchers.orders)(
+        db,
+        ownerId,
+        { refresh: options.refreshHistory, recent: options.recentHistory },
+        options.gatewayRecovery,
+      ).then((fetched) => applyBucketAllocations(fetched, readBucketAllocations(db, ownerId)));
+      ownerOrdersCache.set(ownerId, promise);
+    }
+    return promise;
+  };
   const results = await Promise.all(
     portfolioSources(db, userId, bucketName).map(
       async ({ ownerId, share, copy, names }) => {
@@ -176,26 +204,12 @@ async function loadPortfolioView(
         let assignments = readBucketAssignments(db, ownerId);
         const needsOrders = options.history || options.displayHistory ||
           assignments.size > 0 || !names.has(null);
-        const [ownerPositions, ownerOrders] = await Promise.all([
-          options.positions === false
-            ? []
-            : fetchers.portfolio(db, ownerId, false, options.warrantQuotes, options.gatewayRecovery),
-          needsOrders
-            ? (options.displayHistory && !options.refreshHistory ? fetchers.history : fetchers.orders)(
-              db,
-              ownerId,
-              { refresh: options.refreshHistory, recent: options.recentHistory },
-              options.gatewayRecovery,
-            )
-            : [],
+        const [ownerPositions, allocatedOrders] = await Promise.all([
+          options.positions === false ? [] : loadOwnerPositions(ownerId),
+          needsOrders ? loadOwnerOrders(ownerId) : [],
         ]);
-        const rawLivePositions = (options.dailyPnl && fetchers.dailyPnl
-          ? await fetchers.dailyPnl(db, ownerPositions)
-          : ownerPositions).map((p) => scalePosition(p, share));
-        const sourceOrders = applyBucketAllocations(
-          ownerOrders,
-          readBucketAllocations(db, ownerId),
-        ).map((o) => scaleOrder(o, share));
+        const rawLivePositions = ownerPositions.map((p) => scalePosition(p, share));
+        const sourceOrders = allocatedOrders.map((o) => scaleOrder(o, share));
         const livePositions = sourceOrders.length > 0
           ? applyFifoPositionCostBasis(rawLivePositions, sourceOrders, {
             splitsByTicker: readSplitsByTicker(db, rawLivePositions),

@@ -131,22 +131,24 @@ export function withChartGifts(
   gifts: ChartGiftPoint[],
 ): ChartBenchmark {
   if (!gifts.length) return benchmark;
+  let giftIndex = 0;
+  let currentGift = 0;
   return {
     ...benchmark,
     points: benchmark.points.map((point) => {
-      const gift = gifts.findLast((gift) =>
-        gift.date <= point.date
-      )?.valueUsd ?? 0;
+      while (giftIndex < gifts.length && gifts[giftIndex].date <= point.date) {
+        currentGift = gifts[giftIndex++].valueUsd;
+      }
       if (point.depositsUsd === undefined || point.value === undefined) {
         throw new Error(
           "Gift comparison needs a new chart snapshot. Create a new chart with /chart.",
         );
       }
-      const gain = point.gain + gift;
+      const gain = point.gain + currentGift;
       return {
         ...point,
         gain,
-        value: point.value + gift,
+        value: point.value + currentGift,
         percentage: (point.contributedCapitalUsd ?? point.depositsUsd) ? gain / (point.contributedCapitalUsd ?? point.depositsUsd) * 100 : 0,
       };
     }),
