@@ -459,6 +459,36 @@ function reqHistoricalBarsOnce(
   });
 }
 
+export function isHmdsNoDataError(error: unknown): boolean {
+  return error instanceof Error && /HMDS query returned no data/i.test(error.message);
+}
+
+export async function reqHistoricalBarsWithMidpointFallback(
+  fetchBars: (whatToShow: WhatToShow) => Promise<RawIbBar[]>,
+  whatToShow: WhatToShow,
+): Promise<{ bars: RawIbBar[]; midpointFallback: boolean }> {
+  if (whatToShow === WhatToShow.MIDPOINT) {
+    return { bars: await fetchBars(whatToShow), midpointFallback: false };
+  }
+  try {
+    const bars = await fetchBars(whatToShow);
+    if (bars.length > 0) return { bars, midpointFallback: false };
+  } catch (error) {
+    if (!isHmdsNoDataError(error)) throw error;
+  }
+  const bars = await fetchBars(WhatToShow.MIDPOINT);
+  return { bars, midpointFallback: true };
+}
+
+export function resolveTickPrice(ticks: ReadonlyMap<number, number> | undefined): number | null {
+  if (!ticks) return null;
+  const last = ticks.get(4) ?? ticks.get(68);
+  if (last !== undefined) return last;
+  const bid = ticks.get(1) ?? ticks.get(66);
+  const ask = ticks.get(2) ?? ticks.get(67);
+  return bid !== undefined && ask !== undefined ? (bid + ask) / 2 : null;
+}
+
 type IbQuoteTicks = {
   last: number | null;
   close: number | null;
@@ -480,6 +510,7 @@ function reqQuoteSnapshotOnce(
     let delayed = true;
     let rejectedByIbkr = false;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleMode: "none" | "mid" | "last" = "none";
 
     const finish = () => {
       if (done) return;
@@ -491,7 +522,7 @@ function reqQuoteSnapshotOnce(
       api.off(EventName.error, onError);
       if (!rejectedByIbkr) api.cancelMktData(reqId);
       resolve({
-        last: ticks.get(4) ?? ticks.get(68) ?? null,
+        last: resolveTickPrice(ticks),
         close: ticks.get(9) ?? ticks.get(75) ?? null,
         open: ticks.get(14) ?? ticks.get(76) ?? null,
         high: ticks.get(6) ?? ticks.get(72) ?? null,
@@ -502,9 +533,15 @@ function reqQuoteSnapshotOnce(
 
     const maybeSettle = () => {
       const hasLast = ticks.has(4) || ticks.has(68);
+      const hasMid = (ticks.has(1) && ticks.has(2)) || (ticks.has(66) && ticks.has(67));
       const hasClose = ticks.has(9) || ticks.has(75);
-      if (hasLast && hasClose && settleTimer === undefined) {
+      if (hasLast && hasClose && settleMode !== "last") {
+        clearTimeout(settleTimer);
+        settleMode = "last";
         settleTimer = setTimeout(finish, 180);
+      } else if (hasMid && hasClose && settleMode === "none") {
+        settleMode = "mid";
+        settleTimer = setTimeout(finish, 600);
       }
     };
 
@@ -662,15 +699,19 @@ export async function fetchTickerChartViaIbkr(
       ? WhatToShow.MIDPOINT
       : WhatToShow.TRADES;
 
-    const [rawBars, quote] = await Promise.all([
-      reqHistoricalBarsOnce(
-        api,
-        contract,
-        cfg.duration,
-        cfg.barSize,
+    const [{ bars: rawBars, midpointFallback }, quote] = await Promise.all([
+      reqHistoricalBarsWithMidpointFallback(
+        (show) =>
+          reqHistoricalBarsOnce(
+            api,
+            contract,
+            cfg.duration,
+            cfg.barSize,
+            show,
+            cfg.useRTH,
+            cfg.intraday ? 2 : 1,
+          ),
         whatToShow,
-        cfg.useRTH,
-        cfg.intraday ? 2 : 1,
       ),
       reqQuoteSnapshotOnce(api, contract).catch(() => ({
         last: null,
@@ -777,6 +818,7 @@ export async function fetchTickerChartViaIbkr(
       : null;
 
     const exchangeParts = [details.contract.primaryExch || details.contract.exchange, "IBKR"];
+    if (midpointFallback) exchangeParts.push("Midpoint");
     if (quote.delayed) exchangeParts.push("Delayed");
 
     const data: TickerChartData = {
@@ -969,7 +1011,7 @@ export async function fetchTickerSnapshotsViaIbkr(
 
         for (const [reqId, sym] of reqToSym) {
           const t = ticksByReq.get(reqId);
-          const last = t?.get(4) ?? t?.get(68) ?? null;
+          const last = resolveTickPrice(t);
           const prevClose = t?.get(9) ?? t?.get(75) ?? null;
           const price = last ?? prevClose;
           if (price === null) continue;
