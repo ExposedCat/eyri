@@ -2,7 +2,7 @@ import { deepStrictEqual, equal, rejects } from "node:assert/strict";
 import { getDatabase, openDatabase } from "./sqlite.ts";
 
 for (const operation of ["read", "write"]) {
-  Deno.test(`${operation} waits for a lock held by another process`, async () => {
+  Deno.test(`${operation} succeeds while another process holds the write lock`, async () => {
     const dir = Deno.makeTempDirSync();
     const path = `${dir}/test.sqlite`;
     const db = openDatabase(path);
@@ -18,9 +18,7 @@ for (const operation of ["read", "write"]) {
         };
       const db = openDatabase(${JSON.stringify(path)});
       try {
-        db.exec("BEGIN ${
-          operation === "read" ? "EXCLUSIVE" : "IMMEDIATE"
-        }; INSERT INTO items VALUES (1)");
+        db.exec("BEGIN IMMEDIATE; INSERT INTO items VALUES (1)");
         await Deno.stdout.write(new Uint8Array([1]));
         await Deno.stdin.read(new Uint8Array(1));
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
@@ -39,13 +37,18 @@ for (const operation of ["read", "write"]) {
       } finally {
         ready.releaseLock();
       }
+      if (operation === "read") {
+        deepStrictEqual(db.prepare("SELECT id FROM items").all(), []);
+      }
       const signal = child.stdin.getWriter();
       await signal.write(new Uint8Array([1]));
       await signal.close();
-      if (operation === "write") db.exec("INSERT INTO items VALUES (2)");
-      else {deepStrictEqual(db.prepare("SELECT id FROM items").all(), [{
-          id: 1,
-        }]);}
+      if (operation === "write") {
+        db.transaction(() => {
+          equal(db.prepare("SELECT id FROM items WHERE id = 2").get(), undefined);
+          db.exec("INSERT INTO items VALUES (2)");
+        }).immediate();
+      }
       const result = await child.output();
       equal(result.code, 0, new TextDecoder().decode(result.stderr));
       deepStrictEqual(
@@ -79,6 +82,9 @@ Deno.test("database initialization retries failures and shares concurrent opens"
       for (const connection of connections) equal(connection, connections[0]);
       deepStrictEqual(connections[0].prepare("PRAGMA busy_timeout").get(), {
         timeout: 5000,
+      });
+      deepStrictEqual(connections[0].prepare("PRAGMA journal_mode").get(), {
+        journal_mode: "wal",
       });
     } finally {
       connections[0].close();

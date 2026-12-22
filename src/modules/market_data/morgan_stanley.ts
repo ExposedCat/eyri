@@ -205,7 +205,7 @@ export class MorganStanleyHistoryCache {
         this.db.prepare(
           "INSERT OR REPLACE INTO morgan_stanley_recent(isin,fetched_at,payload) VALUES (?,?,?)",
         ).run(isin, +this.now(), JSON.stringify(history));
-      })();
+      }).immediate();
     }
     const rows = this.db.prepare(
       "SELECT date,close FROM morgan_stanley_prices WHERE isin = ? ORDER BY date",

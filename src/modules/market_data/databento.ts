@@ -288,7 +288,7 @@ export class DatabentoHistoryCache {
             this.db.prepare(
               "INSERT OR IGNORE INTO databento_option_coverage(symbol,start,end) VALUES (?,?,?)",
             ).run(symbol, range.start, range.end);
-          })();
+          }).immediate();
           cursor = range.end;
         }
       }

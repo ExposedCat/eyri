@@ -162,7 +162,7 @@ export async function deleteBucket({
         WHERE user_id = ? AND name = ?
       `)
         .run(userId, name);
-    })();
+    }).immediate();
 
     return { success: true, data: null };
   } catch (error) {
@@ -246,7 +246,7 @@ export function transferBucketAccess({
         (user_id, bucket_name, owner_user_id, share)
       VALUES (?, ?, ?, ?)
     `).run(recipientId, name, userId, share);
-  })();
+  }).immediate();
   return { success: true, data: getUserBucket(database, recipientId, name)! };
 }
 
@@ -377,7 +377,7 @@ export function allocateToBucket({
           part.quantity,
         );
       }
-    })();
+    }).immediate();
     return { success: true, data: null };
   } catch (error) {
     console.error("Bucket share allocation failed:", error);
@@ -433,7 +433,7 @@ export async function moveTransactionToBucket({
           bucketName,
           row.quantity,
         );
-      })();
+      }).immediate();
       return { success: true, data: null };
     }
 

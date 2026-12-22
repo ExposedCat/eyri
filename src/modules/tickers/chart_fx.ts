@@ -36,7 +36,7 @@ export async function loadChartFx(db: Database, currencies: string[], start: str
   );
   const saveHistory = db.transaction((code: string, rows: { date: string; factor: number }[]) => {
     for (const row of rows) upsertHistory.run(code, row.date, row.factor);
-  });
+  }).immediate;
 
   const cachedByCode = new Map<string, { date: string; factor: number }[]>();
   const fetchBatches = new Map<string, string[]>();

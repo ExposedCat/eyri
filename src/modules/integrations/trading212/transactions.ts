@@ -111,7 +111,7 @@ async function sync(database: Database, integration: Integration) {
       INSERT INTO trading212_transaction_sync (integration_id, synced_at) VALUES (?, ?)
       ON CONFLICT(integration_id) DO UPDATE SET synced_at = excluded.synced_at
     `).run(integration.id, Date.now());
-  })();
+  }).immediate();
   return read();
 }
 

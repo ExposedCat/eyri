@@ -10,6 +10,7 @@ export function openDatabase(path: string) {
     // The bot, healthcheck and standalone MCP can all open the same file.
     // Wait for short transactions instead of failing immediately on contention.
     connection.exec("PRAGMA busy_timeout = 5000");
+    connection.exec("PRAGMA journal_mode = WAL");
     return connection;
   } catch (error) {
     connection.close();

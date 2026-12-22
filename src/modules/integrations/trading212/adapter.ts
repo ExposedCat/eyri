@@ -224,7 +224,7 @@ async function syncHistory(database: Database, integration: Integration, refresh
       for (const item of fills) {
         insert.run(integration.id, String(item.fill!.id), JSON.stringify(item));
       }
-    })();
+    }).immediate();
     // A prior complete sync permits stopping at an entirely known page. An
     // interrupted first sync must still paginate all the way to the end.
     if (
@@ -291,7 +291,7 @@ function fetchCfdOrders(database: Database, integration: Integration) {
         database.prepare(
           "DELETE FROM portfolio_bucket_transactions WHERE user_id = ? AND transaction_key = ?",
         ).run(integration.userId, legacyKey);
-      })();
+      }).immediate();
     }
     return orders;
   })().finally(() => pending!.delete(integration.id));

@@ -547,7 +547,7 @@ export class VontobelHistoryCache {
             this.db.prepare(
               "INSERT OR REPLACE INTO vontobel_recent(isin,fetched_at,payload) VALUES (?,?,?)",
             ).run(isin, +this.now(), JSON.stringify(tail));
-          })();
+          }).immediate();
         } catch (cause) {
           const cached = readCachedVontobelHistory(this.db, isin, start, end);
           if (!cached) throw cause;

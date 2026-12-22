@@ -279,7 +279,7 @@ function deletePackData(
   ownerUserId: number,
 ) {
   ensureSchema(database);
-  database.exec("BEGIN");
+  database.exec("BEGIN IMMEDIATE");
   try {
     database
       .prepare(`

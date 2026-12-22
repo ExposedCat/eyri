@@ -1,6 +1,13 @@
 import type { Database } from "../database/setup.ts";
 
 export function ensureYahooMappings(db: Database) {
+  const existing = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('yahoo_symbol_overrides', 'user_yahoo_symbols')",
+  ).all() as { name: string }[];
+  const names = new Set(existing.map((row) => row.name));
+  if (names.has("yahoo_symbol_overrides") && !names.has("user_yahoo_symbols")) {
+    return;
+  }
   db.transaction(() => {
     db.exec(`CREATE TABLE IF NOT EXISTS yahoo_symbol_overrides (
       ticker TEXT PRIMARY KEY, symbol TEXT NOT NULL
@@ -23,7 +30,7 @@ export function ensureYahooMappings(db: Database) {
         SELECT ticker,symbol FROM overrides WHERE rank = 1;
       DROP TABLE user_yahoo_symbols;
     `);
-  })();
+  }).immediate();
 }
 
 export function readYahooMapping(db: Database, ticker: string) {

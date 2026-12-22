@@ -325,7 +325,7 @@ function migrateTickerDecorationsTable(db: Database) {
       };
       DROP TABLE ticker_decorations_old;
     `);
-  })();
+  }).immediate();
 }
 
 export function ensureTickerDisplaySchema(db: Database) {
@@ -381,7 +381,7 @@ export function ensureTickerDisplaySchema(db: Database) {
           ) AS rank FROM ticker_label_links
         ) WHERE rank = 1;
       `);
-    })();
+    }).immediate();
   }
 
   if (!tableExists(db, "ticker_emoji_packs")) {
@@ -476,7 +476,7 @@ export async function setTickerDecoration(
     });
 
     return hasGlobal ? ("personal" as const) : ("global" as const);
-  })();
+  }).immediate();
 }
 
 function setTickerDisplayValue(
@@ -509,7 +509,7 @@ function setTickerDisplayValue(
         ${column} = excluded.${column}, updated_at = CURRENT_TIMESTAMP
     `).run(String(userId), normalizedTicker, storedValue);
     return "personal" as const;
-  })();
+  }).immediate();
 }
 
 export async function readTickerLabelPreferences(

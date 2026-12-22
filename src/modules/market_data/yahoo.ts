@@ -663,7 +663,7 @@ export class YahooHistoryCache {
       this.db.prepare(
         "INSERT OR IGNORE INTO yahoo_coverage(symbol,start,end) VALUES (?,?,?)",
       ).run(history.symbol, range.start, range.end);
-    })();
+    }).immediate();
   }
 }
 

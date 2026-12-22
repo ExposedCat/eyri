@@ -10,9 +10,11 @@
 
 ## SQLite concurrency
 
-The bot, container healthcheck and standalone MCP use a five-second busy timeout
-on each database connection. Reads and writes wait for short transactions in
-other processes instead of immediately failing on a lock.
+The bot, container healthcheck and standalone MCP open the database in WAL mode
+with a five-second busy timeout and use `BEGIN IMMEDIATE` for write transactions.
+Reads never wait for writes, and overlapping writes wait up to five seconds
+instead of failing immediately on a lock. When backing up a running app, include
+`eyri.sqlite-wal` alongside `eyri.sqlite`.
 Concurrent initialization within a process shares one connection. Looking up an
 existing Telegram user does not write or refresh `users.updated_at`; that timestamp
 changes when user settings change. Background execution sync and the Gateway

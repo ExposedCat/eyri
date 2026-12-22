@@ -143,7 +143,7 @@ function migrateIntegrationSetup(database: Database) {
       DROP TABLE integration_setup_sessions;
       ALTER TABLE integration_setup_sessions_new RENAME TO integration_setup_sessions;
     `);
-  })();
+  }).immediate();
 }
 
 function migrateIntegrations(database: Database) {
@@ -186,7 +186,7 @@ function migrateIntegrations(database: Database) {
         "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'integrations'",
       ).run(sequence.seq);
     }
-  })();
+  }).immediate();
 }
 
 export async function connectToDb() {

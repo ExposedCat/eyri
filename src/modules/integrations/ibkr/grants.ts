@@ -94,7 +94,7 @@ export function cacheIbkrStockGrants(
     },
   );
   ensureSchema(database);
-  database.exec("BEGIN");
+  database.exec("BEGIN IMMEDIATE");
   try {
     database.prepare(
       "DELETE FROM ibkr_stock_grants WHERE integration_id=? AND query_id=? AND report_date>=? AND report_date<=?",
