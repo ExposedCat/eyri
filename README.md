@@ -15,6 +15,11 @@ with a five-second busy timeout and use `BEGIN IMMEDIATE` for write transactions
 Reads never wait for writes, and overlapping writes wait up to five seconds
 instead of failing immediately on a lock. When backing up a running app, include
 `eyri.sqlite-wal` alongside `eyri.sqlite`.
+The container runs SQLite 3.55 from [sqoolite](https://github.com/chelokot/sqoolite)
+instead of the 3.46 that `@db/sqlite` downloads. It fixes a rare
+[corruption bug](https://www.sqlite.org/wal.html#walresetbug) of WAL databases with
+several writers, and retries for a lock every millisecond instead of up to every
+100. To use it outside the container, set `DENO_SQLITE_PATH` to the library.
 Concurrent initialization within a process shares one connection. Looking up an
 existing Telegram user does not write or refresh `users.updated_at`; that timestamp
 changes when user settings change. Background execution sync and the Gateway
