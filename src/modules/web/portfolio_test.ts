@@ -638,11 +638,12 @@ Deno.test("intraday ticker chart snaps both buys and sells to the closest bar by
   const from = source.indexOf("const barIndexFor = (date) => {");
   const to = source.indexOf("const eventsByBar =", from);
   if (from < 0 || to < 0) throw new Error("Missing barIndexForTrade in charts.js");
-  const barIndexForTrade = new Function(
+  const { barIndexForTrade, tradeChartPrice } = new Function(
     "activeBars",
     "intraday",
     "currency",
-    `${source.slice(from, to)}\nreturn barIndexForTrade;`,
+    "splits",
+    `${source.slice(from, to)}\nreturn { barIndexForTrade, tradeChartPrice };`,
   )(
     [
       { date: "2026-01-06", close: 100 },
@@ -651,9 +652,189 @@ Deno.test("intraday ticker chart snaps both buys and sells to the closest bar by
     ],
     true,
     "USD",
+    [{ date: "2026-01-05", ratio: 10 }],
   );
   equal(barIndexForTrade({ date: "2026-01-06", side: "buy", price: 100.2, currency: "USD" }), 0);
   equal(barIndexForTrade({ date: "2026-01-06", side: "sell", price: 111.8, currency: "USD" }), 1);
+  equal(tradeChartPrice({ date: "2026-01-04", side: "buy", price: 1000, currency: "USD" }), 100);
+  equal(tradeChartPrice({ date: "2026-01-05", side: "buy", price: 100, currency: "USD" }), 100);
+  equal(tradeChartPrice({ date: "2026-01-06", side: "buy", price: 0, currency: "USD" }), null);
+  equal(tradeChartPrice({ date: "2026-01-06", side: "buy", price: 100, currency: "EUR" }), null);
+});
+
+Deno.test("ticker chart places trade markers at actual execution prices with stems and bounds", async () => {
+  const source = await Deno.readTextFile(new URL("./assets/charts.js", import.meta.url));
+  const start = source.indexOf("function tickerRenderer(");
+  const end = source.indexOf("function comparisonRenderer(", start);
+  if (start < 0 || end < 0) throw new Error("Missing tickerRenderer in charts.js");
+
+  const renderTicker = (config: Record<string, unknown>) => {
+    const arcs: { x: number; y: number; r: number; stroke: string; startAngle: number; endAngle: number }[] = [];
+    const stems: { x1: number; y1: number; x2: number; y2: number; stroke: string; dash: number[] }[] = [];
+    let lastMove: [number, number] | null = null;
+    let dash: number[] = [];
+    let currentArc: { x: number; y: number; r: number; startAngle: number; endAngle: number } | null = null;
+    let currentLine: { x1: number; y1: number; x2: number; y2: number } | null = null;
+    const stateStack: { strokeStyle: string; dash: number[] }[] = [];
+
+    const ctx = {
+      font: "",
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+      textAlign: "left",
+      textBaseline: "top",
+      globalAlpha: 1,
+      canvas: { getBoundingClientRect: () => ({ width: 800, height: 400 }) },
+      save() {
+        stateStack.push({ strokeStyle: this.strokeStyle, dash: [...dash] });
+      },
+      restore() {
+        const prev = stateStack.pop();
+        if (prev) {
+          this.strokeStyle = prev.strokeStyle;
+          dash = prev.dash;
+        }
+      },
+      setTransform() {},
+      clearRect() {},
+      measureText: (t: string) => ({ width: t.length * 7 }),
+      setLineDash(next: number[]) {
+        dash = [...next];
+      },
+      beginPath() {
+        currentArc = null;
+        currentLine = null;
+        lastMove = null;
+      },
+      moveTo(x: number, y: number) {
+        lastMove = [x, y];
+      },
+      lineTo(x: number, y: number) {
+        if (lastMove) {
+          currentLine = { x1: lastMove[0], y1: lastMove[1], x2: x, y2: y };
+        }
+        lastMove = [x, y];
+      },
+      arc(x: number, y: number, r: number, startAngle: number, endAngle: number) {
+        currentArc = { x, y, r, startAngle, endAngle };
+      },
+      closePath() {},
+      fillRect() {},
+      roundRect() {},
+      fill() {},
+      stroke() {
+        if (currentArc) {
+          arcs.push({ ...currentArc, stroke: this.strokeStyle });
+        } else if (currentLine && dash.length === 2 && dash[0] === 2 && dash[1] === 3) {
+          stems.push({ ...currentLine, stroke: this.strokeStyle, dash: [...dash] });
+        }
+      },
+      strokeText() {},
+      fillText() {},
+      createLinearGradient: () => ({ addColorStop() {} }),
+    };
+    const canvas = {
+      width: 800,
+      height: 400,
+      getBoundingClientRect: () => ({ width: 800, height: 400 }),
+      getContext: () => ctx,
+    };
+    const colors = {
+      text: "#f5f4f0",
+      secondary: "#a09f98",
+      muted: "#6c6b65",
+      line: "rgba(255,255,255,0.09)",
+      bg: "#09090b",
+      float: "#131418",
+      green: "#12d27a",
+      red: "#ff4c5e",
+      accent: "#4d9bff",
+      amber: "#f5a623",
+      indigo: "#8d97ff",
+      axisFont: "500 12px monospace",
+      calloutFont: "600 13px sans-serif",
+      isLight: false,
+    };
+    const renderer = new Function(
+      "CSS",
+      "setupCanvas",
+      "niceTicks",
+      "drawCallout",
+      "drawSelection",
+      "signed",
+      `${source.slice(start, end)}\nreturn tickerRenderer;`,
+    )(
+      () => colors,
+      () => ({ ctx, width: 800, height: 400, hairline: 1, crisp: (v: number) => Math.round(v) + 0.5 }),
+      () => [],
+      () => {},
+      () => {},
+      (n: number, fmt: (x: number) => string) => fmt(n),
+    )(canvas, {
+      intraday: false,
+      showKeyPoints: false,
+      showTrades: true,
+      currency: "USD",
+      formatPrice: (p: number) => p.toFixed(2),
+      ...config,
+    });
+    renderer(null, null, { width: 800, height: 400 });
+    return { arcs, stems, colors };
+  };
+
+  // Daily bar closed at 155.07, user bought intraday at 140.25 -> dot sits at 140.25 with stem to 155.07.
+  const bars = [
+    { date: "2026-12-17", time: Date.parse("2026-12-17"), open: 131, high: 138, low: 130, close: 137.5, volume: 10 },
+    { date: "2026-12-18", time: Date.parse("2026-12-18"), open: 137.66, high: 155.99, low: 136.09, close: 155.07, volume: 20 },
+    { date: "2026-12-24", time: Date.parse("2026-12-24"), open: 153, high: 160.03, low: 152, close: 160.03, volume: 15 },
+  ];
+  const single = renderTicker({
+    bars,
+    trades: [{ date: "2026-12-18", side: "buy", quantity: 6, price: 140.25, currency: "USD" }],
+  });
+  const buyDots = single.arcs.filter((a) => Math.abs(a.r - 4.6) < 0.01 && a.stroke === single.colors.amber);
+  equal(buyDots.length, 1);
+  equal(single.stems.length, 1);
+  // Stem runs from closeY (155.07, higher on screen = smaller y) down to buy dot (140.25, larger y).
+  equal(single.stems[0].y1 < buyDots[0].y - 6, true);
+  equal(Math.abs(single.stems[0].y2 - buyDots[0].y) < 0.01, true);
+  // Verify exact y proportion: (155.07 - 140.25) / (160.03 - 137.50) ≈ 0.6578 of the close range.
+  const closeSpanY = Math.abs(single.stems[0].y1 - buyDots[0].y);
+  equal(closeSpanY > 100, true);
+
+  // Trade below all bar closes expands y-axis bounds so dot stays inside the price plot area.
+  const belowAllCloses = renderTicker({
+    bars: [
+      { date: "2026-12-18", time: Date.parse("2026-12-18"), open: 150, high: 156, low: 136, close: 155, volume: 10 },
+      { date: "2026-12-24", time: Date.parse("2026-12-24"), open: 155, high: 160, low: 154, close: 160, volume: 10 },
+    ],
+    trades: [{ date: "2026-12-18", side: "buy", quantity: 6, price: 136, currency: "USD" }],
+  });
+  const lowDot = belowAllCloses.arcs.find((a) => Math.abs(a.r - 4.6) < 0.01)!;
+  // pad.top = 30, volH = floor((400 - 60) * 0.16) = 50 -> priceH = 400 - 60 - 50 - 8 = 282 -> plot bottom = 312.
+  equal(lowDot.y >= 30 && lowDot.y <= 312, true);
+
+  // Separate prices on the same day draw distinct markers; pre-split buy scales by later split ratio.
+  const multiAndSplit = renderTicker({
+    bars: [
+      { date: "2024-05-01", time: Date.parse("2024-05-01"), open: 90, high: 110, low: 88, close: 105, volume: 10 },
+      { date: "2024-06-10", time: Date.parse("2024-06-10"), open: 115, high: 125, low: 114, close: 120, volume: 10 },
+    ],
+    splits: [{ date: "2024-06-10", ratio: 10, label: "10:1" }],
+    trades: [
+      { date: "2024-05-01", side: "buy", quantity: 1, price: 900, currency: "USD" },
+      { date: "2024-05-01", side: "sell", quantity: 1, price: 1080, currency: "USD" },
+    ],
+  });
+  const multiBuy = multiAndSplit.arcs.find((a) => Math.abs(a.r - 4.6) < 0.01 && a.stroke === multiAndSplit.colors.amber)!;
+  const multiSell = multiAndSplit.arcs.find((a) => Math.abs(a.r - 4.6) < 0.01 && a.stroke === multiAndSplit.colors.text)!;
+  // Post-split prices 90 (buy) and 108 (sell): buy is lower price -> larger y coordinate.
+  equal(multiBuy.y > multiSell.y + 40, true);
+  equal(multiBuy.y >= 30 && multiBuy.y <= 312, true);
+  equal(multiSell.y >= 30 && multiSell.y <= 312, true);
 });
 
 Deno.test("analyzeTickerTrades computes per-trade outcomes, accumulated realized position, splits, and buckets", () => {

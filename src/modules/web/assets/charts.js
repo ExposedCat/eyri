@@ -573,22 +573,35 @@ window.EyriCharts = (() => {
       while (index > 0 && activeBars[index].date > date) index--;
       return index;
     };
+    const normalizeCurrency = (code) => (code === "GBp" ? "GBX" : String(code || "").toUpperCase());
+    const chartCurrency = normalizeCurrency(currency);
+    const tradeChartPrice = (trade) => {
+      const price = trade.quotePrice ?? trade.price;
+      if (!Number.isFinite(price) || price <= 0) return null;
+      const tradeCurrency = normalizeCurrency(trade.currency);
+      const scale = tradeCurrency === chartCurrency ? 1
+        : tradeCurrency === "GBP" && chartCurrency === "GBX" ? 100
+        : tradeCurrency === "GBX" && chartCurrency === "GBP" ? 0.01
+        : null;
+      if (scale === null) return null;
+      let adjusted = price * scale;
+      for (const split of splits) {
+        if (split.date > trade.date && Number.isFinite(split.ratio) && split.ratio > 0) {
+          adjusted /= split.ratio;
+        }
+      }
+      return Number.isFinite(adjusted) && adjusted > 0 ? adjusted : null;
+    };
     const barIndexForTrade = (trade) => {
       if (!intraday) return barIndexFor(trade.date);
-      const price = trade.quotePrice ?? trade.price;
-      if (!Number.isFinite(price)) return -1;
-      const tradeCurrency = trade.currency === "GBp" ? "GBX" : trade.currency.toUpperCase();
-      const scale = tradeCurrency === currency ? 1
-        : tradeCurrency === "GBP" && currency === "GBX" ? 100
-        : tradeCurrency === "GBX" && currency === "GBP" ? 0.01
-        : null;
-      if (scale === null) return -1;
+      const price = tradeChartPrice(trade);
+      if (price === null) return -1;
 
       let closest = -1;
       let bestDistance = Infinity;
       for (const [index, bar] of activeBars.entries()) {
         if (bar.date !== trade.date) continue;
-        const distance = Math.abs(bar.close - price * scale);
+        const distance = Math.abs(bar.close - price);
         if (distance < bestDistance) {
           closest = index;
           bestDistance = distance;
@@ -646,6 +659,15 @@ window.EyriCharts = (() => {
       if (intraday && previousClose !== null && Number.isFinite(previousClose)) {
         minP = Math.min(minP, previousClose);
         maxP = Math.max(maxP, previousClose);
+      }
+      for (const list of tradesByBar.values()) {
+        for (const trade of list) {
+          const price = tradeChartPrice(trade);
+          if (price !== null) {
+            minP = Math.min(minP, price);
+            maxP = Math.max(maxP, price);
+          }
+        }
       }
       if (!Number.isFinite(minP) || !Number.isFinite(maxP)) return;
       const span = maxP - minP || Math.abs(maxP) * 0.02 || 1;
@@ -892,30 +914,69 @@ window.EyriCharts = (() => {
       if (tradesByBar.size) {
         ctx.save();
         for (const [i, list] of tradesByBar) {
-          const strokes = [];
-          if (list.some((t) => t.side === "buy")) strokes.push(colors.amber);
-          if (list.some((t) => t.side === "sell")) strokes.push(colors.text);
-          if (list.some((t) => t.side === "dividend")) strokes.push(colors.accent);
-          if (!strokes.length) continue;
           const x = xFor(i);
-          const y = yFor(activeBars[i].close);
-          ctx.fillStyle = colors.bg;
-          ctx.lineWidth = 2.4;
-          ctx.beginPath();
-          ctx.arc(x, y, 4.6, 0, Math.PI * 2);
-          ctx.fill();
-          if (strokes.length === 1) {
-            ctx.strokeStyle = strokes[0];
+          const closeY = yFor(activeBars[i].close);
+          const items = list
+            .map((trade) => {
+              const price = tradeChartPrice(trade) ?? activeBars[i].close;
+              const weight = Number.isFinite(trade.quantity) && trade.quantity > 0 ? trade.quantity : 1;
+              return { side: trade.side, y: yFor(price), weight };
+            })
+            .sort((a, b) => a.y - b.y);
+          const clusters = [];
+          for (const item of items) {
+            const last = clusters.at(-1);
+            if (last && Math.abs(item.y - last.y) <= 6) {
+              const totalWeight = last.weight + item.weight;
+              last.y = (last.y * last.weight + item.y * item.weight) / totalWeight;
+              last.weight = totalWeight;
+              last.sides.add(item.side);
+            } else {
+              clusters.push({ y: item.y, weight: item.weight, sides: new Set([item.side]) });
+            }
+          }
+          const markers = clusters
+            .map((cluster) => {
+              const strokes = [];
+              if (cluster.sides.has("buy")) strokes.push(colors.amber);
+              if (cluster.sides.has("sell")) strokes.push(colors.text);
+              if (cluster.sides.has("dividend")) strokes.push(colors.accent);
+              return { y: cluster.y, strokes };
+            })
+            .filter((marker) => marker.strokes.length);
+
+          for (const marker of markers) {
+            if (Math.abs(marker.y - closeY) <= 6) continue;
+            ctx.save();
+            ctx.strokeStyle = marker.strokes.length === 1 ? marker.strokes[0] : colors.muted;
+            ctx.globalAlpha = 0.45;
+            ctx.lineWidth = hairline;
+            ctx.setLineDash([2, 3]);
+            ctx.beginPath();
+            ctx.moveTo(crisp(x), closeY);
+            ctx.lineTo(crisp(x), marker.y);
             ctx.stroke();
-          } else {
-            const step = (Math.PI * 2) / strokes.length;
-            const start = Math.PI / 2;
-            strokes.forEach((stroke, idx) => {
-              ctx.strokeStyle = stroke;
-              ctx.beginPath();
-              ctx.arc(x, y, 4.6, start + idx * step, start + (idx + 1) * step);
+            ctx.restore();
+          }
+          for (const marker of markers) {
+            ctx.fillStyle = colors.bg;
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.arc(x, marker.y, 4.6, 0, Math.PI * 2);
+            ctx.fill();
+            if (marker.strokes.length === 1) {
+              ctx.strokeStyle = marker.strokes[0];
               ctx.stroke();
-            });
+            } else {
+              const step = (Math.PI * 2) / marker.strokes.length;
+              const start = Math.PI / 2;
+              marker.strokes.forEach((stroke, idx) => {
+                ctx.strokeStyle = stroke;
+                ctx.beginPath();
+                ctx.arc(x, marker.y, 4.6, start + idx * step, start + (idx + 1) * step);
+                ctx.stroke();
+              });
+            }
           }
         }
         ctx.restore();

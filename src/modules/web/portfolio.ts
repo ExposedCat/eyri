@@ -1778,7 +1778,7 @@ export function analyzeTickerTrades(
     }
     applySplitsThrough(queue, orderDate);
 
-    const quotePrice = rawOrder.price === null ? undefined : rawOrder.price / historicalQuoteMultiplier(rawOrder);
+    const quotePrice = adjusted.price === null ? undefined : adjusted.price / historicalQuoteMultiplier(rawOrder);
     if (rawOrder.quantity > 0) {
       const txKey = getOrderTransactionKey(rawOrder);
       const selected = !options.transactionBuckets || (options.transactionBuckets.get(txKey) ?? null) === null;
