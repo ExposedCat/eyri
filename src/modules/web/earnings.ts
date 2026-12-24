@@ -73,6 +73,7 @@ export type SharpPriceMove = {
 type GoogleParsedRow = {
   fiscalYear: number;
   fiscalQuarter: number;
+  periodEnd: string | null;
   callAt: number | null;
   status: ReportingStatus | null;
   liveFlag: boolean;
@@ -91,6 +92,8 @@ type YahooParsedEarnings = {
   nextCallAt: number | null;
   isEstimate: boolean;
   nextQuarter: string | null;
+  nextFiscalYear: number | null;
+  nextFiscalQuarter: number | null;
   nextEpsEstimate: number | null;
   nextRevenueEstimate: number | null;
   currency: string | null;
@@ -280,9 +283,25 @@ function parseFiscalQuarterLabel(raw: string): { fiscalYear: number | null; fisc
   return { fiscalYear: null, fiscalQuarter: null };
 }
 
-function formatQuarter(fiscalYear: number | null, fiscalQuarter: number | null, fallback = "Earnings"): string {
-  if (fiscalQuarter !== null && fiscalYear !== null) return `Q${fiscalQuarter} ${fiscalYear}`;
+function formatQuarter(year: number | null, quarter: number | null, fallback = "Earnings"): string {
+  if (quarter !== null && year !== null) return `Q${quarter} ${year}`;
   return fallback;
+}
+
+function parseGoogleDateTuple(value: unknown): string | null {
+  if (!Array.isArray(value) || value.length < 3) return null;
+  const [y, m, d] = value;
+  if (typeof y !== "number" || typeof m !== "number" || typeof d !== "number") return null;
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function calendarQuarterFromPeriodEnd(periodEnd: string): { year: number; quarter: number } | null {
+  const ts = Date.parse(`${periodEnd}T00:00:00Z`);
+  if (!Number.isFinite(ts)) return null;
+  const mid = new Date(ts - 45 * 86_400_000);
+  return { year: mid.getUTCFullYear(), quarter: Math.floor(mid.getUTCMonth() / 3) + 1 };
 }
 
 function isGoogleEarningsRow(item: unknown): item is unknown[] {
@@ -303,6 +322,7 @@ function extractGoogleMetrics(rawMetrics: unknown) {
   let revenueSurpriseRatio: number | null = null;
   let epsSurpriseRatio: number | null = null;
   let currency: string | null = null;
+  let periodEnd: string | null = null;
 
   if (Array.isArray(rawMetrics) && rawMetrics.length === 1 && rawMetrics[0] && typeof rawMetrics[0] === "object" && !Array.isArray(rawMetrics[0])) {
     const obj = rawMetrics[0] as Record<string, unknown>;
@@ -313,6 +333,7 @@ function extractGoogleMetrics(rawMetrics: unknown) {
     revenueSurpriseRatio = finiteOrNull(obj["12"]);
     epsSurpriseRatio = finiteOrNull(obj["13"]);
     currency = typeof obj["17"] === "string" ? obj["17"] : null;
+    periodEnd = parseGoogleDateTuple(obj["18"]);
   } else if (Array.isArray(rawMetrics)) {
     revenueActual = finiteOrNull(rawMetrics[0]);
     revenueEstimate = finiteOrNull(rawMetrics[8]);
@@ -321,10 +342,12 @@ function extractGoogleMetrics(rawMetrics: unknown) {
     revenueSurpriseRatio = finiteOrNull(rawMetrics[11]);
     epsSurpriseRatio = finiteOrNull(rawMetrics[12]);
     currency = typeof rawMetrics[16] === "string" ? rawMetrics[16] : null;
+    periodEnd = parseGoogleDateTuple(rawMetrics[17]);
   }
 
   return {
     currency,
+    periodEnd,
     epsActual,
     epsEstimate,
     epsSurprisePct: epsSurpriseRatio !== null ? epsSurpriseRatio * 100 : null,
@@ -414,17 +437,44 @@ export function parseYahooQuoteEarnings(html: string, encodedSymbol: string): Ya
     const nextEpsEstimate = finiteOrNull((calendar?.earningsAverage as { raw?: unknown } | undefined)?.raw) ??
       finiteOrNull((chart?.currentQuarterEstimate as { raw?: unknown } | undefined)?.raw);
     const nextRevenueEstimate = finiteOrNull((calendar?.revenueAverage as { raw?: unknown } | undefined)?.raw);
+    const rawNextFiscal = typeof chart?.currentFiscalQuarter === "string" ? chart.currentFiscalQuarter : null;
+    const rawNextCalendar = typeof chart?.currentCalendarQuarter === "string" ? chart.currentCalendarQuarter : null;
     const estQ = typeof chart?.currentQuarterEstimateDate === "string" ? chart.currentQuarterEstimateDate : null;
     const estY = finiteOrNull(chart?.currentQuarterEstimateYear);
-    const nextQuarter = estQ && estY !== null ? formatQuarter(estY, parseFiscalQuarterLabel(`${estQ}${estY}`).fiscalQuarter, `${estQ} ${estY}`) : null;
+    const rawNextPeriodEnd = typeof (chart?.currentPeriodEndDate as { fmt?: unknown } | undefined)?.fmt === "string"
+      ? (chart?.currentPeriodEndDate as { fmt: string }).fmt
+      : null;
+    const parsedNextFiscal = rawNextFiscal ? parseFiscalQuarterLabel(rawNextFiscal) : { fiscalYear: null, fiscalQuarter: null };
+    const rawNextCalendarLabel = rawNextCalendar ?? (estQ && estY !== null ? `${estQ}${estY}` : null);
+    const parsedNextCalendar = rawNextCalendarLabel
+      ? parseFiscalQuarterLabel(rawNextCalendarLabel)
+      : rawNextPeriodEnd
+      ? (() => {
+        const cal = calendarQuarterFromPeriodEnd(rawNextPeriodEnd);
+        return cal ? { fiscalYear: cal.year, fiscalQuarter: cal.quarter } : { fiscalYear: null, fiscalQuarter: null };
+      })()
+      : parsedNextFiscal;
+    const nextQuarter = parsedNextCalendar.fiscalYear !== null && parsedNextCalendar.fiscalQuarter !== null
+      ? formatQuarter(parsedNextCalendar.fiscalYear, parsedNextCalendar.fiscalQuarter)
+      : (rawNextCalendar ?? (estQ && estY !== null ? `${estQ} ${estY}` : rawNextFiscal));
     const currency = typeof earningsBlock?.financialCurrency === "string" ? earningsBlock.financialCurrency : null;
 
     const quarterly: YahooParsedEarnings["quarterly"] = [];
     const rawQuarterly = Array.isArray(chart?.quarterly) ? chart.quarterly : [];
     for (const item of rawQuarterly) {
       const q = item as Record<string, unknown>;
-      const rawLabel = typeof q.fiscalQuarter === "string" ? q.fiscalQuarter : typeof q.date === "string" ? q.date : "";
-      const { fiscalYear, fiscalQuarter } = parseFiscalQuarterLabel(rawLabel);
+      const rawFiscalLabel = typeof q.fiscalQuarter === "string" ? q.fiscalQuarter : typeof q.date === "string" ? q.date : "";
+      const { fiscalYear, fiscalQuarter } = parseFiscalQuarterLabel(rawFiscalLabel);
+      const rawCalendarLabel = typeof q.calendarQuarter === "string" ? q.calendarQuarter : typeof q.date === "string" ? q.date : "";
+      const parsedCalendar = rawCalendarLabel ? parseFiscalQuarterLabel(rawCalendarLabel) : { fiscalYear: null, fiscalQuarter: null };
+      const periodEndFmt = typeof (q.periodEndDate as { fmt?: unknown } | undefined)?.fmt === "string"
+        ? (q.periodEndDate as { fmt: string }).fmt
+        : null;
+      const periodCalendar = parsedCalendar.fiscalYear === null && periodEndFmt
+        ? calendarQuarterFromPeriodEnd(periodEndFmt)
+        : null;
+      const displayYear = parsedCalendar.fiscalYear ?? periodCalendar?.year ?? fiscalYear;
+      const displayQuarter = parsedCalendar.fiscalQuarter ?? periodCalendar?.quarter ?? fiscalQuarter;
       const rep = q.reportedDate as { raw?: unknown; fmt?: unknown } | undefined;
       const repSec = finiteOrNull(rep?.raw);
       const reportedAt = repSec !== null ? repSec * 1000 : null;
@@ -433,7 +483,7 @@ export function parseYahooQuoteEarnings(html: string, encodedSymbol: string): Ya
       const epsEstimate = finiteOrNull((q.estimate as { raw?: unknown } | undefined)?.raw);
       const surpriseRaw = typeof q.surprisePct === "string" ? Number(q.surprisePct) : finiteOrNull(q.surprisePct);
       quarterly.push({
-        quarter: formatQuarter(fiscalYear, fiscalQuarter, rawLabel),
+        quarter: formatQuarter(displayYear, displayQuarter, rawCalendarLabel || rawFiscalLabel),
         fiscalYear,
         fiscalQuarter,
         reportedAt,
@@ -460,6 +510,8 @@ export function parseYahooQuoteEarnings(html: string, encodedSymbol: string): Ya
       nextCallAt: callDates[0] ?? null,
       isEstimate,
       nextQuarter,
+      nextFiscalYear: parsedNextFiscal.fiscalYear ?? parsedNextCalendar.fiscalYear,
+      nextFiscalQuarter: parsedNextFiscal.fiscalQuarter ?? parsedNextCalendar.fiscalQuarter,
       nextEpsEstimate,
       nextRevenueEstimate,
       currency,
@@ -730,9 +782,14 @@ export function mergeEarningsSources(params: {
     const releaseAt = yq?.reportedAt ?? null;
     const callAt = row.callAt ?? yahooTranscriptMap.get(key) ?? null;
     const timing = classifyTiming(releaseAt ?? callAt, timezone, schedule);
+    const periodCalendar = row.periodEnd ? calendarQuarterFromPeriodEnd(row.periodEnd) : null;
+    const quarter = yq?.quarter ??
+      (periodCalendar
+        ? formatQuarter(periodCalendar.year, periodCalendar.quarter)
+        : formatQuarter(row.fiscalYear, row.fiscalQuarter));
 
     reports.push({
-      quarter: formatQuarter(row.fiscalYear, row.fiscalQuarter),
+      quarter,
       fiscalYear: row.fiscalYear,
       fiscalQuarter: row.fiscalQuarter,
       date,
@@ -798,6 +855,7 @@ export function mergeEarningsSources(params: {
     });
 
     if (existing) {
+      if (yahoo.nextQuarter && existing.status !== "reported") existing.quarter = yahoo.nextQuarter;
       if (existing.releaseAt === null) existing.releaseAt = yahoo.nextStartAt;
       if (existing.callAt === null && nextCallValid !== null) existing.callAt = nextCallValid;
       if (nextEndDate && nextEndDate !== existing.date) existing.dateEnd = nextEndDate;
@@ -806,11 +864,10 @@ export function mergeEarningsSources(params: {
       if (existing.revenueEstimate === null) existing.revenueEstimate = yahoo.nextRevenueEstimate;
       if (existing.timing === null) existing.timing = classifyTiming(existing.releaseAt ?? existing.callAt, timezone, schedule);
     } else if (nextDate >= todayDate) {
-      const parsedNext = yahoo.nextQuarter ? parseFiscalQuarterLabel(yahoo.nextQuarter) : { fiscalYear: null, fiscalQuarter: null };
       reports.push({
         quarter: yahoo.nextQuarter ?? "Next earnings",
-        fiscalYear: parsedNext.fiscalYear,
-        fiscalQuarter: parsedNext.fiscalQuarter,
+        fiscalYear: yahoo.nextFiscalYear,
+        fiscalQuarter: yahoo.nextFiscalQuarter,
         date: nextDate,
         dateEnd: nextEndDate && nextEndDate !== nextDate ? nextEndDate : null,
         releaseAt: yahoo.nextStartAt,

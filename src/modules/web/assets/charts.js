@@ -903,7 +903,7 @@ window.EyriCharts = (() => {
             ctx.stroke();
             ctx.restore();
             if (x - lastEarnLabelX > 42 && !dividendsByBar.has(index) && !splitsByBar.has(index)) {
-              const tag = report.fiscalQuarter ? `Q${report.fiscalQuarter}` : "E";
+              const tag = report.quarter?.match(/^Q[1-4]/)?.[0] || (report.fiscalQuarter ? `Q${report.fiscalQuarter}` : "E");
               drawCallout(ctx, x, y + 16, tag, color, colors, "center", pad.left + plotW);
               lastEarnLabelX = x;
             }

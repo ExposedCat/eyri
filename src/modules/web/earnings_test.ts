@@ -224,6 +224,161 @@ Deno.test("mergeEarningsSources builds AMC reporting-day timeline with historica
   assertEquals(merged.history.length, 3);
 });
 
+Deno.test("parseYahooQuoteEarnings and mergeEarningsSources display calendar quarters consistently for shifted and calendar fiscal years", () => {
+  const yahooNvda = parseYahooQuoteEarnings(
+    buildYahooHtml("NVDA", {
+      calendarEvents: {
+        earnings: {
+          earningsDate: [{ raw: Date.parse("2027-02-24T21:00:00Z") / 1000, fmt: "2027-02-24" }],
+          isEarningsDateEstimate: true,
+          earningsAverage: { raw: 2.87 },
+          revenueAverage: { raw: 130445035360 },
+        },
+      },
+      earnings: {
+        financialCurrency: "USD",
+        earningsChart: {
+          currentQuarterEstimateDate: "4Q",
+          currentQuarterEstimateYear: 2026,
+          currentCalendarQuarter: "4Q2026",
+          currentFiscalQuarter: "4Q2027",
+          currentPeriodEndDate: { raw: Date.parse("2027-01-31T00:00:00Z") / 1000, fmt: "2027-01-31" },
+          quarterly: [
+            {
+              date: "4Q2025",
+              fiscalQuarter: "4Q2026",
+              calendarQuarter: "4Q2025",
+              actual: { raw: 1.62 },
+              estimate: { raw: 1.54 },
+              surprisePct: "5.32",
+              reportedDate: { raw: Date.parse("2026-02-25T21:31:00Z") / 1000, fmt: "2026-02-25" },
+            },
+            {
+              date: "1Q2026",
+              fiscalQuarter: "1Q2027",
+              calendarQuarter: "1Q2026",
+              actual: { raw: 1.87 },
+              estimate: { raw: 1.77 },
+              surprisePct: "5.54",
+              reportedDate: { raw: Date.parse("2026-05-20T20:20:00Z") / 1000, fmt: "2026-05-20" },
+            },
+            {
+              date: "2Q2026",
+              fiscalQuarter: "2Q2027",
+              calendarQuarter: "2Q2026",
+              actual: { raw: 2.22 },
+              estimate: { raw: 2.09 },
+              surprisePct: "6.16",
+              reportedDate: { raw: Date.parse("2026-08-26T20:20:00Z") / 1000, fmt: "2026-08-26" },
+            },
+            {
+              date: "3Q2026",
+              fiscalQuarter: "3Q2027",
+              calendarQuarter: "3Q2026",
+              actual: { raw: 2.68 },
+              estimate: { raw: 2.48 },
+              surprisePct: "8.28",
+              reportedDate: { raw: Date.parse("2026-11-17T21:20:00Z") / 1000, fmt: "2026-11-17" },
+            },
+          ],
+        },
+      },
+    }),
+    "NVDA",
+  );
+
+  assert(yahooNvda);
+  assertEquals(yahooNvda.nextQuarter, "Q4 2026");
+  assertEquals(yahooNvda.nextFiscalYear, 2027);
+  assertEquals(yahooNvda.nextFiscalQuarter, 4);
+
+  const mergedNvda = mergeEarningsSources({
+    symbol: "NVDA",
+    timezone: "America/New_York",
+    googleRows: [],
+    yahoo: yahooNvda,
+    nowMs: Date.parse("2026-12-24T17:00:00Z"),
+  });
+
+  assertEquals(mergedNvda.next?.quarter, "Q4 2026");
+  assertEquals(
+    mergedNvda.history.map((r) => r.quarter),
+    ["Q3 2026", "Q2 2026", "Q1 2026", "Q4 2025"],
+  );
+
+  const googleNvda = parseGoogleFinanceEarnings(buildGoogleHtml([
+    [
+      "/m/09jcvs",
+      ["NVDA", "NASDAQ"],
+      "NVIDIA Corp",
+      2027,
+      3,
+      null,
+      null,
+      null,
+      null,
+      [57000000000, null, null, null, null, null, null, null, 55000000000, 2.68, 2.48, 0.036, 0.0828, 1, null, null, "USD", [2026, 10, 31]],
+      2,
+      [Date.parse("2026-11-17T22:00:00Z") / 1000],
+      1,
+    ],
+    [
+      "/m/09jcvs",
+      ["NVDA", "NASDAQ"],
+      "NVIDIA Corp",
+      2027,
+      4,
+      null,
+      null,
+      null,
+      null,
+      [{ "9": 130445035360, "11": 2.87, "17": "USD", "18": [2027, 1, 31] }],
+      4,
+      [Date.parse("2027-02-24T22:00:00Z") / 1000],
+      1,
+    ],
+  ]));
+
+  const mergedGoogleOnly = mergeEarningsSources({
+    symbol: "NVDA",
+    timezone: "America/New_York",
+    googleRows: googleNvda,
+    yahoo: null,
+    nowMs: Date.parse("2026-12-24T17:00:00Z"),
+  });
+  assertEquals(mergedGoogleOnly.next?.quarter, "Q4 2026");
+  assertEquals(mergedGoogleOnly.history.map((r) => r.quarter), ["Q3 2026"]);
+
+  const yahooMeta = parseYahooQuoteEarnings(
+    buildYahooHtml("META", {
+      earnings: {
+        financialCurrency: "USD",
+        earningsChart: {
+          currentQuarterEstimateDate: "4Q",
+          currentQuarterEstimateYear: 2026,
+          currentCalendarQuarter: "4Q2026",
+          currentFiscalQuarter: "4Q2026",
+          quarterly: [
+            {
+              date: "3Q2026",
+              fiscalQuarter: "3Q2026",
+              calendarQuarter: "3Q2026",
+              actual: { raw: 6.03 },
+              estimate: { raw: 5.25 },
+              surprisePct: "14.86",
+              reportedDate: { raw: Date.parse("2026-10-21T20:05:00Z") / 1000, fmt: "2026-10-21" },
+            },
+          ],
+        },
+      },
+    }),
+    "META",
+  );
+  assert(yahooMeta);
+  assertEquals(yahooMeta.nextQuarter, "Q4 2026");
+  assertEquals(yahooMeta.quarterly[0].quarter, "Q3 2026");
+});
+
 Deno.test("mergeEarningsSources keeps finished reporting timeline for past 5 days and drops older ones", () => {
   const googleRows = parseGoogleFinanceEarnings(buildGoogleHtml([
     [
