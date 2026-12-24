@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "jsr:@std/assert";
+import { deepStrictEqual as assertEquals, rejects } from "node:assert/strict";
 import { WhatToShow } from "@stoqey/ib";
 import {
   isHmdsNoDataError,
@@ -58,14 +58,13 @@ Deno.test("reqHistoricalBarsWithMidpointFallback keeps TRADES bars without calli
 
 Deno.test("reqHistoricalBarsWithMidpointFallback rethrows non-empty-data errors", async () => {
   const calls: WhatToShow[] = [];
-  await assertRejects(
+  await rejects(
     () =>
       reqHistoricalBarsWithMidpointFallback((what) => {
         calls.push(what);
         return Promise.reject(new Error("Historical Market Data Service error message:No market data permissions"));
       }, WhatToShow.TRADES),
-    Error,
-    "No market data permissions",
+    /No market data permissions/,
   );
   assertEquals(calls, [WhatToShow.TRADES]);
   assertEquals(isHmdsNoDataError(new Error("HMDS query returned no data: CURE@SMART Trades")), true);
